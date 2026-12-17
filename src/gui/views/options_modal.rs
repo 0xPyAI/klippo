@@ -421,7 +421,10 @@ fn connection_tab(app: &mut KlippoApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let limits = app.settings.server_limits.clone();
             ui.allocate_ui(egui::vec2(ui.available_width() - 100.0, 150.0), |ui| {
-                let double = grid_list_view(ui, "server_limits", &[("Server", 230.0), ("Number", 60.0)], limits.len(), 118.0, &mut sel, |ui, row, col| {
+                // "Number" gets about 60 points and "Server" the rest: with a
+                // fixed 230, "Number" was 12 points wide and its title wrapped.
+                let server_w = (ui.available_width() - 70.0).max(100.0);
+                let double = grid_list_view(ui, "server_limits", &[("Server", server_w), ("Number", 60.0)], limits.len(), 118.0, &mut sel, |ui, row, col| {
                     if col == 0 {
                         ui.label(&limits[row].server);
                     } else {

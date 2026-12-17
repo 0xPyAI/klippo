@@ -252,7 +252,9 @@ fn list_view_impl(
                                 ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, theme.header_sep));
                                 col_right.push(r.right() - 0.5);
                                 header_bottom = r.bottom() - 2.0;
-                                ui.label(*title);
+                                // A narrow column shortens its title ("Numb...") as
+                                // Windows does; a wrapped title made the header tall.
+                                ui.add(egui::Label::new(*title).truncate());
                             });
                         }
                     })
