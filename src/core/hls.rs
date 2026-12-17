@@ -346,7 +346,11 @@ impl HLSGrabber {
                 let mut last_err = String::new();
                 for attempt in 0..=Self::PART_RETRIES {
                     if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+                        // The wait before a new attempt (up to 8 s) ends when the user stops the download.
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))) => {}
+                            _ = wait_for_true(&mut stop_rx) => return Ok(()),
+                        }
                     }
                     let res = tokio::select! {
                         r = fetch_part(&client, &request, &part, &part_path, &progress, &keys) => r,

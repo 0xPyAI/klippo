@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +38,9 @@ impl Default for FtpOptions {
         Self { passive: true, socks: None, socks_login: None, login: None }
     }
 }
+
+/// A server that sends no data for this time has stopped the transfer.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct FtpGrabber {
     url: String,
@@ -170,15 +173,31 @@ fn download(url: &str, out: &Path, options: &FtpOptions, progress: &HlsProgress,
     progress.bytes.store(offset, Ordering::Relaxed);
 
     let mut stream = ftp.retr_as_stream(&path).map_err(|e| format!("The server refused the file: {}", e))?;
+    // The data connection that the library makes has no time limit: a server
+    // that sent nothing more held the download, and its pause, without end.
+    let socket = stream.get_ref().get_ref();
+    let _ = socket.set_read_timeout(Some(STALL_TIMEOUT));
+    // A pause closes the data connection, so the read below returns at once.
+    let watcher = socket.try_clone().ok().map(|socket| StopWatcher::start(socket, cancel.clone()));
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = offset;
     loop {
+        let read = stream.read(&mut buf);
         if *cancel.borrow() {
+            drop(watcher);
             drop(stream);
+            // The server can be the cause of the pause: do not wait long for its goodbye.
+            let _ = ftp.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
             let _ = ftp.quit();
             return Err(Box::new(DownloadStopped));
         }
-        let n = stream.read(&mut buf)?;
+        let n = match read {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Err(format!("The FTP server sent no data for {} seconds", STALL_TIMEOUT.as_secs()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             break;
         }
@@ -186,6 +205,7 @@ fn download(url: &str, out: &Path, options: &FtpOptions, progress: &HlsProgress,
         done += n as u64;
         progress.bytes.store(done, Ordering::Relaxed);
     }
+    drop(watcher);
     file.flush()?;
     stream.finish().map_err(|e| format!("The transfer did not finish: {}", e))?;
     let _ = ftp.quit();
@@ -196,9 +216,149 @@ fn download(url: &str, out: &Path, options: &FtpOptions, progress: &HlsProgress,
     Ok(out.to_path_buf())
 }
 
+/// Closes a socket when the download is stopped, so a read that waits for
+/// data returns. It ends when it is dropped.
+struct StopWatcher {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StopWatcher {
+    fn start(socket: TcpStream, cancel: watch::Receiver<bool>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = done.clone();
+        let thread = std::thread::spawn(move || {
+            while !ended.load(Ordering::Relaxed) {
+                if *cancel.borrow() {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self { done, thread: Some(thread) }
+    }
+}
+
+impl Drop for StopWatcher {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    /// An FTP server for one download on 127.0.0.1. It sends the first `first`
+    /// bytes of `data` at once and the other bytes after a message on `release`.
+    fn ftp_server(data: Vec<u8>, first: usize, release: mpsc::Receiver<()>) -> u16 {
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = control.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            let mut say = |text: &str| {
+                let _ = out.write_all(format!("{}\r\n", text).as_bytes());
+            };
+            say("220 ready");
+            let mut data_listener = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let command = line.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                match command.as_str() {
+                    "USER" => say("331 password please"),
+                    "PASS" => say("230 logged in"),
+                    "TYPE" => say("200 ok"),
+                    "SIZE" => say(&format!("213 {}", data.len())),
+                    "PASV" => {
+                        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let p = listener.local_addr().unwrap().port();
+                        say(&format!("227 Entering Passive Mode (127,0,0,1,{},{})", p >> 8, p & 255));
+                        data_listener = Some(listener);
+                    }
+                    "RETR" => {
+                        let (mut conn, _) = data_listener.take().unwrap().accept().unwrap();
+                        say("150 here it comes");
+                        let _ = conn.write_all(&data[..first]);
+                        conn.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                        loop {
+                            if release.try_recv().is_ok() {
+                                let _ = conn.write_all(&data[first..]);
+                                drop(conn);
+                                say("226 transfer complete");
+                                break;
+                            }
+                            // The client closed the data connection (a pause).
+                            if matches!(conn.read(&mut [0u8; 1]), Ok(0)) {
+                                say("426 transfer aborted");
+                                break;
+                            }
+                        }
+                    }
+                    "QUIT" => {
+                        say("221 bye");
+                        return;
+                    }
+                    _ => say("502 not implemented"),
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_file_comes_complete_from_the_server() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (release, wait) = mpsc::channel();
+        release.send(()).unwrap();
+        let port = ftp_server(data.clone(), 1000, wait);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("file.bin");
+        let grabber = FtpGrabber::new(&format!("ftp://127.0.0.1:{}/pub/file.bin", port), &out);
+        let progress = grabber.progress();
+        assert_eq!(grabber.run().await.unwrap(), out);
+        assert_eq!(fs::read(&out).unwrap(), data);
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), 200_000);
+        assert_eq!(progress.done_parts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pause_does_not_wait_for_a_server_that_sends_nothing() {
+        let data = vec![7u8; 50_000];
+        // The sender stays, and no message comes: the server stops after 1000 bytes.
+        let (_release, wait) = mpsc::channel();
+        let port = ftp_server(data, 1000, wait);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("stalled.bin");
+        let grabber = FtpGrabber::new(&format!("ftp://127.0.0.1:{}/stalled.bin", port), &out);
+        let (control, progress) = (grabber.control(), grabber.progress());
+        let job = tokio::spawn(async move { grabber.run().await.map_err(|e| e.is::<DownloadStopped>()) });
+
+        let started = Instant::now();
+        while progress.bytes.load(Ordering::Relaxed) < 1000 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the first bytes did not come");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let paused = Instant::now();
+        control.stop();
+        let result = tokio::time::timeout(Duration::from_secs(10), job).await.expect("the pause must not wait for data").unwrap();
+        assert_eq!(result, Err(true), "the download stopped because the user stopped it");
+        assert!(paused.elapsed() < Duration::from_secs(3), "the pause took {:?}", paused.elapsed());
+        assert_eq!(fs::metadata(&out).unwrap().len(), 1000, "the bytes that came are kept");
+    }
 
     #[test]
     fn ftp_addresses() {

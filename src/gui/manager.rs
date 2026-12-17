@@ -360,23 +360,6 @@ fn hash_file(path: &Path, algo: HashAlgo) -> std::io::Result<String> {
     }
 }
 
-#[cfg(test)]
-mod hash_tests {
-    use super::hash_file;
-    use crate::gui::state::HashAlgo;
-
-    #[test]
-    fn hashes_match_known_values_for_abc() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("abc.bin");
-        std::fs::write(&path, b"abc").unwrap();
-        assert_eq!(hash_file(&path, HashAlgo::Crc32).unwrap(), "352441c2");
-        assert_eq!(hash_file(&path, HashAlgo::Md5).unwrap(), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(hash_file(&path, HashAlgo::Sha1).unwrap(), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(hash_file(&path, HashAlgo::Sha256).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    }
-}
-
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: EventSink) -> (Control, Job) {
@@ -610,5 +593,22 @@ where
         Err(e) => {
             sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Failed, error: Some(e.to_string()) });
         }
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::hash_file;
+    use crate::gui::state::HashAlgo;
+
+    #[test]
+    fn hashes_match_known_values_for_abc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(hash_file(&path, HashAlgo::Crc32).unwrap(), "352441c2");
+        assert_eq!(hash_file(&path, HashAlgo::Md5).unwrap(), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hash_file(&path, HashAlgo::Sha1).unwrap(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hash_file(&path, HashAlgo::Sha256).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

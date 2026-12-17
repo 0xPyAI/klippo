@@ -3461,8 +3461,7 @@ mod tests {
     fn settings_and_list_are_read_through_the_backup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let mut settings = AppSettings::default();
-        settings.max_connections = 7;
+        let mut settings = AppSettings { max_connections: 7, ..Default::default() };
         write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
         settings.max_connections = 9;
         write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
