@@ -358,8 +358,13 @@ const media = new Map();
 /** tabId -> playlists already fetched, so each one is read once in a page. */
 const inspected = new Map();
 
+/** The tab lists that session storage keeps: name -> (tabId -> value). */
+const savedLists = { media };
+// klippo:youtube-start
 /** tabId -> { info, templates, ad } for YouTube pages (see the YouTube section). */
 const youtube = new Map();
+savedLists.youtube = youtube;
+// klippo:youtube-end
 
 // The service worker can stop at any time; session storage keeps the lists.
 const sessionStore = api.storage.session;
@@ -369,14 +374,13 @@ const sessionStore = api.storage.session;
 let menuSignature = null;
 const restored = sessionStore
   ? sessionStore
-      .get(["media", "youtube", "menuSig"])
-      .then(({ media: saved, youtube: savedYt, menuSig }) => {
-        if (typeof menuSig === "string") menuSignature = menuSig;
-        for (const [tabId, items] of Object.entries(saved || {})) {
-          if (!media.has(Number(tabId))) media.set(Number(tabId), items);
-        }
-        for (const [tabId, yt] of Object.entries(savedYt || {})) {
-          if (!youtube.has(Number(tabId))) youtube.set(Number(tabId), yt);
+      .get([...Object.keys(savedLists), "menuSig"])
+      .then((saved) => {
+        if (typeof saved.menuSig === "string") menuSignature = saved.menuSig;
+        for (const [name, list] of Object.entries(savedLists)) {
+          for (const [tabId, value] of Object.entries(saved[name] || {})) {
+            if (!list.has(Number(tabId))) list.set(Number(tabId), value);
+          }
         }
       })
       .catch(() => {})
@@ -387,7 +391,7 @@ function persist() {
   if (!sessionStore) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(
-    () => sessionStore.set({ media: Object.fromEntries(media), youtube: Object.fromEntries(youtube) }).catch(() => {}),
+    () => sessionStore.set(Object.fromEntries(Object.entries(savedLists).map(([name, list]) => [name, Object.fromEntries(list)]))).catch(() => {}),
     300
   );
 }
@@ -501,8 +505,8 @@ function dispositionName(value) {
 function classify(details) {
   if (details.tabId < 0 || SKIP_TYPES.has(details.type)) return null;
   if (!/^https?:/i.test(details.url) || details.statusCode >= 300) return null;
-  // YouTube stream addresses serve only their first megabyte to other programs;
-  // YouTube videos are offered through the player's stream session instead.
+  // googlevideo.com (YouTube) stream addresses are never offered: they serve
+  // only their first megabyte to other programs.
   if (/^https?:\/\/[^/]*\.googlevideo\.com\//i.test(details.url)) return null;
   const h = headerMap(details.responseHeaders);
   const mime = (h["content-type"] || "").split(";")[0].trim().toLowerCase();
@@ -539,7 +543,7 @@ function classify(details) {
   try {
     params = new URL(details.url).searchParams;
   } catch (e) {}
-  // googlevideo.com streams name their type and length in the address.
+  // Some video hosts name the type and length in the address (mime=, clen=).
   const urlMime = params && params.get("mime");
   if (!type && urlMime && /^(video|audio)\//.test(urlMime)) type = urlMime;
   if (!type) return null;
@@ -1060,7 +1064,11 @@ function describe(item, tabId) {
 }
 
 function visibleItems(tabId) {
-  // YouTube qualities first, then the newest video; the qualities of one video best first.
+  // The newest video first; the qualities of one video best first.
+  let first = [];
+  // klippo:youtube-start
+  first = youtubeItems(tabId); // YouTube qualities come before the other videos
+  // klippo:youtube-end
   const groups = new Map();
   // Files that are parts of an HLS stream are offered through the stream.
   // Live streams are not offered: Klippo does not record them.
@@ -1079,7 +1087,7 @@ function visibleItems(tabId) {
       return videos.concat(videos.length ? audio.slice(0, 1) : audio);
     })
     .map((m) => describe(m, tabId));
-  return youtubeItems(tabId).concat(found);
+  return first.concat(found);
 }
 
 // The list goes to the page at once, then at most once in NOTIFY_MS. (A timer
@@ -1106,12 +1114,14 @@ function changed(tabId) {
 
 function clearTab(tabId) {
   inspected.delete(tabId); // a new page reads its playlists again
+  // klippo:youtube-start
   const yt = youtube.get(tabId);
   if (yt) {
     // content.js sends the new video's stream list after the page changes.
     yt.info = null;
     yt.templates = yt.templates.filter((t) => Date.now() - t.time < KEEP_ON_NAVIGATION_MS);
   }
+  // klippo:youtube-end
   const list = media.get(tabId);
   if (list) {
     const keep = list.filter((m) => Date.now() - m.time < KEEP_ON_NAVIGATION_MS);
@@ -1224,12 +1234,23 @@ api.tabs.onRemoved.addListener((tabId) => {
   audioPlaylists.delete(tabId);
   audioDetails.delete(tabId);
   restored.then(() => {
-    media.delete(tabId);
-    youtube.delete(tabId);
+    for (const list of Object.values(savedLists)) list.delete(tabId);
     persist();
   });
 });
 
+/** Base64 of an ArrayBuffer or a byte array (form and stream request bodies). */
+function toBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
+// klippo:youtube-start
+// extension/package.ps1 leaves the YouTube parts (between the marker lines)
+// out of the Chrome Web Store package: the store does not allow YouTube
+// downloads. The Edge and Firefox packages and the folders keep them.
 // ---------------------------------------------------------------------------
 // YouTube
 //
@@ -1251,14 +1272,6 @@ function ytState(tabId) {
     youtube.set(tabId, yt);
   }
   return yt;
-}
-
-/** Base64 of an ArrayBuffer or a byte array (forms and YouTube request bodies). */
-function toBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let text = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(text);
 }
 
 api.webRequest.onBeforeRequest.addListener(
@@ -1520,6 +1533,8 @@ async function downloadYoutube(tabId, key) {
   return { ok: false, error: (resp && resp.message) || "Klippo did not take the download." };
 }
 
+// klippo:youtube-end
+
 /** <video src="https://..."> seen on the page (service-worker requests have no tab). */
 async function addElementMedia(tabId, msg) {
   const url = mediaKey(msg.url);
@@ -1583,7 +1598,9 @@ async function downloadMedia(tabId, key, frameUrl) {
   const id = `${tabId}|${key}`;
   if (Date.now() - (recentSends.get(id) || 0) < REPEAT_MS) return { ok: true };
   recentSends.set(id, Date.now());
+  // klippo:youtube-start
   if (typeof key === "string" && key.startsWith("yt:")) return downloadYoutube(tabId, key);
+  // klippo:youtube-end
   await restored;
   const item = (media.get(tabId) || []).find((m) => m.key === key);
   if (!item) return { ok: false, error: "This video is no longer in the list. Play it again." };
@@ -1644,6 +1661,7 @@ async function handleMessage(msg, sender) {
     case "element-media":
       if (sender.tab && /^https?:/i.test(msg.url || "")) await addElementMedia(sender.tab.id, msg);
       return { ok: true };
+    // klippo:youtube-start
     case "youtube-info": {
       const info = msg.info;
       if (!sender.tab || !info || typeof info.videoId !== "string" || !Array.isArray(info.formats)) return { ok: false };
@@ -1661,6 +1679,7 @@ async function handleMessage(msg, sender) {
         ytState(sender.tab.id).ad = !!msg.ad;
       }
       return { ok: true };
+    // klippo:youtube-end
     case "link-click":
       lastClick = { url: msg.url, alt: !!msg.alt, shift: !!msg.shift, ctrl: !!msg.ctrl, ins: !!msg.ins, time: Date.now() };
       return { ok: true };
@@ -1829,8 +1848,7 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     const n = info.menuItemId === "klippo-last-video" ? 0 : Number(String(info.menuItemId).slice("klippo-video-".length));
     const item = items[n];
     if (item) {
-      if (String(item.key).startsWith("yt:")) await downloadYoutube(tabId, item.key);
-      else await downloadMedia(tabId, item.key, info.frameUrl || info.pageUrl);
+      await downloadMedia(tabId, item.key, info.frameUrl || info.pageUrl);
     }
     return;
   }

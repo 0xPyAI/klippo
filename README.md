@@ -257,7 +257,10 @@ Klippo is an independent, free project.
   sends cookies (of the private window for a private download), referrer and
   user agent, and adds **Download with Klippo** to the right-click menu. If
   Klippo cannot be reached, the browser keeps the download. See
-  `extension/README.md`. The kinds of download it takes:
+  `extension/README.md`. Store packages (Chrome Web Store, Edge Add-ons,
+  Firefox Add-ons) come from `extension/package.ps1`, see
+  `extension/STORE.md`; the privacy policy is `PRIVACY.md`. The kinds of
+  download it takes:
   - **every file type** ("Take browser downloads of all file types" in
     Options > File types, on by default); without it, only the types in the
     list. Web pages that the browser saves stay in the browser.

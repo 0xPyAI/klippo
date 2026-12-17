@@ -670,6 +670,7 @@
     if (media.readyState >= 1) report(media);
   }
 
+  // klippo:youtube-start (left out of the Chrome Web Store package)
   // ---- YouTube: youtube_main.js reads the player's stream list in the page ----
 
   if (/(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname)) {
@@ -717,6 +718,7 @@
     } catch (e) {}
     askInfo(0);
   }
+  // klippo:youtube-end
   send({ type: "get-media" }).then((resp) => {
     if (resp && Array.isArray(resp.items)) setItems(resp.items);
   });

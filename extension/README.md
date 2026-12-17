@@ -8,6 +8,10 @@ and user agent of a download only to the Klippo program on the same PC, which
 uses them only to fetch that file from its own server; there is no tracking
 and nothing goes to anyone else.
 
+Store packages (Chrome Web Store, Edge Add-ons, Firefox Add-ons) come from
+`package.ps1`; see [STORE.md](STORE.md). The Chrome Web Store package has no
+YouTube downloads (the store does not allow them).
+
 ## Chrome, Edge, Brave, Opera, Vivaldi
 
 1. Run `klippo.exe install-host` once (or click **Options > General >

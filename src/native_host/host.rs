@@ -17,6 +17,11 @@ pub const HOST_NAME: &str = "org.klippo.downloader";
 /// ID of the extension in the `extension/chromium` folder (fixed by its manifest key).
 pub const BUNDLED_EXTENSION_ID: &str = "hkfpllhmbmikkeobmbnggbjloggpibef";
 pub const FIREFOX_EXTENSION_ID: &str = "klippo@klippo.local";
+/// The IDs that the Chrome Web Store and Edge Add-ons give the extension.
+/// Add each one after its first upload (extension/STORE.md): the host
+/// manifest then allows it next to the bundled ID. (Firefox keeps
+/// FIREFOX_EXTENSION_ID in every store.)
+pub const STORE_EXTENSION_IDS: &[&str] = &[];
 
 /// Registry keys of the browsers' native messaging hosts (under HKCU).
 const BROWSER_KEYS: [&str; 5] = [
@@ -301,8 +306,10 @@ pub fn register_native_host_for(extension_ids: &[String], targets: BrowserTarget
         .map(|s| s.trim().trim_start_matches("chrome-extension://").trim_end_matches('/').to_string())
         .filter(|s| s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c)))
         .collect();
-    if !ids.iter().any(|i| i == BUNDLED_EXTENSION_ID) {
-        ids.push(BUNDLED_EXTENSION_ID.to_string());
+    for known in std::iter::once(BUNDLED_EXTENSION_ID).chain(STORE_EXTENSION_IDS.iter().copied()) {
+        if !ids.iter().any(|i| i == known) {
+            ids.push(known.to_string());
+        }
     }
     let origins: Vec<String> = ids.iter().map(|id| format!("chrome-extension://{}/", id)).collect();
     let firefox_ids: Vec<&str> = vec![FIREFOX_EXTENSION_ID];
