@@ -57,10 +57,11 @@ form's fields.
   a private window ("Save As"), a file that a page makes goes to Klippo after
   you answer that dialog.
 - **Videos:** when a page plays a video, a **Download this video** button
-  shows above the video's top-right corner. Move the pointer over the video
-  to show it again. With more than one stream (for example 1080p, 720p and
-  360p of an HLS video), the button opens a list. The **×** hides the button
-  for that video.
+  shows above the video's top-right corner, as soon as the first stream is
+  found. A video that waits for a click on play gets the button too. Move
+  the pointer over the video to show it again. With more than one stream
+  (for example 1080p, 720p and 360p of an HLS video), the button opens a
+  list. The **×** hides the button for that video.
 - **Toolbar button:** shows the streams found on the current tab (the badge
   shows how many) and the switch that turns download capture on or off.
 - Right-click a link, video, audio or image and pick **Download with Klippo**
@@ -70,7 +71,14 @@ form's fields.
 ## What the video button finds
 
 - Direct files (MP4, WebM, MKV, MOV, FLV, MP3, M4A, ...) that a page plays,
-  with their size and height (for example "720p · MP4 · 45.3 MB").
+  with the picture height, codec, file size and length, for example
+  "720p · H.264 · MP4 · 45.3 MB · 3:12". The extension reads these details
+  from the first 64 KB of the file (`media_head.js`: MP4, also with the
+  index at the end or fragmented, and WebM). A file without a sound track
+  says "no sound in this video"; a file with only sound is "Audio only".
+- Files that a player loads in parts named in the address (Facebook and
+  Instagram: `bytestart`/`byteend`; `range=0-1048575`) are one entry, and
+  Klippo downloads the whole file.
 - HLS streams (`.m3u8`): each quality of a master playlist (with its codec),
   the length and an estimated size. When the quality has its sound in a
   separate audio playlist (`#EXT-X-MEDIA:TYPE=AUDIO`, as Reddit, X and many
@@ -88,7 +96,8 @@ form's fields.
   (or Vorbis) audio, joined into one WebM (`core/mkvmux.rs`).
 - Split files: a video-only MP4 and an audio-only file from the same folder
   (DASH-style files such as `DASH_720.mp4` and `DASH_AUDIO_128.mp4`) are
-  offered together as "with audio" and joined into one MP4.
+  offered together as "with audio" and joined into one MP4. A video that has
+  its own sound track is not joined with other audio.
 - YouTube videos (watch pages, Shorts, YouTube Music): every quality with
   the size of video plus audio, and "Audio only · M4A". A quality is H.264
   or AV1 in MP4 (joined with AAC audio into one MP4), or VP9 in WebM where
@@ -119,9 +128,21 @@ Limits:
 
 - Live streams (YouTube live and live HLS) are not listed: Klippo does not
   record live streams.
-- DRM-protected HLS (SAMPLE-AES, FairPlay) and DRM-protected DASH streams
-  are not supported; they are listed but
+- DRM-protected HLS (SAMPLE-AES, FairPlay), DRM-protected DASH streams and
+  encrypted MP4 or WebM files are not supported; they are listed but
   marked.
   AES-128 HLS streams are decrypted.
 - Klippo prefers a stream's AAC audio; AC-3 and E-AC-3 audio (TS or packed)
   is joined too.
+
+## Tests
+
+The tests run `background.js` and `media_head.js` in Node with a fake
+extension API (Node 20 or later):
+
+```
+node --test extension/tests/
+```
+
+`KLIPPO_BACKGROUND=<file>` runs them on another copy of `background.js`.
+`chromium/` and `firefox/` must have the same script files; a test checks this.
