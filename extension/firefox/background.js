@@ -752,16 +752,22 @@ async function addMedia(tabId, item) {
   markAudio(tabId, item);
   const list = media.get(tabId) || [];
   const existing = list.find((m) => m.key === item.key);
+  // A player asks for the same file many times (one part at a time): tell the
+  // page only about a real change.
+  let fresh = !existing;
   if (existing) {
     for (const [k, v] of Object.entries(item)) {
-      if (v !== null && v !== undefined && v !== "" && k !== "time") existing[k] = v;
+      if (v !== null && v !== undefined && v !== "" && k !== "time" && existing[k] !== v) {
+        existing[k] = v;
+        fresh = true;
+      }
     }
   } else {
     list.push(item);
     while (list.length > MAX_ITEMS) list.shift();
   }
   media.set(tabId, list);
-  changed(tabId);
+  if (fresh) changed(tabId);
   // Qualities from a master playlist are read only when the player loads them.
   if (item.kind === "hls" && !item.parent) inspectPlaylist(tabId, item.key);
   if (item.kind === "dash" && !item.parent) inspectManifest(tabId, item.key);
@@ -872,19 +878,25 @@ function visibleItems(tabId) {
   return youtubeItems(tabId).concat(found);
 }
 
+// The list goes to the page at once, then at most once in NOTIFY_MS. (A timer
+// that restarts at each change held the list back while a player loaded parts.)
+const NOTIFY_MS = 200;
 const notifyTimers = new Map();
+const lastNotify = new Map();
 function changed(tabId) {
   persist();
-  clearTimeout(notifyTimers.get(tabId));
+  if (notifyTimers.has(tabId)) return; // the notice on its way carries this change too
+  const wait = Math.max(0, NOTIFY_MS - (Date.now() - (lastNotify.get(tabId) || 0)));
   notifyTimers.set(
     tabId,
     setTimeout(() => {
       notifyTimers.delete(tabId);
+      lastNotify.set(tabId, Date.now());
       refreshBadge(tabId);
       const items = visibleItems(tabId);
       Promise.resolve(api.tabs.sendMessage(tabId, { type: "klippo-media", items })).catch(() => {});
       Promise.resolve(api.runtime.sendMessage({ type: "klippo-popup-media", tabId, items })).catch(() => {});
-    }, 200)
+    }, wait)
   );
 }
 
@@ -1001,6 +1013,7 @@ api.tabs.onUpdated.addListener((tabId, info) => {
 
 api.tabs.onRemoved.addListener((tabId) => {
   tabUrls.delete(tabId);
+  lastNotify.delete(tabId);
   segmentFiles.delete(tabId);
   audioPlaylists.delete(tabId);
   audioDetails.delete(tabId);

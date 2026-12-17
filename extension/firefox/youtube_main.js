@@ -81,4 +81,6 @@
       post({ kind: "ad", ad });
     }
   }, 1000);
+  // content.js can start first: tell it that questions now get an answer.
+  post({ kind: "changed" });
 })();
