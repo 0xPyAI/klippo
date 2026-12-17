@@ -55,7 +55,6 @@ pub fn render_about_modal(app: &mut KlippoApp, ctx: &Context) {
         });
         ui.add_space(6.0);
         ui.label("Klippo is free and open source. © Klippo authors.");
-        note(ui, "Klippo is an independent project with no affiliation to Tonec FZE. It uses none of Tonec's code or images.");
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
