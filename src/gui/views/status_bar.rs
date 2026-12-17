@@ -1,48 +1,42 @@
 use std::time::Duration;
-use eframe::egui::{Color32, RichText, Ui, Vec2};
+
 use crate::gui::state::{format_bytes, DownloadStatus, KlippoApp};
+use crate::gui::theme;
+use eframe::egui::{self, RichText, Ui};
+
+pub fn total_speed(app: &KlippoApp) -> String {
+    let speed: f64 = app.downloads.iter().filter(|d| d.status.is_active()).map(|d| d.speed_bps).sum();
+    format!("{}/s", format_bytes(speed as u64))
+}
 
 pub fn render_status_bar(app: &mut KlippoApp, ui: &mut Ui) {
     if app.status_message.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(8)) {
         app.status_message = None;
     }
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
-
-        let total = app.downloads.len();
+    let look = theme::current(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.;
         let active = app.downloads.iter().filter(|d| d.status.is_active()).count();
         let completed = app.downloads.iter().filter(|d| d.status == DownloadStatus::Completed).count();
-
-        ui.label(RichText::new(format!("📊 Total: {} | Active: {} | Complete: {}", total, active, completed)).size(11.0));
-
-        ui.separator();
-
-        let running: Vec<String> = app.running_queues.iter().map(|q| app.queue_name(*q)).collect();
-        if running.is_empty() {
-            ui.label(RichText::new("⏱ Queues: stopped").size(11.0));
-        } else {
+        let summary = format!("{} total   ·   {active} active   ·   {completed} completed", app.downloads.len());
+        ui.label(RichText::new(summary).size(12.).color(look.text_secondary));
+        if let Some((ref message, _)) = app.status_message {
+            ui.label(RichText::new(message).size(12.).color(look.accent));
+        } else if app.any_queue_running() {
+            let running: Vec<_> = app.running_queues.iter().map(|q| app.queue_name(*q)).collect();
             let queued = app
                 .downloads
                 .iter()
                 .filter(|d| d.queue.is_some_and(|q| app.running_queues.contains(&q)) && d.status != DownloadStatus::Completed)
                 .count();
-            ui.label(RichText::new(format!("🚀 Running: {} ({} files)", running.join(", "), queued)).size(11.0).color(ui.visuals().warn_fg_color));
+            let message = format!("{} running ({queued} files)", running.join(", "));
+            ui.add(egui::Label::new(RichText::new(&message).color(look.success)).truncate()).on_hover_text(message);
+        } else {
+            ui.label(RichText::new("Queues stopped").size(12.).color(look.text_secondary));
         }
-
-        if let Some((ref msg, _)) = app.status_message {
-            ui.separator();
-            ui.label(RichText::new(msg).size(11.0).color(Color32::from_rgb(33, 150, 243)));
+        if let Some(limit) = app.limit_text() {
+            ui.label(RichText::new(limit).size(12.).color(look.warning));
         }
-
-        ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
-            if let Some(limit) = app.limit_text() {
-                ui.label(RichText::new(format!("🛡 {limit}")).size(11.0).color(Color32::from_rgb(255, 152, 0)));
-                ui.separator();
-            }
-
-            let global_bps: f64 = app.downloads.iter().filter(|d| d.status == DownloadStatus::Downloading).map(|d| d.speed_bps).sum();
-            ui.label(RichText::new(format!("⚡ Speed: {}/s", format_bytes(global_bps as u64))).size(11.0));
-        });
+        ui.label(RichText::new(total_speed(app)).font(theme::semibold(12.)));
     });
 }

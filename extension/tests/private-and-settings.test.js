@@ -69,6 +69,6 @@ test("the panel gets Klippo's settings also while the first read is on its way",
   // background.js reads the settings when it starts; content.js asks at once.
   const listener = bg.listeners["runtime.onMessage"][0];
   const answer = await new Promise((resolve) => listener({ type: "get-panel-config" }, { tab: { id: 1 } }, resolve));
-  assert.deepEqual(plain(answer), { panel: { mini: true, types: ["mp4"] } });
+  assert.deepEqual(plain(answer), { panel: { mini: true, types: ["mp4"] }, magnet: false });
   assert.equal(reads, 1, "one read for both");
 });

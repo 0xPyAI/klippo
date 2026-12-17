@@ -1,46 +1,13 @@
-//! Icons drawn with the painter, in the style of a classic download manager: thin line icons
-//! with a color accent on the toolbar, small filled icons in the tree and the
-//! list. They are Klippo's own drawings (no copied bitmaps).
+//! Klippo's logo and scalable line icons. All paths use a 24-point grid.
 
-use eframe::egui::{epaint::PathShape, pos2, Color32, Painter, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
+use eframe::egui::{epaint::PathShape, pos2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use crate::gui::state::Category;
-use crate::gui::theme::IdmTheme;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolIcon {
-    AddUrl,
-    Resume,
-    Stop,
-    StopAll,
-    Delete,
-    DeleteCompleted,
-    Options,
-    Scheduler,
-    StartQueue,
-    StopQueue,
-    Grabber,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmallIcon {
-    FolderOpen,
-    Folder,
-    Category(Category),
-    Unfinished,
-    Finished,
-    Queues,
-    Queue,
-}
+use crate::gui::theme::Theme;
 
 /// Maps a point of the unit square onto `r`.
 fn at(r: Rect, x: f32, y: f32) -> Pos2 {
     pos2(r.left() + x * r.width(), r.top() + y * r.height())
-}
-
-fn polyline(p: &Painter, r: Rect, pts: &[(f32, f32)], closed: bool, stroke: Stroke) {
-    let points = pts.iter().map(|&(x, y)| at(r, x, y)).collect();
-    p.add(if closed { PathShape::closed_line(points, stroke) } else { PathShape::line(points, stroke) });
 }
 
 fn filled(p: &Painter, r: Rect, pts: &[(f32, f32)], fill: Color32, stroke: Stroke) {
@@ -83,263 +50,263 @@ pub fn logo(p: &Painter, r: Rect) {
     }
 }
 
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Add,
+    Close,
+    Sidebar,
+    Search,
+    Filter,
+    Columns,
+    List,
+    More,
+    Play,
+    Pause,
+    Stop,
+    Delete,
+    Retry,
+    Check,
+    Error,
+    Download,
+    Clock,
+    Queue,
+    Calendar,
+    Settings,
+    Speed,
+    Sun,
+    Moon,
+    Stream,
+    Folder,
+    Link,
+    Category(Category),
 }
 
-/// Two-tone colors of the toolbar icons, in classic hues (every enabled icon
-/// is colored; disabled ones are grey).
-fn accent(icon: ToolIcon, theme: &IdmTheme) -> (Color32, Color32) {
-    let rgb = Color32::from_rgb;
-    let (a, b) = match icon {
-        ToolIcon::AddUrl => (rgb(64, 182, 150), rgb(110, 205, 175)),
-        ToolIcon::Resume => (rgb(60, 150, 230), rgb(90, 200, 230)),
-        ToolIcon::Stop => (rgb(150, 100, 210), rgb(225, 95, 150)),
-        ToolIcon::StopAll => (rgb(230, 85, 110), rgb(240, 140, 120)),
-        ToolIcon::Delete => (rgb(240, 85, 100), rgb(240, 135, 110)),
-        ToolIcon::DeleteCompleted => (rgb(200, 80, 160), rgb(130, 95, 215)),
-        ToolIcon::Options => (rgb(110, 110, 235), rgb(150, 120, 240)),
-        ToolIcon::Scheduler => (rgb(238, 160, 90), rgb(205, 125, 70)),
-        ToolIcon::StartQueue => (rgb(70, 150, 150), rgb(80, 170, 225)),
-        ToolIcon::StopQueue => (rgb(110, 90, 225), rgb(225, 70, 140)),
-        ToolIcon::Grabber => (rgb(150, 100, 225), rgb(240, 150, 80)),
+impl Icon {
+    pub fn paint(self, p: &Painter, r: Rect, color: Color32) {
+        let unit = r.width() / 24.0;
+        let stroke = Stroke::new((1.9 * unit).max(1.15), color);
+        let pt = |x: i32, y: i32| r.min + Vec2::new(x as f32, y as f32) * unit;
+        let line = |pairs: &[(i32, i32)]| {
+            p.add(PathShape::line(pairs.iter().map(|&(x, y)| pt(x, y)).collect(), stroke));
+        };
+        let outline = |x, y, w, h, radius: f32| {
+            p.rect_stroke(Rect::from_min_max(pt(x, y), pt(x + w, y + h)), radius * unit, stroke);
+        };
+        let dot = |x, y, radius: f32| {
+            p.circle_filled(pt(x, y), radius * unit, color);
+        };
+        let circle = || {
+            p.circle_stroke(r.center(), 9.5 * unit, stroke);
+        };
+        match self {
+            Self::Add => {
+                line(&[(12, 3), (12, 21)]);
+                line(&[(3, 12), (21, 12)]);
+            }
+            Self::Close => {
+                line(&[(5, 5), (19, 19)]);
+                line(&[(5, 19), (19, 5)]);
+            }
+            Self::Sidebar | Self::Columns => {
+                outline(2, 4, 20, 16, 3.);
+                line(&[(9, 4), (9, 20)]);
+                if self == Self::Columns {
+                    line(&[(15, 4), (15, 20)]);
+                }
+            }
+            Self::Search => {
+                p.circle_stroke(pt(10, 10), 7.0 * unit, stroke);
+                line(&[(15, 15), (21, 21)]);
+            }
+            Self::Filter => {
+                for (y, x) in [(7, 9), (17, 15)] {
+                    line(&[(2, y), (x - 3, y)]);
+                    p.circle_stroke(pt(x, y), 3.0 * unit, stroke);
+                    line(&[(x + 3, y), (22, y)]);
+                }
+            }
+            Self::More => {
+                for x in [4, 12, 20] {
+                    dot(x, 12, 1.9);
+                }
+            }
+            Self::List => {
+                for y in [5, 12, 19] {
+                    dot(4, y, 1.4);
+                    line(&[(8, y), (22, y)]);
+                }
+            }
+            Self::Play => {
+                p.add(Shape::convex_polygon(vec![pt(6, 3), pt(21, 12), pt(6, 21)], color, Stroke::NONE));
+            }
+            Self::Pause => {
+                for x in [6, 14] {
+                    p.rect_filled(Rect::from_min_max(pt(x, 4), pt(x + 4, 20)), unit, color);
+                }
+            }
+            Self::Stop => {
+                p.rect_filled(Rect::from_min_max(pt(5, 5), pt(19, 19)), 2.0 * unit, color);
+            }
+            Self::Retry => {
+                let points = (0..=24)
+                    .map(|i| {
+                        let angle = -2.6 + i as f32 * 5.4 / 24.;
+                        r.center() + Vec2::angled(angle) * 9.0 * unit
+                    })
+                    .collect();
+                p.add(PathShape::line(points, stroke));
+                line(&[(4, 1), (4, 8), (11, 8)]);
+            }
+            Self::Delete => {
+                line(&[(2, 6), (22, 6)]);
+                line(&[(9, 6), (9, 3), (15, 3), (15, 6)]);
+                line(&[(5, 6), (6, 21), (18, 21), (19, 6)]);
+                for x in [10, 14] {
+                    line(&[(x, 10), (x, 17)]);
+                }
+            }
+            Self::Check => {
+                circle();
+                line(&[(7, 12), (11, 16), (17, 9)]);
+            }
+            Self::Error => {
+                circle();
+                line(&[(12, 6), (12, 14)]);
+                dot(12, 17, 1.25);
+            }
+            Self::Download => {
+                line(&[(12, 2), (12, 15)]);
+                line(&[(6, 9), (12, 15), (18, 9)]);
+                line(&[(3, 15), (3, 20), (21, 20), (21, 15)]);
+            }
+            Self::Clock => {
+                circle();
+                line(&[(12, 6), (12, 12), (16, 15)]);
+            }
+            Self::Queue => {
+                for y in [5, 12, 19] {
+                    line(&[(2, y), (if y == 5 { 22 } else { 12 }, y)]);
+                }
+                line(&[(16, 10), (22, 15), (16, 20), (16, 10)]);
+            }
+            Self::Calendar => {
+                outline(3, 5, 18, 16, 3.);
+                line(&[(3, 10), (21, 10)]);
+                for x in [8, 16] {
+                    line(&[(x, 2), (x, 8)]);
+                }
+                line(&[(9, 15), (11, 17), (15, 13)]);
+            }
+            Self::Settings => {
+                p.circle_stroke(r.center(), 3.5 * unit, stroke);
+                let points = (0..8)
+                    .flat_map(|k| {
+                        [(-0.5, 8.), (-0.28, 8.), (-0.18, 10.5), (0.18, 10.5), (0.28, 8.)]
+                            .map(|(offset, len)| r.center() + Vec2::angled((k as f32 + offset) * std::f32::consts::FRAC_PI_4) * len * unit)
+                    })
+                    .collect();
+                p.add(PathShape::closed_line(points, stroke));
+            }
+            Self::Speed => {
+                let points = (0..=28).map(|i| pt(12, 14) + Vec2::angled(2.7 + i as f32 * 4.02 / 28.) * 10. * unit).collect();
+                p.add(PathShape::line(points, stroke));
+                line(&[(12, 14), (17, 8)]);
+                dot(12, 14, 2.);
+            }
+            Self::Sun => {
+                p.circle_stroke(r.center(), 4.5 * unit, stroke);
+                for i in 0..8 {
+                    let d = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4) * unit;
+                    p.line_segment([r.center() + d * 7., r.center() + d * 11.], stroke);
+                }
+            }
+            Self::Moon => {
+                line(&[
+                    (10, 3),
+                    (9, 6),
+                    (9, 9),
+                    (10, 12),
+                    (12, 14),
+                    (15, 15),
+                    (18, 15),
+                    (21, 14),
+                    (20, 17),
+                    (17, 20),
+                    (14, 21),
+                    (10, 21),
+                    (6, 19),
+                    (4, 16),
+                    (3, 12),
+                    (4, 8),
+                    (7, 5),
+                    (10, 3),
+                ]);
+            }
+            Self::Stream | Self::Category(Category::Video) => {
+                outline(2, 4, 20, 16, 3.5);
+                p.add(Shape::convex_polygon(vec![pt(10, 8), pt(16, 12), pt(10, 16)], color, Stroke::NONE));
+            }
+            Self::Folder | Self::Category(Category::User(_) | Category::General) => {
+                line(&[(2, 8), (2, 5), (3, 4), (9, 4), (12, 7), (21, 7), (22, 8), (22, 19), (21, 20), (3, 20), (2, 19), (2, 8)]);
+                line(&[(2, 10), (22, 10)]);
+            }
+            Self::Category(Category::Music) => {
+                line(&[(9, 17), (9, 6), (20, 3), (20, 15)]);
+                line(&[(9, 10), (20, 7)]);
+                dot(6, 18, 3.5);
+                dot(17, 16, 3.5);
+            }
+            Self::Category(Category::Documents) => {
+                line(&[(5, 2), (14, 2), (20, 8), (20, 22), (5, 22), (5, 2)]);
+                line(&[(14, 2), (14, 8), (20, 8)]);
+                line(&[(8, 12), (16, 12)]);
+                line(&[(8, 16), (14, 16)]);
+            }
+            Self::Category(Category::Compressed) => {
+                outline(2, 3, 20, 5, 1.5);
+                line(&[(4, 8), (4, 20), (20, 20), (20, 8)]);
+                line(&[(9, 12), (15, 12)]);
+            }
+            Self::Category(Category::Programs) => {
+                for (x, y) in [(3, 3), (14, 3), (3, 14), (14, 14)] {
+                    outline(x, y, 7, 7, 1.5);
+                }
+            }
+            Self::Link => {
+                line(&[(10, 7), (14, 3), (17, 2), (20, 3), (22, 6), (21, 10), (17, 14)]);
+                line(&[(14, 17), (10, 21), (7, 22), (4, 21), (2, 18), (3, 14), (7, 10)]);
+                line(&[(8, 16), (16, 8)]);
+            }
+        }
+    }
+}
+
+/// One consistent color and pictogram per file type, from the download list to file info.
+pub fn file_tile(p: &Painter, r: Rect, category: Category, theme: &Theme) {
+    let color = match category {
+        Category::Video => theme.violet,
+        Category::Music => theme.pink,
+        Category::Compressed => theme.warning,
+        Category::Programs => theme.teal,
+        Category::Documents => theme.accent,
+        _ => theme.text_secondary,
     };
-    if theme.dark {
-        (mix(a, Color32::WHITE, 0.12), mix(b, Color32::WHITE, 0.12))
-    } else {
-        (a, b)
-    }
+    p.rect_filled(r, r.width() * 0.25, theme.tint(color));
+    Icon::Category(category).paint(p, r.shrink(r.width() * 0.21), color);
 }
 
-/// A toolbar icon in `r` (about 30 x 30 points).
-pub fn tool(p: &Painter, r: Rect, icon: ToolIcon, enabled: bool, theme: &IdmTheme) {
-    let (main, second) = if enabled { accent(icon, theme) } else { (theme.icon_disabled, theme.icon_disabled) };
-    let w = (r.width() / 15.0).max(1.4);
-    let s = Stroke::new(w, main);
-    let s2 = Stroke::new(w, second);
-    let bg = theme.toolbar_bg;
-    match icon {
-        ToolIcon::AddUrl => {
-            let (a, b) = (0.38, 0.62);
-            polyline(
-                p,
-                r,
-                &[(a, 0.1), (b, 0.1), (b, a), (0.9, a), (0.9, b), (b, b), (b, 0.9), (a, 0.9), (a, b), (0.1, b), (0.1, a), (a, a)],
-                true,
-                s,
-            );
-        }
-        ToolIcon::Resume => {
-            p.circle_stroke(at(r, 0.5, 0.5), r.width() * 0.42, s);
-            polyline(p, r, &[(0.5, 0.27), (0.5, 0.7)], false, s);
-            polyline(p, r, &[(0.34, 0.54), (0.5, 0.7), (0.66, 0.54)], false, s);
-        }
-        ToolIcon::Stop => {
-            p.circle_stroke(at(r, 0.5, 0.5), r.width() * 0.42, s);
-            p.rect_stroke(Rect::from_min_max(at(r, 0.36, 0.36), at(r, 0.64, 0.64)), Rounding::same(2.0), s);
-        }
-        ToolIcon::StopAll => {
-            // An open hand: four fingers, a thumb and the palm.
-            for (i, x) in [0.3, 0.44, 0.58, 0.72].iter().enumerate() {
-                let top = [0.2, 0.1, 0.13, 0.22][i];
-                let rect = Rect::from_min_max(at(r, x - 0.055, top), at(r, x + 0.055, 0.6));
-                p.rect_filled(rect, Rounding::same(r.width() * 0.055), bg);
-                p.rect_stroke(rect, Rounding::same(r.width() * 0.055), s);
-            }
-            polyline(p, r, &[(0.245, 0.55), (0.25, 0.72), (0.36, 0.9), (0.68, 0.9), (0.775, 0.72), (0.775, 0.55)], false, s);
-            polyline(p, r, &[(0.245, 0.6), (0.15, 0.48), (0.08, 0.52), (0.2, 0.75)], false, s);
-        }
-        ToolIcon::Delete | ToolIcon::DeleteCompleted => {
-            polyline(p, r, &[(0.18, 0.24), (0.82, 0.24)], false, s);
-            polyline(p, r, &[(0.38, 0.24), (0.4, 0.12), (0.6, 0.12), (0.62, 0.24)], false, s);
-            polyline(p, r, &[(0.25, 0.3), (0.31, 0.9), (0.69, 0.9), (0.75, 0.3)], false, s);
-            if icon == ToolIcon::Delete {
-                polyline(p, r, &[(0.42, 0.42), (0.43, 0.78)], false, s);
-                polyline(p, r, &[(0.58, 0.42), (0.57, 0.78)], false, s);
-            } else {
-                polyline(p, r, &[(0.36, 0.58), (0.47, 0.7), (0.66, 0.45)], false, s2);
-            }
-        }
-        ToolIcon::Options => {
-            // A gear: eight teeth around a ring.
-            let c = at(r, 0.5, 0.5);
-            let (outer, inner) = (r.width() * 0.45, r.width() * 0.33);
-            let mut pts = Vec::new();
-            for i in 0..8 {
-                let base = i as f32 * std::f32::consts::TAU / 8.0;
-                for (da, rad) in [(-0.2, inner), (-0.12, outer), (0.12, outer), (0.2, inner)] {
-                    let a = base + da;
-                    pts.push(c + Vec2::new(a.cos(), a.sin()) * rad);
-                }
-            }
-            p.add(PathShape::closed_line(pts, s));
-            p.circle_stroke(c, r.width() * 0.14, s2);
-        }
-        ToolIcon::Scheduler => {
-            let c = at(r, 0.5, 0.56);
-            p.circle_stroke(c, r.width() * 0.34, s);
-            polyline(p, r, &[(0.14, 0.26), (0.24, 0.14), (0.34, 0.12)], false, s);
-            polyline(p, r, &[(0.86, 0.26), (0.76, 0.14), (0.66, 0.12)], false, s);
-            polyline(p, r, &[(0.5, 0.36), (0.5, 0.56), (0.63, 0.65)], false, s2);
-            polyline(p, r, &[(0.3, 0.84), (0.22, 0.93)], false, s);
-            polyline(p, r, &[(0.7, 0.84), (0.78, 0.93)], false, s);
-        }
-        ToolIcon::StartQueue | ToolIcon::StopQueue => {
-            let back = Rect::from_min_max(at(r, 0.32, 0.1), at(r, 0.9, 0.66));
-            let front = Rect::from_min_max(at(r, 0.1, 0.32), at(r, 0.68, 0.9));
-            let round = Rounding::same(r.width() * 0.08);
-            p.rect_stroke(back, round, s);
-            p.rect_filled(front.expand(w), round, bg);
-            p.rect_stroke(front, round, s);
-            if icon == ToolIcon::StartQueue {
-                polyline(p, r, &[(0.39, 0.45), (0.39, 0.76)], false, s2);
-                polyline(p, r, &[(0.28, 0.65), (0.39, 0.76), (0.5, 0.65)], false, s2);
-            } else {
-                p.rect_stroke(Rect::from_min_max(at(r, 0.28, 0.5), at(r, 0.5, 0.72)), Rounding::same(1.5), s2);
-            }
-        }
-        ToolIcon::Grabber => {
-            p.rect_stroke(Rect::from_min_max(at(r, 0.1, 0.14), at(r, 0.9, 0.7)), Rounding::same(r.width() * 0.06), s);
-            filled(p, r, &[(0.43, 0.3), (0.43, 0.54), (0.6, 0.42)], main, Stroke::NONE);
-            polyline(p, r, &[(0.2, 0.86), (0.8, 0.86)], false, s2);
-            polyline(p, r, &[(0.5, 0.7), (0.5, 0.86)], false, s2);
-        }
-    }
-}
-
-/// Classic yellow folder (closed or open).
-fn folder(p: &Painter, r: Rect, open: bool, body: Color32) {
-    let edge = Stroke::new(1.0_f32, mix(body, Color32::BLACK, 0.35));
-    filled(p, r, &[(0.06, 0.2), (0.4, 0.2), (0.48, 0.3), (0.94, 0.3), (0.94, 0.86), (0.06, 0.86)], mix(body, Color32::BLACK, 0.12), edge);
-    if open {
-        filled(p, r, &[(0.2, 0.44), (1.0, 0.44), (0.86, 0.86), (0.06, 0.86)], mix(body, Color32::WHITE, 0.25), edge);
-    } else {
-        p.rect_filled(Rect::from_min_max(at(r, 0.06, 0.38), at(r, 0.94, 0.86)), Rounding::ZERO, body);
-        p.rect_stroke(Rect::from_min_max(at(r, 0.06, 0.38), at(r, 0.94, 0.86)), Rounding::ZERO, edge);
-    }
-}
-
-fn doc_page(p: &Painter, r: Rect) {
-    let edge = Stroke::new(1.0_f32, Color32::from_rgb(130, 130, 130));
-    filled(p, r, &[(0.2, 0.06), (0.62, 0.06), (0.82, 0.26), (0.82, 0.94), (0.2, 0.94)], Color32::from_rgb(250, 250, 250), edge);
-    polyline(p, r, &[(0.62, 0.06), (0.62, 0.26), (0.82, 0.26)], false, edge);
-    for y in [0.42, 0.56, 0.7, 0.84] {
-        polyline(p, r, &[(0.3, y), (0.72, y)], false, Stroke::new(1.0_f32, Color32::from_rgb(120, 150, 210)));
-    }
-}
-
-/// A 16 x 16 icon for the category tree and the file list.
-pub fn small(p: &Painter, r: Rect, icon: SmallIcon) {
-    let yellow = Color32::from_rgb(246, 202, 84);
-    match icon {
-        SmallIcon::FolderOpen => folder(p, r, true, yellow),
-        SmallIcon::Folder => folder(p, r, false, yellow),
-        SmallIcon::Unfinished => {
-            folder(p, r, false, Color32::from_rgb(118, 196, 96));
-            let arrow = Stroke::new(1.6_f32, Color32::from_rgb(20, 110, 40));
-            polyline(p, r, &[(0.5, 0.42), (0.5, 0.78)], false, arrow);
-            polyline(p, r, &[(0.36, 0.64), (0.5, 0.78), (0.64, 0.64)], false, arrow);
-        }
-        SmallIcon::Finished => {
-            folder(p, r, false, Color32::from_rgb(120, 170, 235));
-            polyline(p, r, &[(0.3, 0.6), (0.45, 0.75), (0.74, 0.46)], false, Stroke::new(1.8_f32, Color32::from_rgb(255, 255, 255)));
-        }
-        SmallIcon::Queues => {
-            folder(p, Rect::from_min_size(at(r, 0.16, 0.0), r.size() * 0.84), false, mix(yellow, Color32::WHITE, 0.2));
-            folder(p, Rect::from_min_size(at(r, 0.0, 0.16), r.size() * 0.84), false, yellow);
-        }
-        SmallIcon::Queue => {
-            let edge = Stroke::new(1.0_f32, Color32::from_rgb(70, 110, 190));
-            p.rect_filled(Rect::from_min_max(at(r, 0.3, 0.1), at(r, 0.92, 0.66)), Rounding::same(1.0), Color32::from_rgb(200, 220, 250));
-            p.rect_stroke(Rect::from_min_max(at(r, 0.3, 0.1), at(r, 0.92, 0.66)), Rounding::same(1.0), edge);
-            p.rect_filled(Rect::from_min_max(at(r, 0.08, 0.34), at(r, 0.7, 0.9)), Rounding::same(1.0), Color32::from_rgb(120, 160, 230));
-            p.rect_stroke(Rect::from_min_max(at(r, 0.08, 0.34), at(r, 0.7, 0.9)), Rounding::same(1.0), edge);
-        }
-        SmallIcon::Category(cat) => match cat {
-            Category::Compressed => {
-                let edge = Stroke::new(1.0_f32, Color32::from_rgb(150, 110, 20));
-                p.rect_filled(Rect::from_min_max(at(r, 0.16, 0.06), at(r, 0.84, 0.94)), Rounding::same(1.0), yellow);
-                p.rect_stroke(Rect::from_min_max(at(r, 0.16, 0.06), at(r, 0.84, 0.94)), Rounding::same(1.0), edge);
-                for (i, y) in [0.14, 0.26, 0.38, 0.5].iter().enumerate() {
-                    let x = if i % 2 == 0 { 0.42 } else { 0.5 };
-                    p.rect_filled(Rect::from_min_max(at(r, x, *y), at(r, x + 0.1, y + 0.08)), Rounding::ZERO, Color32::from_rgb(110, 80, 20));
-                }
-                p.rect_stroke(Rect::from_min_max(at(r, 0.4, 0.62), at(r, 0.6, 0.84)), Rounding::ZERO, Stroke::new(1.0_f32, Color32::from_rgb(110, 80, 20)));
-            }
-            Category::Documents | Category::General => doc_page(p, r),
-            Category::User(_) => folder(p, r, false, yellow),
-            Category::Music => {
-                let blue = Color32::from_rgb(52, 132, 228);
-                p.circle_filled(at(r, 0.3, 0.78), r.width() * 0.16, blue);
-                p.circle_filled(at(r, 0.74, 0.68), r.width() * 0.16, blue);
-                let s = Stroke::new(r.width() * 0.1, blue);
-                polyline(p, r, &[(0.42, 0.78), (0.42, 0.18)], false, s);
-                polyline(p, r, &[(0.86, 0.68), (0.86, 0.08)], false, s);
-                filled(p, r, &[(0.42, 0.14), (0.9, 0.04), (0.9, 0.2), (0.42, 0.3)], blue, Stroke::NONE);
-            }
-            Category::Programs => {
-                let edge = Stroke::new(1.0_f32, Color32::from_rgb(60, 80, 140));
-                p.rect_filled(Rect::from_min_max(at(r, 0.06, 0.16), at(r, 0.94, 0.86)), Rounding::same(1.0), Color32::from_rgb(245, 245, 250));
-                p.rect_filled(Rect::from_min_max(at(r, 0.06, 0.16), at(r, 0.94, 0.36)), Rounding::ZERO, Color32::from_rgb(80, 110, 210));
-                p.rect_stroke(Rect::from_min_max(at(r, 0.06, 0.16), at(r, 0.94, 0.86)), Rounding::same(1.0), edge);
-            }
-            Category::Video => {
-                let dark = Color32::from_rgb(70, 76, 90);
-                p.rect_filled(Rect::from_min_max(at(r, 0.06, 0.14), at(r, 0.94, 0.86)), Rounding::same(1.0), dark);
-                p.rect_filled(Rect::from_min_max(at(r, 0.24, 0.24), at(r, 0.76, 0.76)), Rounding::ZERO, Color32::from_rgb(110, 190, 245));
-                for y in [0.2, 0.42, 0.64] {
-                    p.rect_filled(Rect::from_min_max(at(r, 0.1, y), at(r, 0.18, y + 0.12)), Rounding::ZERO, Color32::WHITE);
-                    p.rect_filled(Rect::from_min_max(at(r, 0.82, y), at(r, 0.9, y + 0.12)), Rounding::ZERO, Color32::WHITE);
-                }
-            }
-        },
-    }
-}
-
-/// A small chevron for tree nodes: pointing down when `open`.
 pub fn chevron(p: &Painter, center: Pos2, open: bool, color: Color32) {
-    let d = 3.5;
-    let pts = if open {
-        vec![center + Vec2::new(-d, -d / 2.0), center + Vec2::new(0.0, d / 2.0), center + Vec2::new(d, -d / 2.0)]
-    } else {
-        vec![center + Vec2::new(-d / 2.0, -d), center + Vec2::new(d / 2.0, 0.0), center + Vec2::new(-d / 2.0, d)]
-    };
-    p.add(PathShape::line(pts, Stroke::new(1.2_f32, color)));
-}
-
-/// The [+] / [-] box of a Windows tree view, as the Categories tree has.
-pub fn plus_box(p: &Painter, center: Pos2, open: bool, border: Color32, sign: Color32) {
-    let r = Rect::from_center_size(center, Vec2::splat(7.2));
-    p.rect_stroke(r, Rounding::ZERO, Stroke::new(0.8_f32, border));
-    let s = Stroke::new(0.8_f32, sign);
-    p.hline(r.left() + 1.6..=r.right() - 1.6, center.y, s);
-    if !open {
-        p.vline(center.x, r.top() + 1.6..=r.bottom() - 1.6, s);
-    }
-}
-
-/// The dotted guide lines of a Windows tree view.
-pub fn dotted_hline(p: &Painter, x1: f32, x2: f32, y: f32, color: Color32) {
-    let mut x = x1;
-    while x < x2 {
-        p.rect_filled(Rect::from_min_size(pos2(x, y), Vec2::splat(1.0)), Rounding::ZERO, color);
-        x += 2.0;
-    }
-}
-
-pub fn dotted_vline(p: &Painter, x: f32, y1: f32, y2: f32, color: Color32) {
-    let mut y = y1;
-    while y < y2 {
-        p.rect_filled(Rect::from_min_size(pos2(x, y), Vec2::splat(1.0)), Rounding::ZERO, color);
-        y += 2.0;
-    }
+    let offsets = if open { [(-4., -2.), (0., 2.), (4., -2.)] } else { [(-2., -4.), (2., 0.), (-2., 4.)] };
+    let points = offsets.into_iter().map(|(x, y)| center + Vec2::new(x, y)).collect();
+    p.add(PathShape::line(points, Stroke::new(1.5_f32, color)));
 }
 
 /// The 32-point picture at the top-left of an Options page or dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageIcon {
     General,
+    Video,
+    Web,
     FileTypes,
     SaveTo,
     Downloads,
@@ -351,96 +318,18 @@ pub enum PageIcon {
     Scheduler,
 }
 
-fn globe(p: &Painter, r: Rect) {
-    let c = r.center();
-    let rad = r.width() / 2.0;
-    p.circle_filled(c, rad, Color32::from_rgb(52, 120, 214));
-    p.circle_filled(c + Vec2::new(-rad * 0.25, -rad * 0.25), rad * 0.55, Color32::from_rgb(96, 168, 240));
-    filled(p, r, &[(0.3, 0.25), (0.55, 0.3), (0.5, 0.55), (0.3, 0.5)], Color32::from_rgb(90, 180, 90), Stroke::NONE);
-    filled(p, r, &[(0.6, 0.6), (0.8, 0.55), (0.75, 0.8), (0.6, 0.78)], Color32::from_rgb(90, 180, 90), Stroke::NONE);
-    p.circle_stroke(c, rad, Stroke::new(1.0_f32, Color32::from_rgb(30, 80, 160)));
-}
-
-fn monitor(p: &Painter, r: Rect) {
-    let edge = Stroke::new(1.0_f32, Color32::from_rgb(70, 80, 100));
-    p.rect_filled(Rect::from_min_max(at(r, 0.05, 0.05), at(r, 0.95, 0.72)), Rounding::same(1.5), Color32::from_rgb(225, 230, 240));
-    p.rect_filled(Rect::from_min_max(at(r, 0.12, 0.12), at(r, 0.88, 0.62)), Rounding::ZERO, Color32::from_rgb(70, 140, 220));
-    p.rect_stroke(Rect::from_min_max(at(r, 0.05, 0.05), at(r, 0.95, 0.72)), Rounding::same(1.5), edge);
-    filled(p, r, &[(0.38, 0.72), (0.62, 0.72), (0.7, 0.92), (0.3, 0.92)], Color32::from_rgb(150, 155, 170), Stroke::NONE);
-}
-
-fn sub(r: Rect, x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
-    Rect::from_min_max(at(r, x0, y0), at(r, x1, y1))
-}
-
-pub fn page(p: &Painter, r: Rect, icon: PageIcon) {
-    match icon {
-        PageIcon::General => {
-            monitor(p, sub(r, 0.0, 0.1, 0.72, 0.82));
-            globe(p, sub(r, 0.45, 0.45, 1.0, 1.0));
-        }
-        PageIcon::FileTypes => {
-            small(p, sub(r, 0.3, 0.0, 0.9, 0.55), SmallIcon::Category(Category::Programs));
-            small(p, sub(r, 0.0, 0.3, 0.55, 0.85), SmallIcon::Folder);
-            small(p, sub(r, 0.45, 0.45, 1.0, 1.0), SmallIcon::Category(Category::Programs));
-        }
-        PageIcon::SaveTo => {
-            small(p, sub(r, 0.0, 0.05, 1.0, 1.0), SmallIcon::FolderOpen);
-            page_sheet(p, sub(r, 0.35, 0.0, 0.85, 0.5));
-        }
-        PageIcon::Downloads => {
-            globe(p, sub(r, 0.08, 0.08, 0.92, 0.92));
-            let arrow = Stroke::new(r.width() * 0.09, Color32::from_rgb(40, 170, 70));
-            polyline(p, r, &[(0.5, 0.25), (0.5, 0.75)], false, arrow);
-            polyline(p, r, &[(0.3, 0.55), (0.5, 0.75), (0.7, 0.55)], false, arrow);
-        }
-        PageIcon::Connection => {
-            monitor(p, sub(r, 0.0, 0.0, 0.6, 0.6));
-            monitor(p, sub(r, 0.4, 0.4, 1.0, 1.0));
-            globe(p, sub(r, 0.05, 0.55, 0.45, 0.95));
-        }
-        PageIcon::Proxy => {
-            let edge = Stroke::new(1.0_f32, Color32::from_rgb(60, 70, 100));
-            p.rect_filled(sub(r, 0.2, 0.04, 0.8, 0.96), Rounding::same(2.0), Color32::from_rgb(170, 185, 215));
-            p.rect_stroke(sub(r, 0.2, 0.04, 0.8, 0.96), Rounding::same(2.0), edge);
-            for y in [0.18, 0.32, 0.46] {
-                p.rect_filled(sub(r, 0.3, y, 0.7, y + 0.06), Rounding::ZERO, Color32::from_rgb(70, 90, 140));
-            }
-            p.circle_filled(at(r, 0.5, 0.78), r.width() * 0.06, Color32::from_rgb(80, 200, 90));
-        }
-        PageIcon::SiteLogins => {
-            let gold = Color32::from_rgb(230, 180, 40);
-            p.circle_filled(at(r, 0.68, 0.28), r.width() * 0.2, gold);
-            p.circle_filled(at(r, 0.68, 0.28), r.width() * 0.07, Color32::WHITE);
-            polyline(p, r, &[(0.58, 0.42), (0.36, 0.9)], false, Stroke::new(r.width() * 0.1, gold));
-            polyline(p, r, &[(0.42, 0.78), (0.5, 0.82)], false, Stroke::new(r.width() * 0.08, gold));
-            p.circle_filled(at(r, 0.24, 0.42), r.width() * 0.13, Color32::from_rgb(70, 160, 80));
-            filled(p, r, &[(0.04, 0.95), (0.08, 0.66), (0.4, 0.66), (0.44, 0.95)], Color32::from_rgb(70, 160, 80), Stroke::NONE);
-        }
-        PageIcon::DialUp => {
-            monitor(p, sub(r, 0.35, 0.0, 1.0, 0.65));
-            let yellow = Color32::from_rgb(235, 190, 60);
-            p.rect_filled(sub(r, 0.0, 0.5, 0.62, 0.95), Rounding::same(3.0), yellow);
-            p.rect_stroke(sub(r, 0.0, 0.5, 0.62, 0.95), Rounding::same(3.0), Stroke::new(1.0_f32, Color32::from_rgb(150, 110, 20)));
-            for (x, y) in [(0.15, 0.68), (0.31, 0.68), (0.47, 0.68), (0.15, 0.82), (0.31, 0.82), (0.47, 0.82)] {
-                p.circle_filled(at(r, x, y), r.width() * 0.035, Color32::from_rgb(110, 80, 20));
-            }
-        }
-        PageIcon::Sounds => {
-            small(p, sub(r, 0.0, 0.05, 0.62, 0.95), SmallIcon::Category(Category::Music));
-            let grey = Color32::from_rgb(120, 125, 140);
-            filled(p, r, &[(0.55, 0.42), (0.68, 0.42), (0.9, 0.2), (0.9, 0.95), (0.68, 0.72), (0.55, 0.72)], grey, Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)));
-        }
-        PageIcon::Scheduler => {
-            small(p, sub(r, 0.0, 0.25, 0.85, 1.0), SmallIcon::Folder);
-            let face = sub(r, 0.32, 0.0, 1.0, 0.68);
-            p.circle_filled(face.center(), face.width() * 0.42, Color32::from_rgb(250, 250, 245));
-            p.circle_stroke(face.center(), face.width() * 0.42, Stroke::new(r.width() * 0.07, Color32::from_rgb(230, 120, 40)));
-            polyline(p, face, &[(0.5, 0.28), (0.5, 0.5), (0.68, 0.6)], false, Stroke::new(1.4_f32, Color32::from_rgb(60, 60, 60)));
-        }
-    }
-}
-
-fn page_sheet(p: &Painter, r: Rect) {
-    small(p, r, SmallIcon::Category(Category::Documents));
+pub fn page(p: &Painter, r: Rect, icon: PageIcon, theme: &Theme) {
+    let glyph = match icon {
+        PageIcon::General => Icon::Settings,
+        PageIcon::Video => Icon::Stream,
+        PageIcon::FileTypes => Icon::Category(Category::Documents),
+        PageIcon::SaveTo => Icon::Folder,
+        PageIcon::Downloads => Icon::Download,
+        PageIcon::Connection => Icon::Speed,
+        PageIcon::Web | PageIcon::Proxy | PageIcon::SiteLogins | PageIcon::DialUp => Icon::Link,
+        PageIcon::Sounds => Icon::Category(Category::Music),
+        PageIcon::Scheduler => Icon::Calendar,
+    };
+    p.rect_filled(r, 8., theme.tint(theme.accent));
+    glyph.paint(p, r.shrink(r.width() * 0.2), theme.accent);
 }

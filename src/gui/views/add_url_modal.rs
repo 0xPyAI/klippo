@@ -3,14 +3,14 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, Context, PopupCloseBehavior, RichText, Sense, Vec2};
+use eframe::egui::{self, Context, PopupCloseBehavior, RichText, Sense, Vec2};
 
-use super::classic_ui::{button, check_group, name_combo, note, right_buttons};
+use super::dialog_ui::{button, name_combo, note, primary_button, right_buttons};
 use super::{dialog_window, fixed_width};
-use crate::gui::icons::{self, SmallIcon};
 use crate::gui::state::{format_bytes, AddStep, Category, DownloadKind, DuplicateAction, KlippoApp, ProbeState, StartMode};
 use crate::gui::streams::TracksState;
 use crate::gui::torrents::TorrentProbe;
+use crate::gui::{icons, theme};
 
 pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
     if !app.add.open {
@@ -23,7 +23,8 @@ pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
 }
 
 fn url_ok(url: &str) -> bool {
-    url::Url::parse(url.trim()).map(|u| matches!(u.scheme(), "http" | "https" | "ftp")).unwrap_or(false) || crate::core::torrent::is_torrent_source(url)
+    url::Url::parse(url.trim()).map(|u| matches!(u.scheme(), "http" | "https" | "ftp")).unwrap_or(false)
+        || crate::core::torrent::is_torrent_source(url)
 }
 
 /// "Enter new address to download": the address with OK / Cancel, and an optional login.
@@ -31,41 +32,73 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
     let mut is_open = true;
     let mut ok = false;
     let mut cancel = false;
-    dialog_window("Enter new address to download", ctx, 506.0)
+    dialog_window("Enter new address to download", ctx, 466.0)
         .id(egui::Id::new("add_url_dialog"))
         .open(&mut is_open)
         .resizable(false)
         .bring_to_front(app.add.to_front)
         .show(ctx, |ui| {
-            ui.set_width(506.0);
+            ui.set_width(466.);
+            let look = theme::current(ui.ctx());
             ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
+                ui.painter().rect_filled(r, 10., look.selection_bg);
+                icons::Icon::Link.paint(ui.painter(), r.shrink(9.), look.accent);
+                ui.add_space(4.);
                 ui.vertical(|ui| {
-                    ui.set_width(422.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Address");
-                        let edit = fixed_width(ui, f32::INFINITY, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut app.add.url).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY))
-                        });
-                        if edit.changed() {
-                            app.on_add_url_changed();
-                        }
-                        if !app.add.focused {
-                            edit.request_focus();
-                            app.add.focused = true;
-                        }
-                    });
-                    check_group(ui, &mut app.add.auth_enabled, "Use authorization", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Login");
-                            fixed_width(ui, 110.0, |ui| ui.add(egui::TextEdit::singleline(&mut app.add.username).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
-                            ui.add_space(12.0);
-                            ui.label("Password");
-                            fixed_width(ui, 110.0, |ui| ui.add(egui::TextEdit::singleline(&mut app.add.password).margin(crate::gui::theme::EDIT_MARGIN).password(true).desired_width(f32::INFINITY)));
-                        });
-                    });
+                    ui.label(RichText::new("Add a link").font(theme::semibold(18.)));
+                    note(ui, "Paste a video, playlist, file or magnet link.");
                 });
-                ui.vertical(|ui| {
-                    ok = button(ui, url_ok(&app.add.url), "OK").clicked();
+            });
+            ui.add_space(9.);
+            let address = ui.label(RichText::new("Address").font(theme::semibold(13.)));
+            let edit = fixed_width(ui, f32::INFINITY, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.add.url)
+                        .margin(theme::EDIT_MARGIN)
+                        .hint_text(RichText::new("https://example.com/video.mp4").color(look.text_secondary))
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .labelled_by(address.id);
+            if edit.changed() {
+                app.on_add_url_changed();
+            }
+            if !app.add.focused {
+                edit.request_focus();
+                app.add.focused = true;
+            }
+            let valid = url_ok(&app.add.url);
+            if !valid && !app.add.url.trim().is_empty() {
+                ui.colored_label(look.danger, "Enter an HTTP, HTTPS, FTP or magnet link, or a torrent file.");
+            }
+            ui.add_space(4.);
+            ui.checkbox(&mut app.add.auth_enabled, "Use authorization");
+            if app.add.auth_enabled {
+                ui.horizontal(|ui| {
+                    let login = ui.label("Login");
+                    fixed_width(ui, 156., |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut app.add.username).margin(theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+                    })
+                    .labelled_by(login.id);
+                    ui.add_space(10.);
+                    let password = ui.label("Password");
+                    fixed_width(ui, f32::INFINITY, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.add.password)
+                                .margin(theme::EDIT_MARGIN)
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        )
+                    })
+                    .labelled_by(password.id);
+                });
+            }
+            ui.add_space(8.);
+            ui.separator();
+            ui.horizontal(|ui| {
+                right_buttons(ui, |ui| {
+                    ok = primary_button(ui, valid, "Continue").clicked();
                     cancel = button(ui, true, "Cancel").clicked();
                 });
             });
@@ -90,84 +123,117 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
     let mut submit: Option<StartMode> = None;
     let mut cancel = false;
     let to_front = std::mem::take(&mut app.add.to_front);
-    dialog_window("Download File Info", ctx, 516.0)
+    dialog_window("Download File Info", ctx, 550.0)
         .id(egui::Id::new("download_file_info"))
         .open(&mut is_open)
         .resizable(false)
         .minimizable(true)
         .bring_to_front(to_front)
         .show(ctx, |ui| {
-            ui.set_width(516.0);
-            ui.set_max_width(516.0);
-            let label_w = 70.0;
+            ui.set_width(550.);
+            ui.spacing_mut().item_spacing.y = 8.;
+            let look = theme::current(ui.ctx());
             ui.horizontal(|ui| {
-                ui.add_sized([label_w, 20.0], egui::Label::new("URL"));
-                let edit = fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.add.url).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+                icons::file_tile(ui.painter(), rect, app.add.category, &look);
+                ui.add_space(4.);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.add(egui::Label::new(RichText::new(&app.add.filename).font(theme::semibold(17.))).truncate())
+                        .on_hover_text(&app.add.filename);
+                    let size = match (&app.add.youtube, &app.add.probe) {
+                        _ if app.add.kind == DownloadKind::Torrent => match &app.add.torrent {
+                            TorrentProbe::Done(info) => Some(format_bytes(chosen_torrent_size(info, &app.add.torrent_choice))),
+                            TorrentProbe::Pending { .. } => Some("Checking size…".to_string()),
+                            _ => None,
+                        },
+                        (Some(yt), _) => yt.total_size().map(format_bytes),
+                        (None, ProbeState::Done(info)) => info.total_size.map(format_bytes),
+                        (None, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
+                        _ => None,
+                    };
+                    let size = size.unwrap_or_else(|| "Size unknown".to_owned());
+                    let kind = match app.add.kind {
+                        DownloadKind::Hls => "HLS stream".to_string(),
+                        DownloadKind::Torrent => "BitTorrent".to_string(),
+                        DownloadKind::Youtube => "YouTube".to_string(),
+                        _ => app.add.category.name(),
+                    };
+                    let resume = match (&app.add.kind, &app.add.probe) {
+                        (DownloadKind::Http, ProbeState::Done(info)) if info.resumable => "  ·  Resumable",
+                        (DownloadKind::Http, ProbeState::Done(_)) => "  ·  Cannot resume",
+                        _ => "",
+                    };
+                    note(ui, &format!("{kind}  ·  {size}{resume}"));
+                });
+            });
+            ui.separator();
+            let label_w = 80.;
+            ui.horizontal(|ui| {
+                let url = ui.add_sized([label_w, 20.0], egui::Label::new("URL"));
+                let edit = fixed_width(ui, f32::INFINITY, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut app.add.url).margin(theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+                })
+                .labelled_by(url.id);
                 if edit.changed() {
                     app.on_add_url_changed();
                 }
             });
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(410.0);
-                    ui.horizontal(|ui| {
-                        ui.add_sized([label_w, 20.0], egui::Label::new("Category"));
-                        let combo = egui::ComboBox::from_id_salt("dfi_category").width(200.0).selected_text(app.add.category.name()).show_ui(ui, |ui| {
-                            for c in Category::all() {
-                                if ui.selectable_label(app.add.category == c, c.name()).clicked() {
-                                    app.add.category = c;
-                                    app.add.dir_edited = false;
-                                    app.update_add_dir_for_category();
-                                }
-                            }
-                        });
-                        name_combo(&combo, "Category", &app.add.category.name());
-                        let plus = ui.add(egui::Button::new("+").min_size(Vec2::new(26.0, 22.0))).on_hover_text("Add a new category");
-                        plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add new category"));
-                        if plus.clicked() {
-                            app.open_new_category(crate::gui::views::category_dialog::CategoryFrom::AddDialog);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([label_w, 20.0], egui::Label::new("Save As"));
-                        // The folder and the file name show as one path.
-                        let mut full = app.add.dir.join(&app.add.filename).to_string_lossy().to_string();
-                        let edit = fixed_width(ui, 292.0, |ui| ui.add(egui::TextEdit::singleline(&mut full).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
-                        if edit.changed() {
-                            set_save_as(app, PathBuf::from(full));
-                        }
-                        if ui.add(egui::Button::new("...").min_size(Vec2::new(30.0, 22.0))).on_hover_text("Choose where to save the file").clicked() {
-                            if let Some(path) = rfd::FileDialog::new().set_directory(&app.add.dir).set_file_name(&app.add.filename).save_file() {
-                                set_save_as(app, path);
+                ui.add_sized([label_w, 20.0], egui::Label::new("Category"));
+                let combo =
+                    egui::ComboBox::from_id_salt("dfi_category").width(305.0).selected_text(app.add.category.name()).show_ui(ui, |ui| {
+                        for c in Category::all() {
+                            if ui.selectable_label(app.add.category == c, c.name()).clicked() {
+                                app.add.category = c;
+                                app.add.dir_edited = false;
+                                app.update_add_dir_for_category();
                             }
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.add_space(label_w + 6.0);
-                        ui.checkbox(&mut app.add.remember_path, format!("Remember this path for \"{}\" category", app.add.category.name()));
-                    });
-                });
-                // The file's icon and size, at the right.
-                ui.vertical_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                    icons::small(ui.painter(), rect, SmallIcon::Category(app.add.category));
-                    let size = match (&app.add.youtube, &app.add.probe) {
-                        _ if app.add.kind == DownloadKind::Torrent => match &app.add.torrent {
-                            TorrentProbe::Done(info) => Some(format_bytes(chosen_torrent_size(info, &app.add.torrent_choice))),
-                            TorrentProbe::Pending { .. } => Some("...".to_string()),
-                            _ => None,
-                        },
-                        (Some(yt), _) => yt.total_size().map(format_bytes),
-                        (None, ProbeState::Done(info)) => info.total_size.map(format_bytes),
-                        (None, ProbeState::Pending { .. }) => Some("...".to_string()),
-                        _ => None,
-                    };
-                    ui.label(size.unwrap_or_else(|| "Unknown".to_string()));
-                });
+                name_combo(&combo, "Category", &app.add.category.name());
+                let plus = ui.add(egui::Button::new("+").min_size(Vec2::new(30.0, 28.0))).on_hover_text("Add a new category");
+                plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add new category"));
+                if plus.clicked() {
+                    app.open_new_category(crate::gui::views::category_dialog::CategoryFrom::AddDialog);
+                }
             });
             ui.horizontal(|ui| {
-                ui.add_sized([label_w, 20.0], egui::Label::new("Description"));
-                fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.add.description).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
+                let save_as = ui.add_sized([label_w, 20.0], egui::Label::new("Save As"));
+                // The folder and the file name show as one path.
+                let mut full = app.add.dir.join(&app.add.filename).to_string_lossy().to_string();
+                let edit = fixed_width(ui, 368.0, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut full).margin(theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+                })
+                .labelled_by(save_as.id);
+                if edit.changed() {
+                    set_save_as(app, PathBuf::from(full));
+                }
+                if ui
+                    .add(egui::Button::new("Browse…").min_size(Vec2::new(81.0, 28.0)))
+                    .on_hover_text("Choose where to save the file")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new().set_directory(&app.add.dir).set_file_name(&app.add.filename).save_file() {
+                        set_save_as(app, path);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 6.0);
+                ui.checkbox(&mut app.add.remember_path, format!("Remember this folder for {}", app.add.category.name()));
+            });
+            ui.horizontal(|ui| {
+                let description = ui.add_sized([label_w, 20.0], egui::Label::new("Description"));
+                fixed_width(ui, f32::INFINITY, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.add.description)
+                            .hint_text(RichText::new("Optional").color(look.text_secondary))
+                            .margin(theme::EDIT_MARGIN)
+                            .desired_width(f32::INFINITY),
+                    )
+                })
+                .labelled_by(description.id);
             });
             tracks_rows(app, ui, label_w);
             torrent_rows(app, ui, label_w);
@@ -175,12 +241,14 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             notes(app, ui);
 
             ui.add_space(8.0);
-            let no_files = app.add.kind == DownloadKind::Torrent && matches!(app.add.torrent, TorrentProbe::Done(ref i) if i.files.len() > 1) && !app.add.torrent_choice.contains(&true);
+            let no_files = app.add.kind == DownloadKind::Torrent
+                && matches!(app.add.torrent, TorrentProbe::Done(ref i) if i.files.len() > 1)
+                && !app.add.torrent_choice.contains(&true);
             let valid = url_ok(&app.add.url) && !app.add.filename.trim().is_empty() && !no_files;
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
-                    if button(ui, true, "Cancel").clicked() {
-                        cancel = true;
+                    if primary_button(ui, valid, "Start Download").clicked() {
+                        submit = Some(StartMode::Now);
                     }
                     let later = button(ui, valid, "Download Later").on_hover_text("Add the file to a queue for downloading later");
                     let popup = ui.make_persistent_id("download_later_queues");
@@ -203,8 +271,8 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                             }
                         }
                     });
-                    if button(ui, valid, "Start Download").clicked() {
-                        submit = Some(StartMode::Now);
+                    if button(ui, true, "Cancel").clicked() {
+                        cancel = true;
                     }
                 });
             });
@@ -260,7 +328,8 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
         app.add.subtitle_choice.resize(found.subtitles.len(), false);
         ui.horizontal(|ui| {
             ui.add_sized([label_w, 20.0], egui::Label::new("Subtitles"));
-            let chosen: Vec<String> = found.subtitles.iter().zip(&app.add.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.label()).collect();
+            let chosen: Vec<String> =
+                found.subtitles.iter().zip(&app.add.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.label()).collect();
             let summary = if chosen.is_empty() { "None".to_string() } else { chosen.join(", ") };
             let combo = egui::ComboBox::from_id_salt("dfi_subtitles")
                 .width(300.0)
@@ -298,7 +367,11 @@ fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
             return;
         }
         TorrentProbe::Failed(e) => {
-            ui.label(RichText::new(format!("The file list could not be read: {}", e)).size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(200, 40, 40)));
+            ui.label(
+                RichText::new(format!("The file list could not be read: {}", e))
+                    .size(theme::LIST_FONT)
+                    .color(theme::current(ui.ctx()).danger),
+            );
             return;
         }
         TorrentProbe::Idle => return,
@@ -310,7 +383,12 @@ fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
     let chosen = app.add.torrent_choice.iter().filter(|on| **on).count();
     ui.horizontal(|ui| {
         ui.add_sized([label_w, 20.0], egui::Label::new("Files"));
-        ui.label(format!("{} of {} files, {}", chosen, info.files.len(), format_bytes(chosen_torrent_size(&info, &app.add.torrent_choice))));
+        ui.label(format!(
+            "{} of {} files, {}",
+            chosen,
+            info.files.len(),
+            format_bytes(chosen_torrent_size(&info, &app.add.torrent_choice))
+        ));
         if ui.small_button("All").on_hover_text("Choose all files").clicked() {
             app.add.torrent_choice.iter_mut().for_each(|on| *on = true);
         }
@@ -324,14 +402,14 @@ fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
         }
     });
     if chosen == 0 {
-        ui.label(RichText::new("Choose one file or more.").size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(200, 40, 40)));
+        ui.label(RichText::new("Choose one file or more.").size(theme::LIST_FONT).color(theme::current(ui.ctx()).danger));
     }
 }
 
 /// Server problems, stream kinds and duplicates, under the fields.
 fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
     if let ProbeState::Failed { error, .. } = &app.add.probe {
-        ui.label(RichText::new(error).size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(200, 40, 40)));
+        ui.label(RichText::new(error).size(theme::LIST_FONT).color(theme::current(ui.ctx()).danger));
     }
     if app.add.kind == DownloadKind::Torrent {
         note(ui, "BitTorrent: the pieces come from other computers (peers). Klippo shares pieces only while it downloads.");

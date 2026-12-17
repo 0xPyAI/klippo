@@ -1,104 +1,151 @@
-// Toolbar popup: capture switch and the streams found on the current tab.
+// Toolbar popup. Keep a row's focus and download feedback across live stream updates.
 const api = globalThis.browser ?? globalThis.chrome;
-
-const list = document.getElementById("list");
-const empty = document.getElementById("empty");
-const hint = document.getElementById("hint");
-const hostLabel = document.getElementById("host");
-const enabledBox = document.getElementById("enabled");
-const showMediaBox = document.getElementById("showMedia");
-const mediaHead = document.getElementById("mediaHead");
-
+const byId = (id) => document.getElementById(id);
+const enabledBox = byId("enabled");
+const showMediaBox = byId("showMedia");
+const hostLabel = byId("host");
+const list = byId("list");
+const rows = new Map();
 let tabId = null;
-let showMedia = false; // off by default: the page's video list stays hidden
-let lastItems = [];
+let receivedUpdate = false;
 
-function applyMediaVisibility() {
-  mediaHead.hidden = !showMedia;
-  list.hidden = !showMedia;
-  empty.hidden = !showMedia || lastItems.length > 0;
-}
-
-function send(message) {
-  return Promise.resolve(api.runtime.sendMessage(message)).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
-}
-
-function render(items) {
-  lastItems = items;
-  list.replaceChildren();
-  applyMediaVisibility();
-  for (const item of items) {
-    const li = document.createElement("li");
-    const text = document.createElement("span");
-    text.className = "text";
-    const main = document.createElement("span");
-    main.className = "main";
-    main.textContent = item.text;
-    const sub = document.createElement("span");
-    sub.className = "sub";
-    sub.textContent = item.url;
-    sub.title = item.url;
-    text.append(main, sub);
-    if (item.note) {
-      const note = document.createElement("span");
-      note.className = "note";
-      note.textContent = item.note;
-      text.append(note);
-    }
-    const button = document.createElement("button");
-    button.textContent = "Download";
-    button.disabled = !!item.disabled;
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      button.textContent = "Sending…";
-      const resp = await send({ type: "download-media", tabId, key: item.key });
-      if (resp && resp.ok) {
-        window.close();
-      } else {
-        button.textContent = "Failed";
-        button.title = (resp && resp.error) || "";
-        const note = document.createElement("span");
-        note.className = "note";
-        note.textContent = (resp && resp.error) || "Klippo did not take the download.";
-        text.append(note);
-      }
-    });
-    li.append(text, button);
-    list.append(li);
+async function send(message) {
+  try {
+    return await api.runtime.sendMessage(message);
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
   }
 }
 
-async function init() {
-  const store = await api.storage.local.get("showMedia");
-  showMedia = store.showMedia === true;
-  showMediaBox.checked = showMedia;
-  applyMediaVisibility();
-
-  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-  tabId = tab ? tab.id : null;
-  const media = await send({ type: "get-media", tabId });
-  render((media && media.items) || []);
-
-  const status = await send({ type: "status" });
-  enabledBox.checked = !status || status.enabled !== false;
-  const ok = status && status.host && status.host.ok;
-  hostLabel.textContent = ok ? status.host.message || "Connected" : "Not connected";
-  hostLabel.className = ok ? "ok" : "err";
-  hostLabel.title = (status && status.host && status.host.message) || "";
-  hint.hidden = !!ok;
+function showError(message) {
+  byId("error").textContent = message;
+  byId("error").hidden = !message;
 }
 
-enabledBox.addEventListener("change", () => send({ type: "set-enabled", enabled: enabledBox.checked }));
+function describeButton(row) {
+  const { item, button, sending, error } = row;
+  const action = sending ? "Sending…" : item.disabled ? "Unavailable" : error ? "Retry" : "Download";
+  button.disabled = sending || !!item.disabled;
+  button.querySelector("span").textContent = action;
+  button.setAttribute("aria-label", action + " " + item.text);
+  const feedback = row.node.querySelector(".error");
+  feedback.textContent = error;
+  feedback.hidden = !error;
+}
 
-showMediaBox.addEventListener("change", () => {
-  showMedia = showMediaBox.checked;
-  api.storage.local.set({ showMedia });
-  applyMediaVisibility();
+function createRow(item) {
+  const node = byId("stream").content.firstElementChild.cloneNode(true);
+  const button = node.querySelector("button");
+  const row = { item, node, button, sending: false, error: "" };
+  button.addEventListener("click", async () => {
+    row.sending = true;
+    row.error = "";
+    describeButton(row);
+    const response = await send({ type: "download-media", tabId, key: row.item.key });
+    if (response?.ok) {
+      window.close();
+      return;
+    }
+    row.sending = false;
+    row.error = response?.error || "Klippo did not take the download.";
+    describeButton(row);
+  });
+  return row;
+}
+
+function render(items) {
+  const focused = document.activeElement;
+  const keys = new Set(items.map((item) => item.key));
+  for (const [key, row] of rows) {
+    if (!keys.has(key)) {
+      row.node.remove();
+      rows.delete(key);
+    }
+  }
+  items.forEach((item, index) => {
+    const row = rows.get(item.key) || createRow(item);
+    rows.set(item.key, row);
+    row.item = item;
+    const { node } = row;
+    node.classList.toggle("audio", item.text.startsWith("Audio only"));
+    node.querySelector("strong").textContent = item.text;
+    const sub = node.querySelector(".sub");
+    try {
+      sub.textContent = new URL(item.url).hostname;
+    } catch {
+      sub.textContent = "";
+    }
+    sub.title = item.url;
+    const note = node.querySelector(".note");
+    note.textContent = item.note || "";
+    note.hidden = !item.note;
+    describeButton(row);
+    if (node !== list.children[index]) list.insertBefore(node, list.children[index] || null);
+  });
+  byId("count").textContent = String(items.length);
+  list.hidden = items.length === 0;
+  byId("empty").hidden = items.length > 0;
+  // Moving an existing node with insertBefore can blur its button.
+  if (focused && focused !== document.activeElement && list.contains(focused)) focused.focus({ preventScroll: true });
+}
+
+async function loadMedia() {
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  tabId = tab?.id ?? null;
+  const media = await send({ type: "get-media", tabId });
+  // New media can arrive while the initial request is in flight.
+  if (!receivedUpdate) render(media?.items || []);
+}
+
+async function loadSettings() {
+  const store = await api.storage.local.get("showMedia");
+  showMediaBox.checked = store.showMedia === true;
+  showMediaBox.disabled = false;
+  byId("media").hidden = !showMediaBox.checked;
+}
+
+async function loadStatus() {
+  const status = await send({ type: "status" });
+  enabledBox.checked = status?.enabled !== false;
+  enabledBox.disabled = false;
+  const connected = status?.host?.ok;
+  hostLabel.textContent = connected ? "Connected" : "Offline";
+  hostLabel.setAttribute("aria-label", connected ? "Connected to Klippo" : "Klippo is offline");
+  hostLabel.className = connected ? "ok" : "err";
+  hostLabel.title = status?.host?.message || status?.error || "";
+  byId("hint").hidden = !!connected;
+}
+
+enabledBox.addEventListener("change", async () => {
+  enabledBox.disabled = true;
+  showError("");
+  const response = await send({ type: "set-enabled", enabled: enabledBox.checked });
+  if (!response?.ok) {
+    enabledBox.checked = !enabledBox.checked;
+    showError(response?.error || "Could not save the capture setting.");
+  }
+  enabledBox.disabled = false;
 });
 
-// New streams while the popup is open.
+showMediaBox.addEventListener("change", async () => {
+  showMediaBox.disabled = true;
+  showError("");
+  byId("media").hidden = !showMediaBox.checked;
+  try {
+    await api.storage.local.set({ showMedia: showMediaBox.checked });
+  } catch {
+    showMediaBox.checked = !showMediaBox.checked;
+    byId("media").hidden = !showMediaBox.checked;
+    showError("Could not save the media list setting.");
+  }
+  showMediaBox.disabled = false;
+});
+
 api.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "klippo-popup-media" && msg.tabId === tabId) render(msg.items);
+  if (msg?.type === "klippo-popup-media" && msg.tabId === tabId) {
+    receivedUpdate = true;
+    render(msg.items);
+  }
 });
 
-init();
+Promise.all([loadSettings(), loadMedia(), loadStatus()]).catch(() => showError("Could not load the browser settings. Reopen Klippo to try again."));

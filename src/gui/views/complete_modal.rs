@@ -1,8 +1,8 @@
 use eframe::egui::{self, Context, RichText, Sense, Vec2};
 
 use super::{dialog_window, fixed_width};
-use super::classic_ui::{button, right_buttons};
-use crate::gui::icons::{self, SmallIcon};
+use super::dialog_ui::{button, primary_button, right_buttons};
+use crate::gui::icons;
 use crate::gui::state::KlippoApp;
 use crate::gui::system;
 
@@ -18,25 +18,25 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
     let mut close = false;
     let mut dont_show = !app.settings.show_complete_window;
 
-    dialog_window("Download complete", ctx, 408.0)
+    dialog_window("Download complete", ctx, 462.0)
         .id(egui::Id::new("download_complete_dialog"))
         .open(&mut is_open)
         .resizable(false)
         .minimizable(true)
         .show(ctx, |ui| {
-            ui.set_width(408.0);
-            ui.set_max_width(408.0);
+            ui.set_width(462.0);
+            ui.set_max_width(462.0);
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                icons::small(ui.painter(), rect, SmallIcon::Category(item.category));
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                icons::file_tile(ui.painter(), rect, item.category, &crate::gui::theme::current(ui.ctx()));
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Download complete").size(crate::gui::theme::TITLE_FONT));
+                    ui.add(egui::Label::new(RichText::new(&item.filename).font(crate::gui::theme::semibold(16.))).truncate()).on_hover_text(&item.filename);
                     let bytes = std::fs::metadata(&item.save_path).map(|m| m.len()).ok().or(item.total_size);
                     let text = match bytes {
                         Some(b) => format!("Downloaded {} ({} Bytes)", item.size_string(), group_digits(b)),
                         None => format!("Downloaded {}", item.size_string()),
                     };
-                    ui.label(text);
+                    ui.colored_label(crate::gui::theme::current(ui.ctx()).success, text);
                 });
             });
             ui.add_space(6.0);
@@ -44,12 +44,12 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
             let mut url = item.url.clone();
             fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut url).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY).interactive(false)));
             ui.add_space(4.0);
-            ui.label("The file saved as");
+            ui.label("Saved to");
             let mut path = item.save_path.to_string_lossy().to_string();
             fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut path).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY).interactive(false)));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if button(ui, true, "Open").clicked() {
+                if primary_button(ui, true, "Open").clicked() {
                     crate::gui::system::open_file(&item.save_path);
                     close = true;
                 }

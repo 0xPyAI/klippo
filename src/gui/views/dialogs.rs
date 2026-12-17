@@ -2,11 +2,11 @@
 
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, Context, RichText};
+use eframe::egui::{self, Context, RichText};
 use crate::gui::state::{
     format_bytes, Category, DownloadKind, DownloadStatus, ExportFormat, ExportScope, NewDownload, KlippoApp, StartMode,
 };
-use super::classic_ui::name_combo;
+use super::dialog_ui::{button, name_combo, note, page_header, primary_button, right_buttons};
 use super::{dialog_window, fixed_width};
 
 /// "Confirm deletion of downloads".
@@ -340,10 +340,12 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
         .show(ctx, |ui| {
             ui.set_width(520.0);
             ui.set_max_width(520.0);
-            ui.label("Address of the M3U8 playlist (master or media playlist):");
+            page_header(ui, crate::gui::icons::PageIcon::Video, "Grab a video stream");
+            let hint = |text| egui::RichText::new(text).color(crate::gui::theme::current(ctx).text_secondary);
+            let address = ui.label("HLS playlist link (.m3u8)");
             let edit = fixed_width(ui, f32::INFINITY, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.grabber.url).margin(crate::gui::theme::EDIT_MARGIN).hint_text("https://example.com/video/master.m3u8").desired_width(f32::INFINITY))
-            });
+                ui.add(egui::TextEdit::singleline(&mut app.grabber.url).margin(crate::gui::theme::EDIT_MARGIN).hint_text(hint("https://example.com/video/master.m3u8")).desired_width(f32::INFINITY))
+            }).labelled_by(address.id);
             if edit.changed() && app.grabber.filename.is_empty() {
                 let stem = crate::core::http::filename_from_url(&app.grabber.url)
                     .and_then(|f| std::path::Path::new(&f).file_stem().map(|s| s.to_string_lossy().to_string()))
@@ -351,11 +353,15 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
                 app.grabber.filename = format!("{}.ts", stem);
             }
             ui.add_space(6.0);
-            ui.label("Save as:");
-            fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.grabber.filename).margin(crate::gui::theme::EDIT_MARGIN).hint_text("video.ts").desired_width(f32::INFINITY)));
+            let filename = ui.label("File name");
+            fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.grabber.filename).margin(crate::gui::theme::EDIT_MARGIN).hint_text(hint("video.ts")).desired_width(f32::INFINITY))).labelled_by(filename.id);
             ui.horizontal(|ui| {
+                let save_to = ui.label("Save to");
                 let mut dir = app.grabber.dir.to_string_lossy().to_string();
-                if fixed_width(ui, 420.0, |ui| ui.add(egui::TextEdit::singleline(&mut dir).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY))).changed() {
+                let edit = fixed_width(ui, 380.0, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut dir).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+                }).labelled_by(save_to.id);
+                if edit.changed() {
                     app.grabber.dir = std::path::PathBuf::from(dir);
                 }
                 if ui.button("Browse...").clicked() {
@@ -364,19 +370,24 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
                     }
                 }
             });
-            ui.label(RichText::new("The best quality variant is chosen. Klippo decrypts AES-128 streams; DRM streams (SAMPLE-AES, FairPlay, Widevine) are not supported.").size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(120, 120, 120)));
-            ui.add_space(8.0);
-            let valid = app.grabber.url.trim().starts_with("http") && !app.grabber.filename.trim().is_empty();
+            ui.add_space(5.);
+            note(ui, "Klippo selects the highest quality available. DRM-protected streams are unsupported.");
+            ui.add_space(6.);
+            ui.separator();
+            let valid = url::Url::parse(app.grabber.url.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                && !app.grabber.filename.trim().is_empty();
             ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new(RichText::new("🎬 Grab & Download"))).clicked() {
-                    submit = Some(StartMode::Now);
-                }
-                if ui.add_enabled(valid, egui::Button::new("Download Later")).clicked() {
-                    submit = Some(StartMode::Queue(crate::gui::queues::MAIN_QUEUE));
-                }
-                if ui.button("Cancel").clicked() {
-                    app.grabber.open = false;
-                }
+                right_buttons(ui, |ui| {
+                    if primary_button(ui, valid, "Start Download").clicked() {
+                        submit = Some(StartMode::Now);
+                    }
+                    if button(ui, valid, "Download Later").clicked() {
+                        submit = Some(StartMode::Queue(crate::gui::queues::MAIN_QUEUE));
+                    }
+                    if button(ui, true, "Cancel").clicked() {
+                        app.grabber.open = false;
+                    }
+                });
             });
         });
 

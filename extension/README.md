@@ -3,6 +3,8 @@
 The extension sends downloads and videos from the browser to Klippo through
 the native messaging host `org.klippo.downloader`.
 
+![Klippo popup with sample media in light and dark themes and the offline state](../docs/images/klippo-browser.png)
+
 Klippo is an independent project. The extension gives the cookies, referrer
 and user agent of a download only to the Klippo program on the same PC, which
 uses them only to fetch that file from its own server; there is no tracking
@@ -14,8 +16,8 @@ YouTube downloads (the store does not allow them).
 
 ## Chrome, Edge, Brave, Opera, Vivaldi
 
-1. Run `klippo.exe install-host` once (or click **Options > General >
-   Install / repair browser integration** in Klippo).
+1. Run `klippo.exe install-host` once or open **Settings > General** in
+   Klippo and click **Install** under **Browser integration**.
 2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`),
    turn on **Developer mode**, click **Load unpacked** and select the
    `chromium` folder.
@@ -66,8 +68,12 @@ form's fields.
   the pointer over the video to show it again. With more than one stream
   (for example 1080p, 720p and 360p of an HLS video), the button opens a
   list. The **×** hides the button for that video.
-- **Toolbar button:** shows the streams found on the current tab (the badge
-  shows how many) and the switch that turns download capture on or off.
+- The **toolbar popup** shows whether the desktop app is connected. Use
+  **Capture downloads** to turn browser capture on or off. Enable **Show
+  media** to see the current tab's video and audio choices. This list is
+  hidden by default and updates while the popup is open. Choose **Download**
+  next to a stream. If Klippo cannot take it, the row shows an error and a
+  **Retry** button.
 - Right-click a link, video, audio or image and pick **Download with Klippo**
   to send it in all cases.
 - **Magnet links:** a click on a magnet link goes to Klippo when Options >

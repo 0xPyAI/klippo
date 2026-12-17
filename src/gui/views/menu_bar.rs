@@ -2,11 +2,22 @@ use eframe::egui::{self, Ui};
 use crate::gui::ipc::IpcMessage;
 use crate::gui::state::{BatchMode, DownloadStatus, ExportDialog, ExportFormat, ExportScope, KlippoApp, SortColumn};
 use crate::gui::system;
+use crate::gui::icons::Icon;
+use crate::gui::theme;
+use super::controls::icon_button;
 
-pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui) {
+pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
     egui::menu::bar(ui, |ui| {
         crate::gui::theme::menu_style(ui);
-        ui.spacing_mut().item_spacing.x = 10.0;
+        let look = theme::current(ui.ctx());
+        let narrow = ui.available_width() < 460.0;
+        ui.spacing_mut().item_spacing.x = if narrow { 2.0 } else { 5.0 };
+        ui.spacing_mut().button_padding = egui::vec2(if narrow { 3.0 } else { 7.0 }, 5.0);
+        let sidebar = if compact { &mut app.sidebar_overlay } else { &mut app.show_sidebar };
+        let toggle = if *sidebar { "Hide sidebar" } else { "Show sidebar" };
+        if icon_button(ui, Icon::Sidebar, toggle, look.text_secondary, 30.).clicked() {
+            *sidebar = !*sidebar;
+        }
         ui.menu_button("Tasks", |ui| {
             crate::gui::theme::menu_style(ui);
             if ui.add(egui::Button::new("Add new download...").shortcut_text("Ctrl+N")).clicked() {
@@ -133,7 +144,7 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui) {
                 ui.close_menu();
             }
             ui.separator();
-            if ui.add_enabled(any, egui::Button::new("Delete                 Del")).clicked() {
+            if ui.add_enabled(any, egui::Button::new("Delete").shortcut_text("Del")).clicked() {
                 app.request_delete(selected.clone());
                 ui.close_menu();
             }
@@ -213,7 +224,10 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui) {
 
         ui.menu_button("View", |ui| {
             crate::gui::theme::menu_style(ui);
-            ui.checkbox(&mut app.show_sidebar, "Categories");
+            let sidebar = if compact { &mut app.sidebar_overlay } else { &mut app.show_sidebar };
+            if ui.checkbox(sidebar, "Categories").changed() {
+                ui.close_menu();
+            }
             ui.menu_button("Toolbar", |ui| {
                 crate::gui::theme::menu_style(ui);
                 ui.checkbox(&mut app.show_toolbar, "Show toolbar");
@@ -227,6 +241,9 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui) {
                     app.save_settings_only();
                 }
             });
+            if ui.checkbox(&mut app.settings.detailed_view, "Detailed table").changed() {
+                app.save_settings_only();
+            }
             if ui.button("Customize URL List...").clicked() {
                 app.show_columns_dialog = true;
                 ui.close_menu();
@@ -338,5 +355,29 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui) {
                 ui.close_menu();
             }
         });
+        if ui.available_width() > 40.0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let icon = if look.dark { Icon::Sun } else { Icon::Moon };
+                let label = if look.dark { "Switch to light mode" } else { "Switch to dark mode" };
+                if icon_button(ui, icon, label, look.text_secondary, 30.).clicked() {
+                    app.settings.dark_mode = !look.dark;
+                    app.settings.follow_system_theme = false;
+                    app.apply_theme(ui.ctx());
+                    app.save_settings_only();
+                }
+                if ui.available_width() > 120. {
+                    ui.separator();
+                    let speed = super::status_bar::total_speed(app);
+                    let limit = app.limit_text();
+                    let color = if limit.is_some() { look.warning } else { look.text_secondary };
+                    let tip = limit.as_deref().unwrap_or("Set a speed limit");
+                    if ui.button(egui::RichText::new(speed).font(theme::semibold(12.5)).color(color)).on_hover_text(tip).clicked() {
+                        app.show_speed_limiter_dialog = true;
+                    }
+                    let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
+                    Icon::Download.paint(ui.painter(), r, color);
+                }
+            });
+        }
     });
 }

@@ -16,7 +16,7 @@ use crate::gui::ipc::{IpcMessage, IpcServer};
 pub use crate::gui::queues::{normalize_time, QueueConfig, MAIN_QUEUE};
 use crate::gui::manager::{DownloadManagerBridge, DownloadRequest, GuiEvent, ProbeInfo};
 use crate::gui::system::{self, SoundEvent};
-use crate::gui::theme::IdmTheme;
+use crate::gui::theme::Theme;
 use crate::gui::views::options_modal::OptionsTab;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
@@ -195,7 +195,7 @@ impl Category {
 static CUSTOM_TYPES: std::sync::RwLock<Option<std::collections::BTreeMap<Category, Vec<String>>>> = std::sync::RwLock::new(None);
 static USER_CATEGORIES: std::sync::RwLock<Vec<UserCategory>> = std::sync::RwLock::new(Vec::new());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CategoryFilter {
     All,
     Category(Category),
@@ -205,6 +205,20 @@ pub enum CategoryFilter {
     UnfinishedIn(Category),
     FinishedIn(Category),
     Queue(u32),
+}
+
+impl CategoryFilter {
+    /// Membership for both the sidebar totals and the visible rows.
+    pub fn groups(item: &DownloadItem) -> impl Iterator<Item = Self> {
+        let (state, subcategory) = if item.status == DownloadStatus::Completed {
+            (Self::Finished, Self::FinishedIn(item.category))
+        } else {
+            (Self::Unfinished, Self::UnfinishedIn(item.category))
+        };
+        [Self::All, Self::Category(item.category), state, subcategory]
+            .into_iter()
+            .chain(item.queue.map(Self::Queue))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,11 +236,11 @@ impl DownloadStatus {
     pub fn display_text(&self) -> &'static str {
         match self {
             DownloadStatus::Queued => "Queued",
-            DownloadStatus::Connecting => "Connecting...",
+            DownloadStatus::Connecting => "Connecting",
             DownloadStatus::Downloading => "Downloading",
             DownloadStatus::Paused => "Paused",
-            DownloadStatus::Completed => "Complete",
-            DownloadStatus::Failed => "Error",
+            DownloadStatus::Completed => "Completed",
+            DownloadStatus::Failed => "Failed",
             DownloadStatus::Cancelled => "Stopped",
         }
     }
@@ -808,6 +822,8 @@ pub struct AppSettings {
 
     // View menu
     pub toolbar_small: bool,
+    /// Show the configurable column table instead of the media list.
+    pub detailed_view: bool,
     pub show_tray_icon: bool,
     pub font_scale: f32,
     pub hidden_columns: Vec<String>,
@@ -996,6 +1012,7 @@ impl Default for AppSettings {
             proxy_use_system: false,
 
             toolbar_small: false,
+            detailed_view: false,
             show_tray_icon: true,
             font_scale: 1.0,
             hidden_columns: vec!["progress".to_string(), "save_to".to_string(), "referer".to_string()],
@@ -1741,11 +1758,18 @@ pub struct KlippoApp {
     /// Focused row (anchor for Shift-click ranges).
     pub selected_id: Option<u64>,
     pub selected_category: CategoryFilter,
+    /// Live filters in the library. Ctrl+F keeps its own advanced find settings.
+    pub library_query: String,
+    pub status_filter: Option<DownloadStatus>,
+    /// Scroll a newly added download or a Find result into view once.
+    pub reveal_row: Option<u64>,
     pub search_query: String,
     pub settings: AppSettings,
     /// Settings as they were when the Options dialog opened (for Cancel).
     pub settings_backup: Option<AppSettings>,
     pub show_sidebar: bool,
+    /// Small windows use a temporary overlay, leaving the full-size preference intact.
+    pub sidebar_overlay: bool,
     pub show_toolbar: bool,
     pub sort: Option<(SortColumn, bool)>,
 
@@ -1783,7 +1807,7 @@ pub struct KlippoApp {
     pub system_theme: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Dark or light as last applied.
     pub applied_dark: Option<bool>,
-    /// Tree nodes the user folded (All Downloads, Unfinished, Finished, Queues).
+    /// Folded groups in the sidebar.
     pub tree_closed: BTreeSet<&'static str>,
     pub show_exit_confirm: bool,
 
@@ -1898,10 +1922,14 @@ impl KlippoApp {
             selection: BTreeSet::new(),
             selected_id: None,
             selected_category: CategoryFilter::All,
+            library_query: String::new(),
+            status_filter: None,
+            reveal_row: None,
             search_query: String::new(),
             settings,
             settings_backup: None,
             show_sidebar: true,
+            sidebar_overlay: false,
             show_toolbar: true,
             sort: None,
 
@@ -1931,7 +1959,7 @@ impl KlippoApp {
             show_columns_dialog: false,
             system_theme: Self::watch_system_theme(),
             applied_dark: None,
-            tree_closed: ["unfinished", "finished", "queues"].into_iter().collect(),
+            tree_closed: ["unfinished", "finished"].into_iter().collect(),
             show_exit_confirm: false,
 
             file_hashes: HashMap::new(),
@@ -2016,6 +2044,11 @@ impl KlippoApp {
         self.selection.clear();
         self.selection.insert(id);
         self.selected_id = Some(id);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.selected_id = None;
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -2591,6 +2624,7 @@ impl KlippoApp {
 
         self.downloads.push(item);
         self.select_only(id);
+        self.reveal_row = Some(id);
         self.save_downloads();
 
         if mode == StartMode::Now {
@@ -3435,8 +3469,7 @@ impl KlippoApp {
 
     pub fn apply_theme(&mut self, ctx: &egui::Context) {
         let dark = self.wants_dark();
-        let theme = if dark { IdmTheme::idm_dark() } else { IdmTheme::idm_light() };
-        theme.apply(ctx);
+        Theme::new(dark).apply(ctx);
         self.applied_dark = Some(dark);
     }
 

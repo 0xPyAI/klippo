@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, Context, RichText};
+use eframe::egui::{self, Context, RichText};
 
-use super::classic_ui::{button, note, right_buttons};
+use super::dialog_ui::{button, note, right_buttons};
 use super::{dialog_window, fixed_width};
 use crate::core::http;
 use crate::gui::state::{save_state_to_disk, AppSettings, Category, CategoryFilter, KlippoApp, UserCategory};
@@ -140,7 +140,7 @@ pub fn render_new_category_dialog(app: &mut KlippoApp, ctx: &Context) {
                 }
             });
             if let Some(ref e) = dlg.error {
-                ui.label(RichText::new(e).color(Color32::from_rgb(220, 53, 69)));
+                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {

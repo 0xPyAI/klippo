@@ -2,11 +2,11 @@
 //! "Schedule" and "Files in the queue" tabs on the right; Start now, Stop,
 //! Help, Apply and Close at the bottom.
 
-use eframe::egui::{self, Color32, Context, Sense, Ui, Vec2};
+use eframe::egui::{self, Context, Sense, Ui, Vec2};
 
-use super::classic_ui::{button, list_view, right_buttons, tab_page, tab_rows};
+use super::dialog_ui::{button, list_view, right_buttons, tab_page, tabs};
 use super::{dialog_window, fixed_width};
-use crate::gui::icons::{self, PageIcon, SmallIcon};
+use crate::gui::icons::{self, Icon, PageIcon};
 use crate::gui::queues::{normalize_time, QueueConfig, MAIN_QUEUE};
 use crate::gui::state::{KlippoApp, SchedulerTab};
 use crate::gui::theme;
@@ -20,24 +20,24 @@ pub fn render_scheduler_modal(app: &mut KlippoApp, ctx: &Context) {
     }
     let mut is_open = true;
     let mut close = false;
-    dialog_window("Scheduler", ctx, 592.0)
+    dialog_window("Scheduler", ctx, 666.0)
         .id(egui::Id::new("scheduler_dialog"))
         .open(&mut is_open)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.set_width(592.0);
-            ui.set_max_width(592.0);
+            ui.set_width(666.0);
+            ui.set_max_width(666.0);
             ui.horizontal_top(|ui| {
                 queue_column(app, ui);
                 // A vertical separator would stretch the dialog to the window height.
                 let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, 420.0), Sense::hover());
                 ui.painter().vline(line.center().x, line.y_range(), egui::Stroke::new(1.0_f32, theme::current(ui.ctx()).border_color));
                 ui.vertical(|ui| {
-                    ui.set_width(410.0);
+                    ui.set_width(466.0);
                     let qid = app.scheduler_queue;
                     let Some(idx) = app.settings.queues.iter().position(|q| q.id == qid) else { return };
-                    ui.vertical_centered(|ui| ui.label(&app.settings.queues[idx].name));
-                    tab_rows(ui, &[&[(SchedulerTab::Schedule, "Schedule"), (SchedulerTab::FilesQueue, "Files in the queue")]], &mut app.scheduler_active_tab);
+                    ui.label(egui::RichText::new(&app.settings.queues[idx].name).font(theme::semibold(16.)));
+                    tabs(ui, &[(SchedulerTab::Schedule, "Schedule"), (SchedulerTab::FilesQueue, "Files in the queue")], &mut app.scheduler_active_tab);
                     tab_page(ui, 370.0, |ui| match app.scheduler_active_tab {
                         SchedulerTab::Schedule => schedule_tab(&mut app.settings.queues[idx], ui),
                         SchedulerTab::FilesQueue => files_tab(app, qid, idx, ui),
@@ -46,7 +46,7 @@ pub fn render_scheduler_modal(app: &mut KlippoApp, ctx: &Context) {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add_space(170.0);
+                ui.add_space(198.0);
                 let qid = app.scheduler_queue;
                 let running = app.is_queue_running(qid);
                 if button(ui, !running, "Start now").clicked() {
@@ -81,25 +81,25 @@ pub fn render_scheduler_modal(app: &mut KlippoApp, ctx: &Context) {
 fn queue_column(app: &mut KlippoApp, ui: &mut Ui) {
     let look = theme::current(ui.ctx());
     ui.vertical(|ui| {
-        ui.set_width(161.0);
+        ui.set_width(177.0);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-            icons::page(ui.painter(), rect, PageIcon::Scheduler);
+            icons::page(ui.painter(), rect, PageIcon::Scheduler, &look);
             ui.add_space(8.0);
             ui.label("Queues");
         });
         egui::Frame::none().fill(look.list_bg).stroke(egui::Stroke::new(1.0_f32, look.border_color)).inner_margin(egui::Margin::same(3.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(330.0);
+            ui.set_min_height(366.0);
             let queues: Vec<(u32, String)> = app.settings.queues.iter().map(|q| (q.id, q.name.clone())).collect();
             for (id, name) in queues {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), Sense::click());
                 if app.scheduler_queue == id {
-                    ui.painter().rect_filled(rect, 0.0, look.tree_selection);
+                    ui.painter().rect_filled(rect, 5.0, look.selection_bg);
                 } else if resp.hovered() {
                     ui.painter().rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
                 }
-                icons::small(ui.painter(), egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 1.5), Vec2::splat(16.0)), SmallIcon::Queue);
+                Icon::Queue.paint(ui.painter(), egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 1.5), Vec2::splat(16.0)), look.accent);
                 let running = if app.is_queue_running(id) { "  (running)" } else { "" };
                 ui.painter().text(rect.min + egui::vec2(22.0, 9.5), egui::Align2::LEFT_CENTER, format!("{}{}", name, running), egui::FontId::proportional(crate::gui::theme::LIST_FONT), look.text_primary);
                 if resp.clicked() {
@@ -173,7 +173,7 @@ fn queue_name_dialog(app: &mut KlippoApp, ctx: &Context) {
 fn time_field(ui: &mut Ui, value: &mut String) {
     let valid = normalize_time(value).is_some();
     let edit = egui::TextEdit::singleline(value).margin(crate::gui::theme::EDIT_MARGIN).desired_width(70.0).hint_text("HH:MM");
-    let edit = if valid { edit } else { edit.text_color(Color32::from_rgb(220, 53, 69)) };
+    let edit = if valid { edit } else { edit.text_color(ui.visuals().error_fg_color) };
     ui.add(edit).on_hover_text("24-hour time, HH:MM");
 }
 
@@ -206,7 +206,7 @@ fn schedule_tab(q: &mut QueueConfig, ui: &mut Ui) {
     });
     if q.start_enabled && q.wake_to_start {
         if let Some(warning) = crate::gui::power::wake_timer_warning() {
-            ui.label(egui::RichText::new(warning).size(11.0).color(Color32::from_rgb(179, 38, 30)));
+            ui.label(egui::RichText::new(warning).size(11.0).color(ui.visuals().error_fg_color));
         }
     }
     ui.add_enabled_ui(q.start_enabled, |ui| {
@@ -260,7 +260,7 @@ fn schedule_tab(q: &mut QueueConfig, ui: &mut Ui) {
     });
     ui.horizontal(|ui| {
         let mut retry = q.retries > 0;
-        if ui.checkbox(&mut retry, "Number of retries for each file if downloading failed :").changed() {
+        if ui.checkbox(&mut retry, "Retry failed downloads up to").changed() {
             q.retries = if retry { 10 } else { 0 };
         }
         ui.add_enabled(retry, egui::DragValue::new(&mut q.retries).range(0..=50));
