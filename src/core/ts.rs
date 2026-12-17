@@ -20,9 +20,9 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-type Packet = [u8; PACKET];
+pub(crate) type Packet = [u8; PACKET];
 
-fn pid_of(p: &Packet) -> u16 {
+pub(crate) fn pid_of(p: &Packet) -> u16 {
     (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])
 }
 
@@ -32,7 +32,7 @@ fn set_pid(p: &mut Packet, pid: u16) {
 }
 
 /// Payload of a packet (after the adaptation field).
-fn payload(p: &Packet) -> &[u8] {
+pub(crate) fn payload(p: &Packet) -> &[u8] {
     let control = (p[3] >> 4) & 0x3;
     if control & 0x1 == 0 {
         return &[];
@@ -42,7 +42,7 @@ fn payload(p: &Packet) -> &[u8] {
 }
 
 /// 33-bit timestamp from the 5-byte PES encoding.
-fn read_timestamp(b: &[u8]) -> u64 {
+pub(crate) fn read_timestamp(b: &[u8]) -> u64 {
     (u64::from(b[0] >> 1) & 0x7) << 30 | u64::from(b[1]) << 22 | (u64::from(b[2]) >> 1) << 15 | u64::from(b[3]) << 7 | u64::from(b[4]) >> 1
 }
 
@@ -82,14 +82,14 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Es {
-    pid: u16,
-    stream_type: u8,
-    descriptors: Vec<u8>,
+pub(crate) struct Es {
+    pub(crate) pid: u16,
+    pub(crate) stream_type: u8,
+    pub(crate) descriptors: Vec<u8>,
 }
 
 /// PSI section bytes from a packet that starts one (pointer field skipped).
-fn section(p: &Packet) -> Option<&[u8]> {
+pub(crate) fn section(p: &Packet) -> Option<&[u8]> {
     if p[1] & 0x40 == 0 {
         return None;
     }
@@ -100,7 +100,7 @@ fn section(p: &Packet) -> Option<&[u8]> {
     s.get(..3 + len)
 }
 
-fn parse_pat(s: &[u8]) -> Option<u16> {
+pub(crate) fn parse_pat(s: &[u8]) -> Option<u16> {
     let end = s.len().checked_sub(4)?;
     let mut i = 8;
     while i + 4 <= end {
@@ -115,7 +115,7 @@ fn parse_pat(s: &[u8]) -> Option<u16> {
 }
 
 /// (PCR PID, streams) of a PMT section.
-fn parse_pmt(s: &[u8]) -> Option<(u16, Vec<Es>)> {
+pub(crate) fn parse_pmt(s: &[u8]) -> Option<(u16, Vec<Es>)> {
     let pcr = (u16::from(*s.get(8)? & 0x1F) << 8) | u16::from(*s.get(9)?);
     let info_len = (usize::from(*s.get(10)? & 0x0F) << 8) | usize::from(*s.get(11)?);
     let end = s.len().checked_sub(4)?;
@@ -136,7 +136,7 @@ fn is_audio(stream_type: u8) -> bool {
     matches!(stream_type, 0x03 | 0x04 | 0x0F | 0x11 | 0x81 | 0x87)
 }
 
-fn read_packet(r: &mut impl Read) -> io::Result<Option<Packet>> {
+pub(crate) fn read_packet(r: &mut impl Read) -> io::Result<Option<Packet>> {
     let mut p = [0u8; PACKET];
     let mut got = 0;
     while got < PACKET {

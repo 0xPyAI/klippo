@@ -17,6 +17,11 @@ pub const HOST_NAME: &str = "org.klippo.downloader";
 /// ID of the extension in the `extension/chromium` folder (fixed by its manifest key).
 pub const BUNDLED_EXTENSION_ID: &str = "hkfpllhmbmikkeobmbnggbjloggpibef";
 pub const FIREFOX_EXTENSION_ID: &str = "klippo@klippo.local";
+/// The IDs that the Chrome Web Store and Edge Add-ons give the extension.
+/// Add each one after its first upload (extension/STORE.md): the host
+/// manifest then allows it next to the bundled ID. (Firefox keeps
+/// FIREFOX_EXTENSION_ID in every store.)
+pub const STORE_EXTENSION_IDS: &[&str] = &[];
 
 /// Registry keys of the browsers' native messaging hosts (under HKCU).
 const BROWSER_KEYS: [&str; 5] = [
@@ -61,6 +66,8 @@ pub struct ExtensionRequest {
     pub post_type: Option<String>,
     /// "adopt": the file the browser saved itself (a blob: or data: download).
     pub path: Option<String>,
+    /// The master playlist of an HLS quality (its audio languages and subtitles).
+    pub master_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,11 +90,14 @@ pub struct ExtensionResponse {
     /// app such as webmail also fetches files it does not mean to download).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_fetched: Option<bool>,
+    /// Whether the extension sends clicked magnet links to Klippo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<bool>,
 }
 
 impl ExtensionResponse {
     fn new(status: &str, message: impl Into<String>) -> Self {
-        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None }
+        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None }
     }
 }
 
@@ -147,6 +157,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             })),
             panel: Some(settings.panel.to_json()),
             capture_fetched: Some(settings.capture_fetched_files),
+            magnet: Some(settings.torrent_capture_magnets),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -169,10 +180,17 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                     url = y.watch_url();
                 }
             }
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            let magnet = crate::core::torrent::is_magnet(&url);
+            if !(url.starts_with("http://") || url.starts_with("https://") || magnet) {
                 return ExtensionResponse::new("ignored", "unsupported address");
             }
-            if !req.force && !settings.should_capture(&url, req.suggested_filename.as_deref(), req.mime.as_deref()) {
+            // A magnet link has no file type: only the exceptions for its page count.
+            let captured = if magnet {
+                settings.torrent_capture_magnets && !req.referer.as_deref().is_some_and(|r| settings.is_exception(r))
+            } else {
+                settings.should_capture(&url, req.suggested_filename.as_deref(), req.mime.as_deref())
+            };
+            if !req.force && !captured {
                 return ExtensionResponse::new("ignored", "file type or site is not captured");
             }
             let msg = IpcMessage {
@@ -188,6 +206,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 browser_proxy: req.browser_proxy.filter(|p| ["http://", "https://", "socks5://", "socks5h://", "socks4://"].iter().any(|s| p.starts_with(s))),
                 post_data: req.post_data.filter(|d| !d.is_empty()),
                 post_type: req.post_type,
+                master_url: req.master_url.filter(|m| m.starts_with("http://") || m.starts_with("https://")),
                 ..Default::default()
             };
             if deliver_or_launch(&msg) {
@@ -298,8 +317,10 @@ pub fn register_native_host_for(extension_ids: &[String], targets: BrowserTarget
         .map(|s| s.trim().trim_start_matches("chrome-extension://").trim_end_matches('/').to_string())
         .filter(|s| s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c)))
         .collect();
-    if !ids.iter().any(|i| i == BUNDLED_EXTENSION_ID) {
-        ids.push(BUNDLED_EXTENSION_ID.to_string());
+    for known in std::iter::once(BUNDLED_EXTENSION_ID).chain(STORE_EXTENSION_IDS.iter().copied()) {
+        if !ids.iter().any(|i| i == known) {
+            ids.push(known.to_string());
+        }
     }
     let origins: Vec<String> = ids.iter().map(|id| format!("chrome-extension://{}/", id)).collect();
     let firefox_ids: Vec<&str> = vec![FIREFOX_EXTENSION_ID];

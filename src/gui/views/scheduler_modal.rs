@@ -186,8 +186,12 @@ fn schedule_tab(q: &mut QueueConfig, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.radio_value(&mut q.repeat_enabled, false, "One-time downloading");
         ui.add_space(40.0);
-        ui.radio_value(&mut q.repeat_enabled, true, "Periodic synchronization");
+        ui.radio_value(&mut q.repeat_enabled, true, "Periodic synchronization")
+            .on_hover_text("Finished files stay in the queue. Each start asks the server for their size, date and ETag, and downloads the changed files again.");
     });
+    if q.repeat_enabled {
+        ui.label(egui::RichText::new("Each start checks the finished files of this queue on the server and downloads the changed ones again.").size(11.0));
+    }
     ui.separator();
     ui.checkbox(&mut q.start_on_startup, "Start download on Klippo startup");
     ui.separator();
@@ -195,7 +199,16 @@ fn schedule_tab(q: &mut QueueConfig, ui: &mut Ui) {
         ui.checkbox(&mut q.start_enabled, "Start download at");
         ui.add_space(30.0);
         ui.add_enabled_ui(q.start_enabled, |ui| time_field(ui, &mut q.start_time));
+        ui.add_enabled_ui(q.start_enabled, |ui| {
+            ui.checkbox(&mut q.wake_to_start, "Wake the computer")
+                .on_hover_text("Wakes the computer from sleep or hibernation one minute before the start. Klippo must run (it can wait in the notification area), and the computer must not be shut down.");
+        });
     });
+    if q.start_enabled && q.wake_to_start {
+        if let Some(warning) = crate::gui::power::wake_timer_warning() {
+            ui.label(egui::RichText::new(warning).size(11.0).color(Color32::from_rgb(179, 38, 30)));
+        }
+    }
     ui.add_enabled_ui(q.start_enabled, |ui| {
         if q.repeat_enabled {
             ui.horizontal(|ui| {

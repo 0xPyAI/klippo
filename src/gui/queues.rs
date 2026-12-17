@@ -45,6 +45,8 @@ pub struct QueueConfig {
     pub open_when_done: String,
     pub hangup_when_done: bool,
     pub exit_when_done: bool,
+    /// Wake the computer from sleep (a Windows wake timer) to start at `start_time`.
+    pub wake_to_start: bool,
 }
 
 impl Default for QueueConfig {
@@ -75,6 +77,7 @@ impl QueueConfig {
             open_when_done: String::new(),
             hangup_when_done: false,
             exit_when_done: false,
+            wake_to_start: false,
         }
     }
 
@@ -84,6 +87,26 @@ impl QueueConfig {
             return now.format("%Y-%m-%d").to_string() == self.start_date.trim();
         }
         self.daily || self.days[now.weekday().num_days_from_monday() as usize]
+    }
+
+    /// The next time after `now` at which the schedule starts this queue.
+    pub fn next_start(&self, now: chrono::DateTime<chrono::Local>) -> Option<chrono::DateTime<chrono::Local>> {
+        if !self.start_enabled {
+            return None;
+        }
+        let at = chrono::NaiveTime::parse_from_str(&normalize_time(&self.start_time)?, "%H:%M").ok()?;
+        // A time that a clock change skips has no local time; it is not used.
+        let local = |date: chrono::NaiveDate| date.and_time(at).and_local_timezone(chrono::Local).earliest();
+        if self.start_once {
+            let date = chrono::NaiveDate::parse_from_str(self.start_date.trim(), "%Y-%m-%d").ok()?;
+            return local(date).filter(|t| *t > now);
+        }
+        let today = now.date_naive();
+        (0..8)
+            .filter_map(|d| today.checked_add_days(chrono::Days::new(d)))
+            .filter(|date| self.daily || self.days[date.weekday().num_days_from_monday() as usize])
+            .filter_map(local)
+            .find(|t| *t > now)
     }
 }
 
@@ -141,9 +164,11 @@ impl KlippoApp {
 
     /// Puts files in a queue (or takes them out with `None`).
     pub fn set_queue(&mut self, ids: &[u64], queue: Option<u32>) {
+        // Finished files go only into synchronization queues, which check them again.
+        let sync = self.is_sync_queue(queue);
         for &id in ids {
             if let Some(item) = self.item_mut(id) {
-                item.queue = if item.status == DownloadStatus::Completed { None } else { queue };
+                item.queue = if item.status == DownloadStatus::Completed && !sync { None } else { queue };
             }
         }
         self.save_downloads();
@@ -179,6 +204,7 @@ impl KlippoApp {
         for item in self.downloads.iter_mut().filter(|d| d.queue == Some(id)) {
             item.retries_done = 0;
         }
+        self.start_sync_checks(id);
         self.queue_tick();
     }
 
@@ -237,7 +263,8 @@ impl KlippoApp {
                         item.retries_done += 1;
                     }
                 }
-                self.start_item(*id, false);
+                let fresh = self.sync_fresh.remove(id);
+                self.start_item(*id, fresh);
                 self.queue_did_work.insert(queue);
             }
 
@@ -248,7 +275,7 @@ impl KlippoApp {
                     && d.retries_done < cfg.retries
                     && !self.queue_skip.contains(&d.id)
             });
-            if active == 0 && waiting.is_empty() && !pending_retry {
+            if active == 0 && waiting.is_empty() && !pending_retry && !self.sync_checks_pending(queue) {
                 let did_work = self.queue_did_work.remove(&queue);
                 if cfg.stop_when_done || !did_work {
                     self.running_queues.remove(&queue);
@@ -351,5 +378,39 @@ mod tests {
         assert!(!q.start_day_matches(&now));
         q.start_date = now.format("%Y-%m-%d").to_string();
         assert!(q.start_day_matches(&now));
+    }
+
+    fn at(text: &str) -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+        let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
+        chrono::Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    #[test]
+    fn the_next_start_follows_the_days_and_the_time() {
+        let mut q = QueueConfig::new(1, "q");
+        // 2026-12-17 is a Thursday.
+        let thursday_noon = at("2026-12-17 12:00");
+        assert_eq!(q.next_start(thursday_noon), None, "no start time");
+        q.start_enabled = true;
+        q.start_time = "2:30".to_string();
+        assert_eq!(q.next_start(thursday_noon), Some(at("2026-12-18 02:30")), "every day: tomorrow");
+        q.start_time = "13:00".to_string();
+        assert_eq!(q.next_start(thursday_noon), Some(at("2026-12-17 13:00")), "later today");
+        q.daily = false;
+        q.days = [true, false, false, false, false, false, false];
+        assert_eq!(q.next_start(thursday_noon), Some(at("2026-12-21 13:00")), "Mondays only");
+        q.days = [false, false, false, true, false, false, false];
+        assert_eq!(q.next_start(at("2026-12-17 13:00")), Some(at("2026-12-24 13:00")), "the start minute itself is not next");
+        q.days = [false; 7];
+        assert_eq!(q.next_start(thursday_noon), None, "no day");
+        q.start_once = true;
+        q.start_date = "2026-12-31".to_string();
+        assert_eq!(q.next_start(thursday_noon), Some(at("2026-12-31 13:00")), "once at a date");
+        q.start_date = "2026-12-01".to_string();
+        assert_eq!(q.next_start(thursday_noon), None, "a date in the past");
+        q.start_time = "25:00".to_string();
+        q.start_date = "2026-12-31".to_string();
+        assert_eq!(q.next_start(thursday_noon), None, "a bad time");
     }
 }

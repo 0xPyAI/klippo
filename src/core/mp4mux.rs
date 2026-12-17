@@ -110,7 +110,7 @@ fn whole(data: &[u8], from: usize, path: &[&[u8; 4]]) -> Option<Vec<u8>> {
     children(&data[..end], start).into_iter().find(|(k, ..)| &k == last).map(|(_, s, _, e)| data[s..e].to_vec())
 }
 
-fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 8);
     out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -118,7 +118,7 @@ fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+pub(crate) fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let mut p = ((u32::from(version) << 24) | (flags & 0x00FF_FFFF)).to_be_bytes().to_vec();
     p.extend_from_slice(body);
     make_box(kind, &p)
@@ -385,7 +385,7 @@ fn open_input(path: &Path, input: usize) -> io::Result<(File, Vec<Track>)> {
 }
 
 /// Run-length table of (count, value) pairs.
-fn runs<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
+pub(crate) fn runs<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
     let mut out: Vec<(u32, T)> = Vec::new();
     for v in values {
         match out.last_mut() {
@@ -565,6 +565,15 @@ pub fn looks_like_mp4(path: &Path) -> bool {
     let mut head = [0u8; 8];
     File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
         && matches!(&head[4..8], b"ftyp" | b"styp" | b"moov" | b"moof" | b"sidx" | b"free")
+}
+
+/// The decode time of the first sample of the file's first track, in
+/// seconds: the joined MP4 starts there (its time 0).
+pub fn start_seconds(path: &Path) -> Option<f64> {
+    let (_, tracks) = open_input(path, 0).ok()?;
+    let track = tracks.first()?;
+    let first = track.chunks.iter().map(|c| c.decode_time).min()?;
+    Some(first as f64 / f64::from(track.timescale))
 }
 
 /// Writes all tracks of `inputs` (the video first) as one regular MP4.

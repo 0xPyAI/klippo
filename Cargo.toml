@@ -34,6 +34,8 @@ cbc = { version = "0.1", features = ["alloc"] }
 suppaftp = "12"
 socks = "0.3"
 getrandom = "0.3"
+# BitTorrent and magnet links (core/torrent.rs).
+librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "=0.25.1"
@@ -58,6 +60,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
 ] }
 
 [dev-dependencies]

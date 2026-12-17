@@ -12,6 +12,7 @@
   const LINGER_MS = 1500; // after the pointer leaves the video
 
   let items = [];
+  let magnetCapture = false; // Klippo takes clicked magnet links
   let target = null; // the <video> the button belongs to
   let shownUntil = 0;
   let lastHover = 0;
@@ -191,11 +192,12 @@
     return best;
   }
 
-  function playingVideo() {
+  /** The largest video on the screen that passes `test`. */
+  function largestVideo(test) {
     let best = null;
     let bestArea = 0;
     for (const v of videos) {
-      if (v.paused) continue;
+      if (!test(v)) continue;
       const r = v.getBoundingClientRect();
       if (bigEnough(r) && r.width * r.height > bestArea) {
         best = v;
@@ -204,6 +206,10 @@
     }
     return best;
   }
+
+  const playingVideo = () => largestVideo((v) => !v.paused);
+  // A video that has loaded but waits for a click (the page blocks autoplay).
+  const readyVideo = () => largestVideo((v) => v.readyState >= 1);
 
   /** Long ids in the video's poster address (X: amplify_video_thumb/<id>/img/...). */
   function posterIds(video) {
@@ -225,6 +231,7 @@
 
   function loadPanelConfig() {
     send({ type: "get-panel-config" }).then((resp) => {
+      magnetCapture = !!(resp && resp.magnet);
       if (resp && resp.panel) {
         panelCfg = resp.panel;
         wrap.classList.toggle("mini", !!panelCfg.mini);
@@ -425,6 +432,7 @@
     send({
       type: "element-media",
       url: src,
+      width: video.videoWidth || 0,
       height: video.videoHeight || 0,
       audio: video.tagName === "AUDIO",
       pageUrl: location.href,
@@ -440,7 +448,8 @@
     },
     { capture: true, passive: true }
   );
-  document.documentElement.addEventListener("mouseleave", () => (pointer = null));
+  // The script starts at document_start: <html> is there, the body is not.
+  if (document.documentElement) document.documentElement.addEventListener("mouseleave", () => (pointer = null));
 
   for (const type of ["play", "loadedmetadata"]) {
     document.addEventListener(
@@ -455,6 +464,12 @@
         if (type === "loadedmetadata") reported.delete(media); // new source or new size
         report(media);
         if (type === "play" && bigEnough(media.getBoundingClientRect())) {
+          if (!menuOpen) setTarget(media);
+          shownUntil = Date.now() + SHOW_MS;
+          schedule();
+        } else if (type === "loadedmetadata" && items.length && !(target && target.isConnected) && bigEnough(media.getBoundingClientRect())) {
+          // The streams are known and the video is ready: show the button now,
+          // not only after a click on play.
           if (!menuOpen) setTarget(media);
           shownUntil = Date.now() + SHOW_MS;
           schedule();
@@ -479,8 +494,9 @@
     const grew = next.length > items.length;
     items = next;
     if (grew) {
-      // A new stream was found: show the button on the playing video for a moment.
-      const v = (target && !target.paused && target.isConnected && target) || playingVideo();
+      // A new stream was found: show the button on the playing video for a
+      // moment, or on a video that waits for a click on play.
+      const v = (target && !target.paused && target.isConnected && target) || playingVideo() || readyVideo();
       if (v) {
         if (!menuOpen) setTarget(v);
         shownUntil = Date.now() + SHOW_MS;
@@ -651,33 +667,66 @@
   };
   document.addEventListener("keydown", keyWatch, true);
   document.addEventListener("keyup", keyWatch, true);
-  // Media that loaded before this script ran (document_idle, restored tabs).
+
+  // Magnet links go to Klippo when it takes them (Options > Downloads > BitTorrent).
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (!magnetCapture || e.button !== 0 || e.defaultPrevented) return;
+      const a = e.target && e.target.closest && e.target.closest("a[href]");
+      if (!a || !/^magnet:\?/i.test(a.href)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const href = a.href;
+      send({ type: "magnet", url: href }).then((r) => {
+        // Klippo did not take it: the browser opens the link as before.
+        if (!r || !r.ok) location.href = href;
+      });
+    },
+    true
+  );
+  // Media that loaded before this script ran (a restored tab, or a script added to an open page).
   for (const media of document.querySelectorAll("video, audio")) {
     if (media.readyState >= 1) report(media);
   }
 
+  // klippo:youtube-start (left out of the Chrome Web Store package)
   // ---- YouTube: youtube_main.js reads the player's stream list in the page ----
 
   if (/(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname)) {
+    // Ask until the stream list comes: the page script can load after this
+    // script, and the player can need some seconds for a new video. Each ask
+    // that gets no list (or no answer) arms the next one.
     let infoTimer = 0;
-    const askInfo = (ms) => {
+    let tries = 0;
+    const poll = (ms) => {
       clearTimeout(infoTimer);
-      infoTimer = setTimeout(() => window.postMessage({ klippo: "youtube-request" }, location.origin), ms);
+      infoTimer = setTimeout(() => {
+        window.postMessage({ klippo: "youtube-request" }, location.origin);
+        tries++;
+        if (tries < 60) poll(tries < 12 ? 250 : 1000);
+      }, ms);
+    };
+    const askInfo = (ms) => {
+      tries = 0;
+      poll(ms);
     };
     window.addEventListener("message", (e) => {
       const d = e.source === window && e.data;
       if (!d || d.klippo !== "youtube") return;
       if (d.kind === "info") {
-        if (d.info) send({ type: "youtube-info", info: d.info });
-        else askInfo(1500); // the player has not loaded the new video yet
+        if (d.info) {
+          clearTimeout(infoTimer); // the list is here: no more asks
+          send({ type: "youtube-info", info: d.info });
+        }
         send({ type: "youtube-ad", ad: !!d.ad });
       } else if (d.kind === "changed") {
-        askInfo(500);
+        askInfo(0);
       } else if (d.kind === "ad") {
         send({ type: "youtube-ad", ad: !!d.ad });
       }
     });
-    document.addEventListener("play", () => askInfo(300), true);
+    document.addEventListener("play", () => askInfo(100), true);
     try {
       // Firefox (Manifest V2) has no MAIN-world content scripts: add the script to the page.
       if (api.runtime.getManifest().manifest_version === 2) {
@@ -687,8 +736,9 @@
         (document.head || document.documentElement).append(s);
       }
     } catch (e) {}
-    askInfo(800);
+    askInfo(0);
   }
+  // klippo:youtube-end
   send({ type: "get-media" }).then((resp) => {
     if (resp && Array.isArray(resp.items)) setItems(resp.items);
   });

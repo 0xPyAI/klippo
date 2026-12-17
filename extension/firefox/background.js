@@ -7,6 +7,9 @@
 //   this video" panel. content.js shows them over the video, popup.js in the
 //   toolbar. Both send the chosen stream to Klippo.
 
+// media_head.js reads the details of video files (Firefox loads it from the manifest).
+if (typeof importScripts === "function") importScripts("media_head.js");
+
 const HOST = "org.klippo.downloader";
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
@@ -69,22 +72,34 @@ function sendToHost(message) {
 }
 
 /** Options > General of Klippo: special keys and context menu items. */
-const hostConfig = { keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, at: 0 };
+const hostConfig = { keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, magnet: false, at: 0 };
 
-async function loadConfig(force) {
-  if (!force && Date.now() - hostConfig.at < 60000) return;
+let configLoading = null;
+/** Reads the settings from Klippo (at most once a minute). A caller during a read gets that read's answer. */
+function loadConfig(force) {
+  if (configLoading) return configLoading;
+  if (!force && Date.now() - hostConfig.at < 60000) return Promise.resolve();
   hostConfig.at = Date.now();
-  try {
-    const r = await sendToHost({ action: "config" });
-    if (!r || r.status !== "ok") return;
-    hostConfig.keys = r.keys || null;
-    hostConfig.panel = r.panel || null;
-    hostConfig.captureFetched = r.capture_fetched === true;
-    if (r.menu && JSON.stringify(r.menu) !== JSON.stringify(hostConfig.menu)) {
-      hostConfig.menu = r.menu;
-      buildMenus();
-    }
-  } catch (e) {}
+  const job = (async () => {
+    try {
+      const r = await sendToHost({ action: "config" });
+      if (!r || r.status !== "ok") return;
+      hostConfig.keys = r.keys || null;
+      hostConfig.panel = r.panel || null;
+      hostConfig.captureFetched = r.capture_fetched === true;
+      // An older Klippo sends no "magnet": magnet links then stay with the browser.
+      hostConfig.magnet = r.magnet === true;
+      if (r.menu && JSON.stringify(r.menu) !== JSON.stringify(hostConfig.menu)) {
+        hostConfig.menu = r.menu;
+        buildMenus();
+      }
+    } catch (e) {}
+  })();
+  configLoading = job;
+  job.finally(() => {
+    if (configLoading === job) configLoading = null;
+  });
+  return job;
 }
 
 /** The last link clicked in a page, with the keys held (content.js reports it). */
@@ -342,11 +357,16 @@ if (api.downloads.onDeterminingFilename) {
 
 /** tabId -> media items, oldest first. */
 const media = new Map();
-/** Playlists already fetched, so each one is read once. */
-const inspected = new Set();
+/** tabId -> playlists already fetched, so each one is read once in a page. */
+const inspected = new Map();
 
+/** The tab lists that session storage keeps: name -> (tabId -> value). */
+const savedLists = { media };
+// klippo:youtube-start
 /** tabId -> { info, templates, ad } for YouTube pages (see the YouTube section). */
 const youtube = new Map();
+savedLists.youtube = youtube;
+// klippo:youtube-end
 
 // The service worker can stop at any time; session storage keeps the lists.
 const sessionStore = api.storage.session;
@@ -356,14 +376,13 @@ const sessionStore = api.storage.session;
 let menuSignature = null;
 const restored = sessionStore
   ? sessionStore
-      .get(["media", "youtube", "menuSig"])
-      .then(({ media: saved, youtube: savedYt, menuSig }) => {
-        if (typeof menuSig === "string") menuSignature = menuSig;
-        for (const [tabId, items] of Object.entries(saved || {})) {
-          if (!media.has(Number(tabId))) media.set(Number(tabId), items);
-        }
-        for (const [tabId, yt] of Object.entries(savedYt || {})) {
-          if (!youtube.has(Number(tabId))) youtube.set(Number(tabId), yt);
+      .get([...Object.keys(savedLists), "menuSig"])
+      .then((saved) => {
+        if (typeof saved.menuSig === "string") menuSignature = saved.menuSig;
+        for (const [name, list] of Object.entries(savedLists)) {
+          for (const [tabId, value] of Object.entries(saved[name] || {})) {
+            if (!list.has(Number(tabId))) list.set(Number(tabId), value);
+          }
         }
       })
       .catch(() => {})
@@ -374,7 +393,7 @@ function persist() {
   if (!sessionStore) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(
-    () => sessionStore.set({ media: Object.fromEntries(media), youtube: Object.fromEntries(youtube) }).catch(() => {}),
+    () => sessionStore.set(Object.fromEntries(Object.entries(savedLists).map(([name, list]) => [name, Object.fromEntries(list)]))).catch(() => {}),
     300
   );
 }
@@ -394,18 +413,82 @@ function extOf(url) {
   }
 }
 
-/** Same stream, other byte range: one entry. */
+/** Query names that pick a part of a file: Facebook's and Instagram's bytestart/byteend, "range=0-1048575". */
+function isRangeParam(name, value) {
+  return name === "bytestart" || name === "byteend" || (name === "range" && /^(bytes(=|%3d))?\d+-\d*$/i.test(value));
+}
+
+/** The query as written: [name (lower case), value, "name=value"] for each parameter. */
+function rawParams(search) {
+  return (search || "")
+    .replace(/^\?/, "")
+    .split("&")
+    .filter(Boolean)
+    .map((pair) => {
+      const i = pair.indexOf("=");
+      return [(i < 0 ? pair : pair.slice(0, i)).toLowerCase(), i < 0 ? "" : pair.slice(i + 1), pair];
+    });
+}
+
+/** True when the address asks for a part of the file. */
+function hasRangeParams(url) {
+  try {
+    return rawParams(new URL(url).search).some(([name, value]) => isRangeParam(name, value));
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Same stream, other byte range: one entry, with the address of the whole file.
+ * The other parameters stay as written: a signed address must not change.
+ */
 function mediaKey(url) {
   try {
     const u = new URL(url);
     u.hash = "";
-    if (u.hostname.endsWith(".googlevideo.com")) {
-      for (const p of ["range", "rn", "rbuf"]) u.searchParams.delete(p);
-    }
+    const google = u.hostname.endsWith(".googlevideo.com");
+    const params = rawParams(u.search);
+    const kept = params.filter(([name, value]) => !isRangeParam(name, value) && !(google && ["range", "rn", "rbuf"].includes(name)));
+    if (kept.length !== params.length) u.search = kept.length ? "?" + kept.map((p) => p[2]).join("&") : "";
     return u.toString();
   } catch (e) {
     return url;
   }
+}
+
+const HEIGHTS = new Set([144, 180, 240, 270, 288, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320]);
+
+/**
+ * The picture height that an address names ("720p", "1280x720", "DASH_720", or
+ * the "vencode_tag" in Facebook's "efg" parameter); 0 when it names none. The
+ * file's own details (fileDetails) replace this guess.
+ */
+function qualityFromUrl(url) {
+  let text = "";
+  try {
+    const u = new URL(url);
+    text = decodeURIComponent(u.pathname);
+    const efg = u.searchParams.get("efg");
+    if (efg) {
+      try {
+        const info = JSON.parse(atob(efg.replace(/-/g, "+").replace(/_/g, "/")));
+        if (info && typeof info.vencode_tag === "string") text += " " + info.vencode_tag;
+      } catch (e) {}
+    }
+  } catch (e) {
+    return 0;
+  }
+  const size = /(?:^|[^\da-z])(\d{3,4})x(\d{3,4})(?![\da-z])/i.exec(text);
+  if (size) {
+    const short = Math.min(Number(size[1]), Number(size[2]));
+    if (short >= 120 && Math.max(Number(size[1]), Number(size[2])) / short <= 3) return short;
+  }
+  for (const re of [/(?:^|[^\da-z])(\d{3,4})p(?:\d\d)?(?![\da-z])/i, /dash_(\d{3,4})(?!\d)/i]) {
+    const m = re.exec(text);
+    if (m && HEIGHTS.has(Number(m[1]))) return Number(m[1]);
+  }
+  return 0;
 }
 
 function dispositionName(value) {
@@ -424,8 +507,8 @@ function dispositionName(value) {
 function classify(details) {
   if (details.tabId < 0 || SKIP_TYPES.has(details.type)) return null;
   if (!/^https?:/i.test(details.url) || details.statusCode >= 300) return null;
-  // YouTube stream addresses serve only their first megabyte to other programs;
-  // YouTube videos are offered through the player's stream session instead.
+  // googlevideo.com (YouTube) stream addresses are never offered: they serve
+  // only their first megabyte to other programs.
   if (/^https?:\/\/[^/]*\.googlevideo\.com\//i.test(details.url)) return null;
   const h = headerMap(details.responseHeaders);
   const mime = (h["content-type"] || "").split(";")[0].trim().toLowerCase();
@@ -462,19 +545,23 @@ function classify(details) {
   try {
     params = new URL(details.url).searchParams;
   } catch (e) {}
-  // googlevideo.com streams name their type and length in the address.
+  // Some video hosts name the type and length in the address (mime=, clen=).
   const urlMime = params && params.get("mime");
   if (!type && urlMime && /^(video|audio)\//.test(urlMime)) type = urlMime;
   if (!type) return null;
 
   const range = /\/(\d+)\s*$/.exec(h["content-range"] || "");
   let size = range ? Number(range[1]) : null;
-  if (size === null && details.statusCode === 200 && h["content-length"]) size = Number(h["content-length"]) || null;
+  // A part that the address asks for (bytestart/byteend) has the length of the
+  // part, not of the file. The file size comes from the file's details.
+  const part = hasRangeParams(details.url);
+  if (size === null && !part && details.statusCode === 200 && h["content-length"]) size = Number(h["content-length"]) || null;
   if (size === null && params && params.get("clen")) size = Number(params.get("clen")) || null;
   // Separate audio of a short video can be small.
   const minimum = type.startsWith("audio/") || AUDIO_NAME.test(fileName(details.url)) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE;
   if (size !== null && size < minimum) return null;
-  return { ...base, kind: "file", mime: type, size };
+  const height = qualityFromUrl(details.url);
+  return { ...base, kind: "file", mime: type, size, qualityHint: height ? `${height}p` : "" };
 }
 
 function attr(attrs, key) {
@@ -520,11 +607,13 @@ function codecName(codecs) {
 
 /** Reads an HLS playlist: a master gives one entry per quality, each with its audio. */
 async function inspectPlaylist(tabId, key) {
-  if (inspected.has(key)) return;
-  inspected.add(key);
+  const done = tabSet(inspected, tabId);
+  if (done.has(key)) return;
+  done.add(key);
   let text;
   try {
-    const resp = await fetch(key, { credentials: "include" });
+    // A private window's playlist must not get the cookies of the normal windows.
+    const resp = await fetch(key, { credentials: (await isIncognitoTab(tabId)) ? "omit" : "include" });
     if (!resp.ok) return;
     text = (await resp.text()).replace(/^﻿/, "");
   } catch (e) {
@@ -677,11 +766,12 @@ function isoSeconds(text) {
 
 /** Reads a DASH manifest: one entry per video height, each joined with the audio. */
 async function inspectManifest(tabId, key) {
-  if (inspected.has(key)) return;
-  inspected.add(key);
+  const done = tabSet(inspected, tabId);
+  if (done.has(key)) return;
+  done.add(key);
   let text;
   try {
-    const resp = await fetch(key, { credentials: "include" });
+    const resp = await fetch(key, { credentials: (await isIncognitoTab(tabId)) ? "omit" : "include" });
     if (!resp.ok) return;
     text = await resp.text();
   } catch (e) {
@@ -752,19 +842,143 @@ async function addMedia(tabId, item) {
   markAudio(tabId, item);
   const list = media.get(tabId) || [];
   const existing = list.find((m) => m.key === item.key);
+  // A player asks for the same file many times (one part at a time): tell the
+  // page only about a real change.
+  let fresh = !existing;
   if (existing) {
     for (const [k, v] of Object.entries(item)) {
-      if (v !== null && v !== undefined && v !== "" && k !== "time") existing[k] = v;
+      if (v !== null && v !== undefined && v !== "" && k !== "time" && existing[k] !== v) {
+        existing[k] = v;
+        fresh = true;
+      }
     }
   } else {
     list.push(item);
     while (list.length > MAX_ITEMS) list.shift();
   }
   media.set(tabId, list);
-  changed(tabId);
+  if (fresh) changed(tabId);
+  // The picture size, the codecs and the length of a new file.
+  if (!existing && item.kind === "file") learnDetails(tabId, item.key);
   // Qualities from a master playlist are read only when the player loads them.
   if (item.kind === "hls" && !item.parent) inspectPlaylist(tabId, item.key);
   if (item.kind === "dash" && !item.parent) inspectManifest(tabId, item.key);
+}
+
+// ---------------------------------------------------------------------------
+// Details of media files: media_head.js reads the picture size, the codecs and
+// the length from the first bytes of the file (one to five small requests).
+// ---------------------------------------------------------------------------
+
+/** Address (with "private|" for a private window) -> promise of its details, or of null. */
+const fileDetails = new Map();
+const MAX_FILE_DETAILS = 200;
+const DETAILS_PARALLEL = 3;
+const DETAILS_TIMEOUT_MS = 15000;
+const detailsQueue = [];
+let detailsRunning = 0;
+
+/** `length` bytes of `url` from `offset`, and the size of the file; null when the server refuses. */
+async function readRange(url, offset, length, incognito) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DETAILS_TIMEOUT_MS);
+  try {
+    const resp = await fetch(url, {
+      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+      // A file of a private window must not get the cookies of the normal windows.
+      credentials: incognito ? "omit" : "include",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const whole = resp.status === 200; // the server ignores the range and sends the whole file
+    if (!resp.body || !(resp.status === 206 || (whole && offset === 0))) return null;
+    const total = /\/(\d+)\s*$/.exec(resp.headers.get("content-range") || "");
+    const size = total ? Number(total[1]) : whole ? Number(resp.headers.get("content-length")) || null : null;
+    // Take `length` bytes and stop, also when the server sends the whole file.
+    const bytes = new Uint8Array(length);
+    let got = 0;
+    const reader = resp.body.getReader();
+    while (got < length) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.length, length - got);
+      bytes.set(value.subarray(0, take), got);
+      got += take;
+    }
+    reader.cancel().catch(() => {});
+    return { bytes: bytes.subarray(0, got), size };
+  } catch (e) {
+    return null; // the server wants the page's referrer or cookies, or the network failed
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The details of the file at `url` (read once; later calls get the same promise). */
+function detailsOf(url, incognito) {
+  const id = (incognito ? "private|" : "") + url;
+  if (!fileDetails.has(id)) {
+    const head = globalThis.KlippoMediaHead;
+    const job = (async () => {
+      if (!head) return null;
+      const start = await readRange(url, 0, head.HEAD_BYTES, incognito);
+      if (!start) return null;
+      const read = async (offset) => {
+        const more = await readRange(url, offset, head.HEAD_BYTES, incognito);
+        return more && more.bytes;
+      };
+      const details = await head.mediaHeadDetails(start.bytes, read, start.size);
+      return { ...(details || {}), size: start.size };
+    })().catch(() => null);
+    fileDetails.set(id, job);
+    while (fileDetails.size > MAX_FILE_DETAILS) fileDetails.delete(fileDetails.keys().next().value);
+  }
+  return fileDetails.get(id);
+}
+
+function learnDetails(tabId, key) {
+  detailsQueue.push({ tabId, key });
+  pumpDetails();
+}
+
+function pumpDetails() {
+  while (detailsRunning < DETAILS_PARALLEL && detailsQueue.length) {
+    const { tabId, key } = detailsQueue.shift();
+    detailsRunning++;
+    applyDetails(tabId, key)
+      .catch(() => {})
+      .finally(() => {
+        detailsRunning--;
+        pumpDetails();
+      });
+  }
+}
+
+/** Reads a file's details and puts them into its entry. */
+async function applyDetails(tabId, key) {
+  const find = () => (media.get(tabId) || []).find((m) => m.key === key);
+  const item = find();
+  if (!item || item.kind !== "file") return;
+  const d = await detailsOf(item.url, await isIncognitoTab(tabId));
+  const m = find(); // the list can change while the file is read
+  if (!d || !m) return;
+  if (d.segment) m.hidden = true; // a part of an HLS or DASH stream, not a whole file
+  if (d.size && !m.size) m.size = d.size;
+  const short = d.width && d.height ? Math.min(d.width, d.height) : 0;
+  if (short) {
+    m.quality = `${short}p`; // the short side: a portrait 720x1280 video is "720p"
+    m.resolution = `${d.width}x${d.height}`;
+  }
+  const codec = d.hasVideo ? d.videoCodec : d.audioCodec;
+  if (codec) m.codec = codec;
+  if (d.duration) m.duration = d.duration;
+  if (typeof d.hasVideo === "boolean") m.hasVideo = d.hasVideo;
+  if (typeof d.hasAudio === "boolean") m.hasAudio = d.hasAudio;
+  if (d.hasVideo === false && d.hasAudio) m.audioFile = true;
+  if (d.encrypted) m.encrypted = true;
+  // A short clip (a preview), now that the real size is known.
+  if (m.size && m.size < (isAudioFile(m) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE)) m.hidden = true;
+  changed(tabId);
 }
 
 function formatBytes(n) {
@@ -811,15 +1025,17 @@ function fileName(url) {
 }
 
 function isAudioFile(m) {
-  return m.kind === "file" && ((m.mime || "").startsWith("audio/") || AUDIO_NAME.test(fileName(m.url)));
+  if (m.kind !== "file" || m.hasVideo === true) return false;
+  return !!m.audioFile || (m.mime || "").startsWith("audio/") || AUDIO_NAME.test(fileName(m.url));
 }
 
 /** An audio-only file from the same folder as a video file (DASH-style split streams). */
 function pairedAudio(tabId, item) {
   if (item.kind !== "file" || !(item.mime || "").startsWith("video/") || isAudioFile(item)) return null;
+  if (item.hasAudio === true) return null; // the file has its own sound
   const folder = (u) => withoutQuery(u).replace(/[^/]*$/, "");
   const dir = folder(item.url);
-  const audios = (media.get(tabId) || []).filter((m) => isAudioFile(m) && folder(m.url) === dir);
+  const audios = (media.get(tabId) || []).filter((m) => !m.hidden && isAudioFile(m) && folder(m.url) === dir);
   return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
 }
 
@@ -828,14 +1044,14 @@ function describe(item, tabId) {
   const parts = [];
   const paired = pairedAudio(tabId, item);
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
-  if (item.quality) parts.push(item.quality);
+  if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
   parts.push(formatName(item));
   if (item.size) parts.push(formatBytes(item.size));
   else if (item.bandwidth && item.duration) parts.push("~" + formatBytes((item.bandwidth * item.duration) / 8));
   if (item.duration) parts.push(formatDuration(item.duration));
   if (item.audioUrl || item.withAudio || paired) parts.push("with audio");
-  else if (item.noAudio) parts.push("no sound in this video");
+  else if (item.noAudio || (item.hasVideo && item.hasAudio === false)) parts.push("no sound in this video");
 
   return {
     key: item.key,
@@ -850,7 +1066,11 @@ function describe(item, tabId) {
 }
 
 function visibleItems(tabId) {
-  // YouTube qualities first, then the newest video; the qualities of one video best first.
+  // The newest video first; the qualities of one video best first.
+  let first = [];
+  // klippo:youtube-start
+  first = youtubeItems(tabId); // YouTube qualities come before the other videos
+  // klippo:youtube-end
   const groups = new Map();
   // Files that are parts of an HLS stream are offered through the stream.
   // Live streams are not offered: Klippo does not record them.
@@ -869,32 +1089,41 @@ function visibleItems(tabId) {
       return videos.concat(videos.length ? audio.slice(0, 1) : audio);
     })
     .map((m) => describe(m, tabId));
-  return youtubeItems(tabId).concat(found);
+  return first.concat(found);
 }
 
+// The list goes to the page at once, then at most once in NOTIFY_MS. (A timer
+// that restarts at each change held the list back while a player loaded parts.)
+const NOTIFY_MS = 200;
 const notifyTimers = new Map();
+const lastNotify = new Map();
 function changed(tabId) {
   persist();
-  clearTimeout(notifyTimers.get(tabId));
+  if (notifyTimers.has(tabId)) return; // the notice on its way carries this change too
+  const wait = Math.max(0, NOTIFY_MS - (Date.now() - (lastNotify.get(tabId) || 0)));
   notifyTimers.set(
     tabId,
     setTimeout(() => {
       notifyTimers.delete(tabId);
+      lastNotify.set(tabId, Date.now());
       refreshBadge(tabId);
       const items = visibleItems(tabId);
       Promise.resolve(api.tabs.sendMessage(tabId, { type: "klippo-media", items })).catch(() => {});
       Promise.resolve(api.runtime.sendMessage({ type: "klippo-popup-media", tabId, items })).catch(() => {});
-    }, 200)
+    }, wait)
   );
 }
 
 function clearTab(tabId) {
+  inspected.delete(tabId); // a new page reads its playlists again
+  // klippo:youtube-start
   const yt = youtube.get(tabId);
   if (yt) {
     // content.js sends the new video's stream list after the page changes.
     yt.info = null;
     yt.templates = yt.templates.filter((t) => Date.now() - t.time < KEEP_ON_NAVIGATION_MS);
   }
+  // klippo:youtube-end
   const list = media.get(tabId);
   if (list) {
     const keep = list.filter((m) => Date.now() - m.time < KEEP_ON_NAVIGATION_MS);
@@ -1001,16 +1230,29 @@ api.tabs.onUpdated.addListener((tabId, info) => {
 
 api.tabs.onRemoved.addListener((tabId) => {
   tabUrls.delete(tabId);
+  lastNotify.delete(tabId);
+  inspected.delete(tabId);
   segmentFiles.delete(tabId);
   audioPlaylists.delete(tabId);
   audioDetails.delete(tabId);
   restored.then(() => {
-    media.delete(tabId);
-    youtube.delete(tabId);
+    for (const list of Object.values(savedLists)) list.delete(tabId);
     persist();
   });
 });
 
+/** Base64 of an ArrayBuffer or a byte array (form and stream request bodies). */
+function toBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
+// klippo:youtube-start
+// extension/package.ps1 leaves the YouTube parts (between the marker lines)
+// out of the Chrome Web Store package: the store does not allow YouTube
+// downloads. The Edge and Firefox packages and the folders keep them.
 // ---------------------------------------------------------------------------
 // YouTube
 //
@@ -1034,14 +1276,6 @@ function ytState(tabId) {
   return yt;
 }
 
-/** Base64 of an ArrayBuffer or a byte array (forms and YouTube request bodies). */
-function toBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let text = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(text);
-}
-
 api.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0 || details.method !== "POST" || !/[?&]sabr=1(&|$)/.test(details.url)) return;
@@ -1061,6 +1295,61 @@ api.webRequest.onBeforeRequest.addListener(
   ["requestBody"]
 );
 
+// Subtitles: YouTube can ask for a token (pot) that only the player makes. When
+// subtitles are on in the player, its own request shows the token. The token
+// is bound to the video, so Klippo can use it for every language of the video.
+api.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    let p;
+    try {
+      p = new URL(details.url).searchParams;
+    } catch (e) {
+      return;
+    }
+    const videoId = p.get("v");
+    if (!p.get("pot") || !/^[\w-]{11}$/.test(videoId || "")) return;
+    restored.then(() => {
+      ytState(details.tabId).captionToken = { videoId, pot: p.get("pot"), potc: p.get("potc") || "1", c: p.get("c") || "WEB", cver: p.get("cver") || "" };
+      persist();
+    });
+  },
+  { urls: ["*://*.youtube.com/api/timedtext*"] }
+);
+
+/** The video's subtitles for Klippo: WebVTT addresses with the player's token. */
+function youtubeCaptions(yt, videoId) {
+  const list = (yt.info && Array.isArray(yt.info.captions)) ? yt.info.captions : [];
+  const token = yt.captionToken && yt.captionToken.videoId === videoId ? yt.captionToken : null;
+  const captions = [];
+  let needPlayer = false;
+  for (const c of list) {
+    let url;
+    try {
+      url = new URL(c.url);
+    } catch (e) {
+      continue;
+    }
+    if (url.protocol !== "https:") continue;
+    // yt-dlp's test: the "exp" value names the experiment that needs the token.
+    const needsToken = url.searchParams.getAll("exp").some((e) => /xpe|xpv/.test(e));
+    if (needsToken && !token) {
+      needPlayer = true;
+      continue;
+    }
+    url.searchParams.set("fmt", "vtt");
+    url.searchParams.delete("xosf");
+    if (token) {
+      url.searchParams.set("pot", token.pot);
+      url.searchParams.set("potc", token.potc);
+      url.searchParams.set("c", token.c);
+      if (token.cver) url.searchParams.set("cver", token.cver);
+    }
+    captions.push({ name: String(c.name || c.lang || ""), lang: String(c.lang || ""), url: url.href, auto: !!c.auto });
+  }
+  return { captions, needPlayer: needPlayer && !captions.length };
+}
+
 /** The newest stream session that was not recorded during an ad. */
 function latestTemplate(yt) {
   const real = yt.templates.filter((t) => !t.ad);
@@ -1072,8 +1361,9 @@ function codecOf(mime) {
   return m ? m[1] : "";
 }
 
-function pickAudio(formats) {
-  const m4a = formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && f.audioDefault && !SURROUND_AUDIO.has(f.itag));
+/** AAC audio (itag 140 when YouTube has it); `anyTrack` also takes dubbed audio. */
+function pickAudio(formats, anyTrack = false) {
+  const m4a = formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
   return (
     m4a.find((f) => f.itag === 140 && !f.xtags) ||
     m4a.find((f) => f.itag === 140) ||
@@ -1083,8 +1373,8 @@ function pickAudio(formats) {
 }
 
 /** Opus audio for WebM video (itag 251 when YouTube has it). */
-function pickOpus(formats) {
-  const opus = formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && f.audioDefault && !SURROUND_AUDIO.has(f.itag));
+function pickOpus(formats, anyTrack = false) {
+  const opus = formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
   return opus.find((f) => f.itag === 251 && !f.xtags) || opus.find((f) => f.itag === 251) || opus.sort((a, b) => b.bitrate - a.bitrate)[0] || null;
 }
 
@@ -1172,6 +1462,31 @@ function ytFormat(f) {
   return { itag: f.itag, lmt: f.lmt, xtags: f.xtags || "", size: f.size || null, mime: f.mime.split(";")[0] };
 }
 
+/** The audio languages of a dubbed video: the AAC and Opus stream of each (none for one language). */
+function youtubeAudioTracks(formats) {
+  const byId = new Map();
+  for (const f of formats) {
+    if (!f.audioTrackId || !f.mime.startsWith("audio/")) continue;
+    if (!byId.has(f.audioTrackId)) byId.set(f.audioTrackId, []);
+    byId.get(f.audioTrackId).push(f);
+  }
+  if (byId.size < 2) return [];
+  const tracks = [];
+  for (const [id, list] of byId) {
+    const m4a = pickAudio(list, true);
+    const opus = pickOpus(list, true);
+    if (!m4a && !opus) continue;
+    tracks.push({
+      name: list[0].audioTrackName || id,
+      lang: id.split(".")[0],
+      default: list.some((f) => f.audioDefault),
+      m4a: m4a ? ytFormat(m4a) : null,
+      opus: opus ? ytFormat(opus) : null,
+    });
+  }
+  return tracks.length > 1 ? tracks : [];
+}
+
 async function downloadYoutube(tabId, key) {
   await restored;
   const [, videoId, which] = key.split(":");
@@ -1194,6 +1509,12 @@ async function downloadYoutube(tabId, key) {
     audio: ytFormat(audio),
     duration_ms: yt.info.lengthSeconds * 1000,
   };
+  // Dubbed audio and subtitles: Klippo shows them in "Download File Info".
+  const tracks = youtubeAudioTracks(yt.info.formats);
+  if (tracks.length) spec.audio_tracks = tracks;
+  const subs = youtubeCaptions(yt, videoId);
+  if (subs.captions.length) spec.captions = subs.captions;
+  if (subs.needPlayer) spec.captions_need_player = true;
   const name = cleanName(yt.info.title) || videoId;
   let resp;
   try {
@@ -1214,12 +1535,16 @@ async function downloadYoutube(tabId, key) {
   return { ok: false, error: (resp && resp.message) || "Klippo did not take the download." };
 }
 
+// klippo:youtube-end
+
 /** <video src="https://..."> seen on the page (service-worker requests have no tab). */
 async function addElementMedia(tabId, msg) {
   const url = mediaKey(msg.url);
   const ext = extOf(url);
   const known = (media.get(tabId) || []).find((m) => m.key === url);
-  const quality = msg.height ? `${msg.height}p` : "";
+  // The short side: a portrait 720x1280 video is "720p".
+  const short = msg.width && msg.height ? Math.min(msg.width, msg.height) : msg.height || 0;
+  const quality = short ? `${short}p` : "";
   if (known) {
     if (quality && !known.quality && known.kind === "file") {
       known.quality = quality;
@@ -1275,7 +1600,9 @@ async function downloadMedia(tabId, key, frameUrl) {
   const id = `${tabId}|${key}`;
   if (Date.now() - (recentSends.get(id) || 0) < REPEAT_MS) return { ok: true };
   recentSends.set(id, Date.now());
+  // klippo:youtube-start
   if (typeof key === "string" && key.startsWith("yt:")) return downloadYoutube(tabId, key);
+  // klippo:youtube-end
   await restored;
   const item = (media.get(tabId) || []).find((m) => m.key === key);
   if (!item) return { ok: false, error: "This video is no longer in the list. Play it again." };
@@ -1292,13 +1619,15 @@ async function downloadMedia(tabId, key, frameUrl) {
       force: true,
       url: item.url,
       referer: item.referer || frameUrl || (tab && tab.url) || "",
-      cookies: await cookieHeader(item.url),
+      cookies: await cookieHeader(item.url, tab ? !!tab.incognito : await isIncognitoTab(tabId)),
       user_agent: navigator.userAgent,
       filename,
       file_size: item.size || null,
       mime: item.mime || "",
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
       audio_url: item.audioUrl || (pairedAudio(tabId, item) || {}).url || "",
+      // The master playlist of an HLS quality: Klippo reads its audio languages and subtitles.
+      master_url: item.kind === "hls" && /^https?:/i.test(item.parent || "") ? item.parent : "",
     });
   } catch (e) {
     return { ok: false, error: "Klippo is not reachable. Run \"klippo.exe install-host\" and reload the extension." };
@@ -1319,7 +1648,17 @@ async function handleMessage(msg, sender) {
       return { items: visibleItems(tabId) };
     case "get-panel-config":
       await loadConfig(false);
-      return { panel: hostConfig.panel };
+      return { panel: hostConfig.panel, magnet: hostConfig.magnet };
+    case "magnet": {
+      // A clicked magnet link: Klippo downloads the torrent.
+      if (!/^magnet:\?/i.test(msg.url || "")) return { ok: false };
+      try {
+        const r = await sendToHost({ action: "download", url: msg.url, referer: (sender.tab && sender.tab.url) || "" });
+        return { ok: !!r && r.status === "ok" };
+      } catch (e) {
+        return { ok: false };
+      }
+    }
     case "download-links": {
       // The panel for selected links: the links go to Klippo's batch download list.
       const urls = (Array.isArray(msg.urls) ? msg.urls : []).filter((u) => /^(https?|ftp):/i.test(u));
@@ -1334,6 +1673,7 @@ async function handleMessage(msg, sender) {
     case "element-media":
       if (sender.tab && /^https?:/i.test(msg.url || "")) await addElementMedia(sender.tab.id, msg);
       return { ok: true };
+    // klippo:youtube-start
     case "youtube-info": {
       const info = msg.info;
       if (!sender.tab || !info || typeof info.videoId !== "string" || !Array.isArray(info.formats)) return { ok: false };
@@ -1351,6 +1691,7 @@ async function handleMessage(msg, sender) {
         ytState(sender.tab.id).ad = !!msg.ad;
       }
       return { ok: true };
+    // klippo:youtube-end
     case "link-click":
       lastClick = { url: msg.url, alt: !!msg.alt, shift: !!msg.shift, ctrl: !!msg.ctrl, ins: !!msg.ins, time: Date.now() };
       return { ok: true };
@@ -1519,20 +1860,19 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     const n = info.menuItemId === "klippo-last-video" ? 0 : Number(String(info.menuItemId).slice("klippo-video-".length));
     const item = items[n];
     if (item) {
-      if (String(item.key).startsWith("yt:")) await downloadYoutube(tabId, item.key);
-      else await downloadMedia(tabId, item.key, info.frameUrl || info.pageUrl);
+      await downloadMedia(tabId, item.key, info.frameUrl || info.pageUrl);
     }
     return;
   }
   const url = info.linkUrl || info.srcUrl;
-  if (!url || !/^https?:/i.test(url)) return;
+  if (!url || !/^(https?:|magnet:\?)/i.test(url)) return;
   try {
     await sendToHost({
       action: "download",
       force: true,
       url,
       referer: info.frameUrl || info.pageUrl || (tab && tab.url) || "",
-      cookies: await cookieHeader(url),
+      cookies: await cookieHeader(url, !!(tab && tab.incognito)),
       user_agent: navigator.userAgent,
       media_type: extOf(url) === "m3u8" ? "hls" : "",
     });

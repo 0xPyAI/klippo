@@ -36,9 +36,8 @@ pub fn render_status_bar(app: &mut KlippoApp, ui: &mut Ui) {
         }
 
         ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
-            if app.settings.speed_limit_enabled {
-                let limit_str = format!("🛡 Limiter: {} KB/s", app.settings.speed_limit_kbps);
-                ui.label(RichText::new(limit_str).size(11.0).color(Color32::from_rgb(255, 152, 0)));
+            if let Some(limit) = app.limit_text() {
+                ui.label(RichText::new(format!("🛡 {limit}")).size(11.0).color(Color32::from_rgb(255, 152, 0)));
                 ui.separator();
             }
 

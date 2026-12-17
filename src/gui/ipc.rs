@@ -58,6 +58,9 @@ pub struct IpcMessage {
     /// only the page can make): Klippo moves it into its folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_path: Option<String>,
+    /// The master playlist of an HLS quality (its audio languages and subtitles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -10,6 +10,13 @@ pub mod system;
 pub mod tray;
 #[cfg(windows)]
 pub mod dnd;
+pub mod power;
+pub mod refresh;
+pub mod streams;
+pub mod torrents;
+pub mod speed_rules;
+pub mod sync;
+pub mod update;
 pub mod views;
 
 use std::time::Duration;
@@ -94,9 +101,14 @@ impl eframe::App for KlippoApp {
         self.process_ipc_messages(ctx);
         self.next_pending_add();
         self.tick_add_probe();
+        self.tick_add_tracks();
+        self.tick_add_torrent();
         self.queue_tick();
         self.scheduler_tick();
         self.limits_tick();
+        self.speed_rules_tick();
+        self.power_tick();
+        self.update_check_tick(ctx);
         self.check_quit_when_done();
         self.flush_if_dirty();
 
@@ -198,6 +210,7 @@ impl eframe::App for KlippoApp {
         render_file_properties_modal(self, ctx);
         render_batch_download_modal(self, ctx);
         render_about_modal(self, ctx);
+        views::refresh_modal::render_refresh_modal(self, ctx);
         views::find_modal::render_find_dialog(self, ctx);
         views::find_modal::render_columns_dialog(self, ctx);
         render_grabber_dialog(self, ctx);
@@ -240,13 +253,18 @@ impl eframe::App for KlippoApp {
 impl KlippoApp {
     /// KLIPPO_SHOW=<dialog>[:n] opens one window at start (for screenshots and checks):
     /// options:<tab 0-8>, scheduler, speed, add, dfi, batch, find, about, columns, progress, complete, properties,
-    /// sitegrabber[:<start page>], newcategory.
+    /// sitegrabber[:<start page>], newcategory, streams (Options > Downloads > Video streams), torrent (... > BitTorrent).
     fn open_requested_dialog(&mut self) {
         use views::options_modal::OptionsTab;
         let Ok(what) = std::env::var("KLIPPO_SHOW") else { return };
         let (name, arg) = what.split_once(':').unwrap_or((what.as_str(), ""));
         let first = self.downloads.first().map(|d| d.id);
         match name {
+            "refresh" => {
+                if let Some(id) = first {
+                    self.open_refresh_dialog(id);
+                }
+            }
             "options" => {
                 self.open_options();
                 let tabs = [
@@ -261,6 +279,16 @@ impl KlippoApp {
                     OptionsTab::Sounds,
                 ];
                 self.options_active_tab = tabs[arg.parse::<usize>().unwrap_or(0).min(8)];
+            }
+            "streams" => {
+                self.open_options();
+                self.options_active_tab = OptionsTab::Downloads;
+                self.options_sub = Some(views::options_modal::OptionsSub::Streams);
+            }
+            "torrent" => {
+                self.open_options();
+                self.options_active_tab = OptionsTab::Downloads;
+                self.options_sub = Some(views::options_modal::OptionsSub::Torrent);
             }
             "panels" => {
                 // Options > General > "Customize download panels in browsers" (panels:1 = selected links).

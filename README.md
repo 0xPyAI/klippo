@@ -1,27 +1,83 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/klippo-logo-dark.png">
+    <img src="docs/images/klippo-logo.png" width="300" alt="Klippo logo: a K with a download arrow and a play button, the name klippo and the line Video download helper">
+  </picture>
+</p>
+
 # Klippo (Rust)
 
-A multi-connection download manager for Windows, written in Rust. It pairs a
-classic Windows interface with deep browser integration, queues, a scheduler,
-a speed limiter and command-line switches.
+A multi-connection download manager for Windows, written in Rust. It downloads
+files, video streams (HLS, DASH and YouTube) and torrents. It pairs a classic
+Windows interface with deep browser integration, queues, a scheduler, a speed
+limiter and command-line switches.
 
 Klippo is an independent, free project.
 
-![Klippo main window](docs/images/klippo-main.png)
+![Klippo main window with two active downloads](docs/images/klippo-main.png)
+
+## What's new since 1.8.0
+
+- **BitTorrent**: magnet links, .torrent addresses and .torrent files.
+  "Download File Info" lists the files of a torrent; clear the files that you
+  do not want ([Download engine](#download-engine)).
+- **Audio language and subtitles**: choose the audio language of an HLS, DASH
+  or YouTube video, and save its subtitles next to it as SRT files.
+- **TS to MP4**: a TS video stream with H.264 and AAC becomes a regular MP4
+  file.
+- **Refresh download address**: when a link expired, the download gets a new
+  address from its web page and continues where it stopped
+  ([Window](#window-egui)).
+- **Speed limit by time of day**: rules such as "Mon-Fri 09:00-18:00:
+  2048 KB/s".
+- **Sleep and wake**: Windows does not go to sleep while files download, and
+  the Scheduler can wake the computer for a queue.
+- **Periodic synchronization**: a queue asks the server about its finished
+  files and downloads the files that changed.
+- **Check for Update** (Help > About Klippo), when you click it or every week.
+- **Browser extension**: the video button comes at once; the stream list shows
+  the quality, codec, length and real size; magnet links go to Klippo; a
+  private window keeps its cookies. `extension/package.ps1` makes the packages
+  for the Chrome Web Store, Edge Add-ons and Firefox Add-ons
+  ([Browser integration](#browser-integration)).
+- **Engine**: no write stall in large files, progress records that a power
+  failure cannot spoil, a pause that works for streams and FTP, FTP with
+  `--cli`, and settings and a download list that survive a damaged file.
+- **New logo** in the program, its windows, the tray and the extension.
+
+<table>
+  <tr>
+    <td align="center"><b>BitTorrent: choose the files</b><br><img src="docs/images/klippo-torrent.png" width="420" alt="Download File Info with the three files of a torrent, one of them cleared"></td>
+    <td align="center"><b>Audio language and subtitles</b><br><img src="docs/images/klippo-tracks.png" width="420" alt="Download File Info for a video stream with Spanish audio and English and French subtitles"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Speed limit by time of day</b><br><img src="docs/images/klippo-speed.png" width="420" alt="Speed Limiter settings with two time-of-day rules"></td>
+    <td align="center"><b>Refresh download address</b><br><img src="docs/images/klippo-refresh.png" width="420" alt="Refresh download address dialog for an expired link"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Options: BitTorrent</b><br><img src="docs/images/klippo-options-torrent.png" width="420" alt="BitTorrent options"></td>
+    <td align="center"><b>Options: Video streams</b><br><img src="docs/images/klippo-options-streams.png" width="420" alt="Video streams options: MP4, audio languages and subtitles"></td>
+  </tr>
+</table>
 
 ## Screenshots
 
 <table>
   <tr>
-    <td align="center"><b>Download File Info</b><br><img src="docs/images/klippo-download-info.png" width="420" alt="Download File Info dialog with size detection"></td>
+    <td align="center"><b>Download File Info</b><br><img src="docs/images/klippo-download-info.png" width="420" alt="Download File Info dialog with a duplicate link"></td>
     <td align="center"><b>Download progress</b><br><img src="docs/images/klippo-progress.png" width="420" alt="Per-connection download progress"></td>
   </tr>
   <tr>
-    <td align="center"><b>Options</b><br><img src="docs/images/klippo-options.png" width="420" alt="Options dialog"></td>
-    <td align="center"><b>Scheduler and queues</b><br><img src="docs/images/klippo-scheduler.png" width="420" alt="Scheduler and queues"></td>
+    <td align="center"><b>Options</b><br><img src="docs/images/klippo-options.png" width="420" alt="Options dialog, General tab"></td>
+    <td align="center"><b>Options: Downloads</b><br><img src="docs/images/klippo-options-downloads.png" width="420" alt="Options dialog, Downloads tab with Keep the computer awake"></td>
   </tr>
   <tr>
+    <td align="center"><b>Scheduler and queues</b><br><img src="docs/images/klippo-scheduler.png" width="420" alt="Scheduler with the main queue and a synchronization queue"></td>
     <td align="center"><b>File properties and checksum</b><br><img src="docs/images/klippo-properties.png" width="420" alt="File properties with checksum verify"></td>
+  </tr>
+  <tr>
     <td align="center"><b>Site Grabber</b><br><img src="docs/images/klippo-sitegrabber.png" width="420" alt="Site Grabber"></td>
+    <td align="center"><b>About and Check for Update</b><br><img src="docs/images/klippo-about.png" width="420" alt="About Klippo with Check for Update"></td>
   </tr>
 </table>
 
@@ -68,6 +124,19 @@ Klippo is an independent, free project.
   authorization" or Site Logins, resume with `REST`, and SOCKS5 for the
   control and data connections. Every address of the server is tried in
   turn (an IPv6 address that the network does not route falls back to IPv4).
+- **BitTorrent** (`core/torrent.rs`, with librqbit, Apache-2.0): magnet
+  links, .torrent addresses and .torrent files. "Download File Info" shows
+  the files of the torrent (a magnet link gets them from the peers first);
+  clear the files that you do not want. The pieces go into a work folder
+  (`<name>.torrent_parts`, or the temporary directory), never on top of a
+  file that is already there; when all pieces are in, the file or folder
+  moves to its place with a free name. Stop and start again: the pieces on
+  disk are checked and kept, and the metadata of a magnet link is kept, so
+  the peers are not asked for it again. Trackers and the DHT find the peers.
+  Klippo accepts no incoming peer connections and stops sharing a torrent
+  when it is complete. Options > Downloads > BitTorrent: take .torrent links
+  or save the .torrent file, take magnet links in the browser, DHT, and an
+  upload limit. The speed limit for all downloads applies to torrents too.
 - **Temporary directory** (Options > Save to): the parts of video streams
   are kept there until they are joined (`core/parts.rs`).
 - **Dial Up / VPN**: connects the chosen Windows dial-up or VPN entry before
@@ -80,6 +149,23 @@ Klippo is an independent, free project.
   decrypted. Live playlists (no `#EXT-X-ENDLIST`) are refused with a message:
   Klippo does not record live streams. DRM streams (SAMPLE-AES, FairPlay,
   Widevine) are rejected with a message.
+- **TS to MP4**: an MPEG-TS stream with H.264 video and AAC audio is saved
+  as a regular MP4 file (an M4A file when it has only audio). The frames are
+  copied, not encoded again: the index goes at the start of the file, B-frame
+  times and the gap between audio and video are kept, and a time jump in the
+  stream (`#EXT-X-DISCONTINUITY`) continues without a gap. Other codecs
+  (H.265, AC-3, MP3) stay `.ts`. Off in Options > Downloads > Video streams,
+  or `--keep-ts` on the command line.
+- **Audio language and subtitles** (`core/tracks.rs`): "Download File Info"
+  shows the audio languages and subtitles of an HLS or DASH stream and of a
+  YouTube video (original and dubbed audio). Options > Downloads > Video
+  streams sets the audio languages to choose first ("en, ta") and the
+  subtitle languages to save. Subtitles (WebVTT, also in parts, and TTML) are
+  saved next to the video as SRT files (`Video.en.srt`), timed to the video:
+  `X-TIMESTAMP-MAP` and the start time of the stream are taken into account.
+  On the command line: `--audio-lang es --sub-lang all`. YouTube subtitles
+  need the player's token: turn on subtitles (CC) in the player first, then
+  choose the quality.
 - **Site Grabber** (`core/site_grabber.rs`, the Grabber button or Tasks > Run
   site grabber): a project template (images, audio, video, documents,
   archives, all files, or your own file types) and a start page, then how far
@@ -145,11 +231,35 @@ Klippo is an independent, free project.
   and a new name or folder chosen in the dialog is applied when it is done.
 - **Queues and Scheduler**: the Main download queue plus your own queues (New
   queue / Delete). Each queue has its own schedule: start once on a date,
-  daily or on chosen days, "start again every" N hours/minutes (periodic
-  synchronization), stop time, start on Klippo startup, files at the same
+  daily or on chosen days, "start again every" N hours/minutes, stop time,
+  start on Klippo startup, files at the same
   time, retries for failed files, reorder; when done: stop the queue, open
   a file, hang up, or exit. (Klippo does not turn the computer off.)
   "Download Later" lets you pick the queue.
+- **Periodic synchronization** (a queue's Schedule tab): finished files stay
+  in the queue, and each start of the queue (at its time, "start again
+  every", or Start now) asks the server for each file's size, date and ETag.
+  A file that changed on the server, or that is not on this computer any
+  more, downloads again from the start; the other files stay as they are.
+  The status line gives the count of changed and unchanged files. Finished
+  files can also be put into a synchronization queue later.
+- **Sleep and wake**: Windows does not go to sleep while files download
+  (Options > Downloads > "Keep the computer awake while files download", on
+  by default; the screen can still turn off). In the Scheduler, "Wake the
+  computer" sets a Windows wake timer one minute before a queue's start time,
+  and Klippo keeps the computer awake until the queue starts. Klippo must
+  run (it can wait in the notification area), the computer must be asleep or
+  hibernated (not shut down), and Windows must allow wake timers (Power
+  Options > Sleep > Allow wake timers: Enable); the Scheduler shows a warning
+  when the power plan does not allow them.
+- **Refresh download address** (the list's context menu, for a download
+  that is not finished): when a link expired (HTTP 403, 404 or 410), open
+  the web page of the download and click the download link again. The link
+  that the browser sends goes to the waiting download, with its cookies and
+  referer, instead of a new download. A new address can also be pasted.
+  Klippo first asks the server for the size: the same size continues where
+  the download stopped; another size (or no size) asks before the download
+  starts again. The file name stays the same.
 - **Duplicate download link**: add with a numbered name, overwrite the
   existing file, or show/resume the existing download; "remember my selection".
 - **Connecting to the site**: an HTTP 401 opens a login prompt with the
@@ -192,9 +302,19 @@ Klippo is an independent, free project.
 - Speed Limiter "always turn on at startup", "Set file date as provided by the
   server", User-Agent for manually added downloads, "only add captured links
   to the queue".
+- **Speed limit by time of day** (Downloads > Speed Limiter > Settings...):
+  rules such as "Mon-Fri 09:00-18:00: 200 KB/s" or "every day 22:00-06:00:
+  no limit". While a rule applies, its limit replaces the Speed Limiter's
+  (also when the limiter is off); the first rule that applies wins, a rule
+  can go past midnight, and the status bar shows the limit now.
 - Progress window "<< Hide details".
 - **Single instance**: a second launch (command line, browser) hands its
   request to the running window.
+- **Check for Update** (Help > About Klippo) asks GitHub for the newest
+  release (`api.github.com/repos/0xPyAI/klippo/releases/latest`) and links to
+  its page; Klippo installs nothing itself. "Check for updates every week"
+  (off by default) does the same once a week and shows a balloon when a new
+  version is out. GitHub sees your IP address when Klippo asks.
 - Settings and the list are saved to `%APPDATA%\Klippo\`. New settings fields
   get defaults, so updating never resets your settings.
 
@@ -206,7 +326,10 @@ Klippo is an independent, free project.
   sends cookies (of the private window for a private download), referrer and
   user agent, and adds **Download with Klippo** to the right-click menu. If
   Klippo cannot be reached, the browser keeps the download. See
-  `extension/README.md`. The kinds of download it takes:
+  `extension/README.md`. Store packages (Chrome Web Store, Edge Add-ons,
+  Firefox Add-ons) come from `extension/package.ps1`, see
+  `extension/STORE.md`; the privacy policy is `PRIVACY.md`. The kinds of
+  download it takes:
   - **every file type** ("Take browser downloads of all file types" in
     Options > File types, on by default); without it, only the types in the
     list. Web pages that the browser saves stay in the browser.
@@ -227,6 +350,11 @@ Klippo is an independent, free project.
   links of the page, or the selected ones, go to the batch dialog).
 - Captured downloads carry the browser's proxy, so Klippo can retry through
   it after an error (Options > Proxy / Socks).
+- **Magnet links and .torrent files**: a click on a magnet link goes to
+  Klippo ("Take over magnet links in the browser" in Options > Downloads >
+  BitTorrent), and a .torrent download becomes a torrent download (TORRENT
+  is in the default file types). Download with Klippo works on a magnet
+  link too. With an older Klippo, magnet links stay with the browser.
 - **Download this video** button over playing videos: it lists the
   direct files and HLS qualities the page loads (size, height, length) and
   sends the chosen one to the "Download File Info" dialog. The toolbar popup
@@ -291,6 +419,13 @@ klippo.exe /s
 # Console download with live per-connection display (Ctrl+C stops; run again to resume)
 klippo.exe --cli -d "https://example.com/large.iso" -c 16 -l 2M
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
+# (saved as video.mp4 when the stream is H.264 and AAC; add --keep-ts to keep video.ts)
+klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls --audio-lang "es,en" --sub-lang all
+# (Spanish audio when the stream has it; every subtitle language as video.<language>.srt)
+
+# A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
+klippo.exe --cli -d "magnet:?xt=urn:btih:..." -p "D:\Downloads"
+klippo.exe "D:\Downloads\linux.torrent"
 
 # Extra request headers (also in window mode)
 klippo.exe --cli -d URL --referer https://example.com/ --cookie "sid=1" --user-agent "..."
@@ -326,6 +461,10 @@ instead of doing them.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS.
+- `tests/torrent_e2e.rs`: BitTorrent against a local tracker and a local
+  seeder (127.0.0.1 only): a .torrent file with a file of the same name in
+  the way, a magnet link (metadata from the peer), one file of three, and a
+  stop and resume that keeps the pieces and the metadata.
 - `tests/net_options.rs` (ignored by default; they need real servers): a
   download through a SOCKS5 proxy, a PAC script lookup, and an FTP download
   (optionally through SOCKS5). The file header shows the environment
@@ -348,6 +487,7 @@ src/
     rate_limiter.rs       token bucket (per file and shared)
     hls.rs                M3U8 grabber
     ftp.rs                FTP download (passive/active, REST resume, SOCKS5)
+    torrent.rs            BitTorrent (librqbit): magnet links, .torrent files, work folder, resume
     parts.rs              temporary directory for stream parts
     dash.rs               DASH manifest (.mpd) reader: representations and segments
     ts.rs                 joins TS video with separate TS or packed AAC/AC-3/E-AC-3 audio
@@ -365,6 +505,7 @@ src/
     system.rs             sounds, Explorer, autostart, virus scan,
                           Windows theme, PAC lookup, dial-up
     clipboard.rs          clipboard monitor
+    torrents.rs           torrent files in "Download File Info", torrent settings
     dnd.rs                accepts a link dragged onto the window
     views/                menu bar, toolbar, sidebar, table and all dialogs
   native_host/host.rs     browser native messaging host and registration
@@ -386,14 +527,21 @@ tests/                    integration tests
   the video page.
 - FTP downloads use one connection, and FTPS (FTP over TLS) is not
   supported.
+- BitTorrent: Klippo does not seed a complete torrent and accepts no
+  incoming peer connections, so some peers cannot reach it. A change of the
+  DHT setting takes effect when Klippo starts again, and a speed limit for
+  one torrent applies from its next start. With DHT on, Windows can ask once
+  about network access for Klippo (the DHT uses a UDP port); the downloads
+  work with either answer. A magnet link without trackers needs the DHT.
+  After a restart, a stopped torrent checks its pieces on disk again before
+  it continues.
 - The Firefox extension is unsigned: load it as a temporary add-on.
 - The Site Grabber reads pages one after the other, does not run their
   scripts (links that only a script makes are not found) and does not save
   the pages themselves. The stream grabber is in Tasks > Grab video stream.
 - Left out on purpose: live stream recording (YouTube live and live HLS) and
   a "turn off computer when done" option.
-- Not applicable: registration (Klippo is free and needs no serial number),
-  the update check (Klippo has no update server), and Internet Explorer
-  integration (Windows 11 has no Internet Explorer; Chrome, Edge, Brave and
-  Firefox use the Klippo extension).
+- Not applicable: registration (Klippo is free and needs no serial number)
+  and Internet Explorer integration (Windows 11 has no Internet Explorer;
+  Chrome, Edge, Brave and Firefox use the Klippo extension).
 ```

@@ -44,6 +44,9 @@
       size: f.contentLength ? Number(f.contentLength) : null,
       durationMs: f.approxDurationMs ? Number(f.approxDurationMs) : null,
       audioDefault: f.audioTrack ? !!f.audioTrack.audioIsDefault : true,
+      // Videos with dubbed audio: one track for each language ("en.4", "English original").
+      audioTrackId: f.audioTrack ? String(f.audioTrack.id || "") : "",
+      audioTrackName: f.audioTrack ? String(f.audioTrack.displayName || "") : "",
     }));
     return {
       videoId: r.videoDetails.videoId,
@@ -52,7 +55,29 @@
       isLive: !!r.videoDetails.isLive,
       drm,
       formats,
+      captions: captionTracks(r),
     };
+  }
+
+  function textOf(n) {
+    if (!n) return "";
+    if (n.simpleText) return String(n.simpleText);
+    return Array.isArray(n.runs) ? n.runs.map((x) => x.text || "").join("") : "";
+  }
+
+  /** The video's subtitles (written and automatic). */
+  function captionTracks(r) {
+    const list = (((r.captions || {}).playerCaptionsTracklistRenderer || {}).captionTracks) || [];
+    const out = [];
+    for (const c of list.slice(0, 100)) {
+      try {
+        if (!c || !c.baseUrl) continue;
+        const url = new URL(c.baseUrl, location.origin);
+        if (url.protocol !== "https:") continue;
+        out.push({ url: url.href, lang: String(c.languageCode || ""), name: textOf(c.name), auto: c.kind === "asr" });
+      } catch (e) {}
+    }
+    return out;
   }
 
   function adShowing() {
@@ -81,4 +106,6 @@
       post({ kind: "ad", ad });
     }
   }, 1000);
+  // content.js can start first: tell it that questions now get an answer.
+  post({ kind: "changed" });
 })();
