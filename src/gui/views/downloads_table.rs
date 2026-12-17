@@ -168,7 +168,8 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
     };
 
     let sort = app.sort;
-    let queues: Vec<(u32, String)> = app.settings.queues.iter().map(|q| (q.id, q.name.clone())).collect();
+    // (id, name, synchronization queue)
+    let queues: Vec<(u32, String, bool)> = app.settings.queues.iter().map(|q| (q.id, q.name.clone(), q.repeat_enabled)).collect();
     let columns: Vec<&str> = COLUMNS
         .iter()
         .map(|(key, _)| *key)
@@ -408,7 +409,7 @@ fn pick(ui: &mut Ui, action: &mut Option<(u64, TableAction)>, id: u64, enabled: 
     }
 }
 
-fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String)], action: &mut Option<(u64, TableAction)>) {
+fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String, bool)], action: &mut Option<(u64, TableAction)>) {
     let id = item.id;
     let completed = item.status == DownloadStatus::Completed;
 
@@ -425,10 +426,12 @@ fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String)], acti
     pick(ui, action, id, true, "Copy download link", TableAction::CopyLink);
     pick(ui, action, id, !completed, "Show download progress", TableAction::ShowProgress);
     pick(ui, action, id, true, "Properties...", TableAction::ShowProperties);
-    if !completed {
+    // A finished file can go only into a synchronization queue, which checks it again.
+    let targets: Vec<&(u32, String, bool)> = queues.iter().filter(|(_, _, sync)| !completed || *sync).collect();
+    if !targets.is_empty() {
         ui.menu_button("Move to queue", |ui| {
             crate::gui::theme::menu_style(ui);
-            for (qid, name) in queues {
+            for (qid, name, _) in targets {
                 let label = if item.queue == Some(*qid) { format!("• {}", name) } else { name.clone() };
                 pick(ui, action, id, true, &label, TableAction::MoveToQueue(*qid));
             }
