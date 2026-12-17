@@ -54,6 +54,16 @@ fn tokens(xml: &str) -> Vec<Token> {
             rest = rest.find("-->").map(|e| &rest[e + 3..]).unwrap_or("");
             continue;
         }
+        // Literal text, used for addresses with `&` in them: no entities, and a `>` does not end it.
+        if let Some(body) = rest.strip_prefix("<![CDATA[") {
+            let end = body.find("]]>").unwrap_or(body.len());
+            let text = body[..end].trim();
+            if !text.is_empty() {
+                out.push(Token::Text(text.to_string()));
+            }
+            rest = body.get(end + 3..).unwrap_or("");
+            continue;
+        }
         let Some(gt) = rest.find('>') else { break };
         let inner = &rest[1..gt];
         rest = &rest[gt + 1..];
@@ -209,6 +219,11 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                 let (base_now, template_now, list_now, set_now) = (parent.base.clone(), parent.template.clone(), parent.list.clone(), parent.set.clone());
                 match tag.name.as_str() {
                     "MPD" => {
+                        // A live manifest lists only the segments of this moment: the
+                        // file would be a short piece of the stream that looks complete.
+                        if tag.get("type") == Some("dynamic") {
+                            return Err(super::hls::LIVE_STREAM.into());
+                        }
                         mpd.duration = tag.get("mediaPresentationDuration").and_then(iso_duration).unwrap_or(0.0);
                     }
                     "Period" => {
@@ -518,6 +533,24 @@ mod tests {
         assert_eq!(a.segments.len(), 2);
         assert_eq!(a.segments[1].url, "https://x.example/m/audio.mp4");
         assert_eq!(a.segments[1].byte_range, Some((200, 100)));
+    }
+
+    #[test]
+    fn cdata_addresses_and_live_manifests() {
+        // The address has `&` and `>` in it, so the manifest gives it as literal text.
+        let xml = r#"<MPD mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="video/mp4">
+          <Representation id="1" bandwidth="1" height="720">
+            <BaseURL><![CDATA[https://cdn.example/v.mp4?sig=a>b&exp=9]]></BaseURL>
+          </Representation></AdaptationSet></Period></MPD>"#;
+        let base = Url::parse("https://x.example/a.mpd").unwrap();
+        let mpd = parse(xml, &base).unwrap();
+        let (video, _) = mpd.choose(None).unwrap();
+        assert_eq!(mpd.playlist(video).unwrap().segments[0].url, "https://cdn.example/v.mp4?sig=a%3Eb&exp=9");
+
+        let live = r#"<MPD type="dynamic" minimumUpdatePeriod="PT2S"><Period><AdaptationSet mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="2" media="s-$Number$.m4s" initialization="i.mp4"/>
+          <Representation id="1" bandwidth="1" height="720"/></AdaptationSet></Period></MPD>"#;
+        assert_eq!(parse(live, &base).unwrap_err().to_string(), crate::core::hls::LIVE_STREAM);
     }
 
     #[test]

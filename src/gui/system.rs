@@ -478,6 +478,19 @@ pub fn windows_proxy() -> Option<(String, String)> {
     value
 }
 
+/// Klippo's icon in the small size of this screen, from the program file.
+/// Windows owns the handle (`LR_SHARED`). None in a build without the resource.
+#[cfg(windows)]
+fn small_app_icon() -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, LoadImageW, IMAGE_ICON, LR_SHARED, SM_CXSMICON, SM_CYSMICON};
+    // SAFETY: the name is a resource number (MAKEINTRESOURCE), not a pointer to text.
+    let handle = unsafe {
+        LoadImageW(GetModuleHandleW(std::ptr::null()), crate::gui::ICON_RESOURCE as usize as *const u16, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED)
+    };
+    (!handle.is_null()).then_some(handle as _)
+}
+
 /// A notification-area icon used only to raise balloon toasts (download
 /// complete or failed) while Klippo runs in the background. It stays
 /// hidden (`NIS_HIDDEN`), so it never shows a second icon next to the tray icon;
@@ -516,7 +529,8 @@ impl Notifier {
         let mut nid = self.base();
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_STATE;
         nid.uCallbackMessage = 0x8000 + 1; // WM_APP + 1; the hidden icon is never clicked.
-        nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        // Klippo's icon from the program file. A build without it shows the icon of Windows.
+        nid.hIcon = small_app_icon().unwrap_or_else(|| unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) });
         nid.dwState = NIS_HIDDEN;
         nid.dwStateMask = NIS_HIDDEN;
         let tip: Vec<u16> = "Klippo".encode_utf16().collect();

@@ -54,7 +54,7 @@
     .arrow { font-size: 10px; }
     .ok { color: #1f7a33; }
     .err { color: #b3261e; }
-    /* Mini mode: the arrow icon only. */
+    /* Mini mode: the logo only. */
     .mini .main { padding: 3px 4px; gap: 3px; }
     .mini .close { display: none; }
     /* The list looks like a Windows pop-up menu. */
@@ -82,18 +82,35 @@
     return node;
   }
 
-  function arrowIcon() {
+  // Klippo's logo (the K with the download arrow and the play mark) as flat
+  // shapes in a box of 1000 units, the same as LOGO_SHAPES in src/gui/icons.rs.
+  // It is drawn node by node, not loaded as a picture: a page's content
+  // security policy can block a picture address, but not these nodes.
+  const LOGO_SHAPES = [
+    ["102,0 329,0 329,400 102,400", "#10c4fd"],
+    ["102,400 329,400 329,770 102,770", "#2e8cfb"],
+    ["8,770 423,770 215.5,1000", "#3264fd"],
+    ["690,0 975,0 990,30 819,220 492,220", "#0cb4fd"],
+    ["492,220 819,220 566,501 329,501 329,401", "#1c80fa"],
+    ["329,601 329,501 566,501 819,782 492,782", "#3e56f9"],
+    ["492,782 819,782 990,972 975,1000 690,1000", "#16a0fb"],
+    ["727,338 990,501 727,664", "#1684fd"],
+  ];
+
+  function logoIcon() {
     const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("width", "14");
-    svg.setAttribute("height", "14");
-    svg.setAttribute("viewBox", "0 0 16 16");
-    const rect = document.createElementNS(ns, "rect");
-    for (const [k, v] of Object.entries({ x: "0", y: "0", width: "16", height: "16", rx: "3", fill: "#2e9b47" })) rect.setAttribute(k, v);
-    const path = document.createElementNS(ns, "path");
-    path.setAttribute("d", "M6.5 3h3v5h2.5L8 12.5 4 8h2.5z");
-    path.setAttribute("fill", "#fff");
-    svg.append(rect, path);
+    const node = (tag, attrs) => {
+      const n = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      return n;
+    };
+    // The white tile (1316 units) with its thin rim; the glyph takes 76 % of it.
+    const svg = node("svg", { width: "16", height: "16", viewBox: "0 0 1316 1316" });
+    svg.append(node("rect", { x: "30", y: "30", width: "1256", height: "1256", rx: "246", fill: "#fafbfd", stroke: "#bec2c9", "stroke-width": "60" }));
+    const glyph = node("g", { transform: "translate(158 158)", "stroke-width": "14", "stroke-linejoin": "round" });
+    // The thin line in each shape's own colour closes the seams between the shapes.
+    for (const [points, fill] of LOGO_SHAPES) glyph.append(node("polygon", { points, fill, stroke: fill }));
+    svg.append(glyph);
     return svg;
   }
 
@@ -120,7 +137,7 @@
   const main = el("button", "main");
   const label = el("span", "", "Download this video");
   const arrow = el("span", "arrow", "▼");
-  main.append(arrowIcon(), label, arrow);
+  main.append(logoIcon(), label, arrow);
   const close = el("button", "close", "×");
   close.title = "Hide for this video";
   bar.append(main, close);
@@ -485,7 +502,7 @@
   const linksBar = el("div", "bar");
   const linksMain = el("button", "main");
   const linksLabel = el("span", "", "Download with Klippo");
-  linksMain.append(arrowIcon(), linksLabel);
+  linksMain.append(logoIcon(), linksLabel);
   const linksClose = el("button", "close", "×");
   linksClose.title = "Hide";
   linksBar.append(linksMain, linksClose);

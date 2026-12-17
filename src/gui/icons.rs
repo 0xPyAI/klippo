@@ -48,6 +48,41 @@ fn filled(p: &Painter, r: Rect, pts: &[(f32, f32)], fill: Color32, stroke: Strok
     p.add(Shape::convex_polygon(points, fill, stroke));
 }
 
+/// A filled shape of the logo: its corners in the unit square, and its colour.
+type LogoShape = (&'static [(f32, f32)], [u8; 3]);
+
+/// The shapes of Klippo's logo (the K with the download arrow and the play
+/// mark) in the unit square, each with its colour. The extension draws the
+/// same shapes in `content.js` (`LOGO_SHAPES`).
+const LOGO_SHAPES: [LogoShape; 8] = [
+    // The stem, in two tones, and the arrow head.
+    (&[(0.102, 0.0), (0.329, 0.0), (0.329, 0.40), (0.102, 0.40)], [16, 196, 253]),
+    (&[(0.102, 0.40), (0.329, 0.40), (0.329, 0.77), (0.102, 0.77)], [46, 140, 251]),
+    (&[(0.008, 0.77), (0.423, 0.77), (0.2155, 1.0)], [50, 100, 253]),
+    // The upper arm: its end, then the part that meets the stem.
+    (&[(0.690, 0.0), (0.975, 0.0), (0.990, 0.030), (0.819, 0.22), (0.492, 0.22)], [12, 180, 253]),
+    (&[(0.492, 0.22), (0.819, 0.22), (0.566, 0.501), (0.329, 0.501), (0.329, 0.401)], [28, 128, 250]),
+    // The lower arm, the mirror image.
+    (&[(0.329, 0.601), (0.329, 0.501), (0.566, 0.501), (0.819, 0.782), (0.492, 0.782)], [62, 86, 249]),
+    (&[(0.492, 0.782), (0.819, 0.782), (0.990, 0.972), (0.975, 1.0), (0.690, 1.0)], [22, 160, 251]),
+    // The play mark.
+    (&[(0.727, 0.338), (0.990, 0.501), (0.727, 0.664)], [22, 132, 253]),
+];
+
+/// Klippo's logo in a small size, as the browser panel shows it. The icon of
+/// the program itself is the picture in `assets/`.
+pub fn logo(p: &Painter, r: Rect) {
+    let round = r.width() * 0.21;
+    p.rect_filled(r, round, Color32::from_rgb(250, 251, 253));
+    p.rect_stroke(r, round, Stroke::new(1.0_f32, Color32::from_rgb(190, 194, 201)));
+    let glyph = Rect::from_center_size(r.center(), r.size() * 0.76);
+    for (points, [red, green, blue]) in LOGO_SHAPES {
+        // The thin line in the shape's own colour closes the seams between the shapes.
+        let colour = Color32::from_rgb(red, green, blue);
+        filled(p, glyph, points, colour, Stroke::new(0.5_f32, colour));
+    }
+}
+
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))

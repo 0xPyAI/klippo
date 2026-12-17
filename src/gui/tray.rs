@@ -28,7 +28,7 @@ pub struct Tray {
 
 impl Tray {
     /// Must run on the thread that owns the window's event loop.
-    pub fn new(ctx: &egui::Context, rgba: Vec<u8>, size: u32) -> Option<Self> {
+    pub fn new(ctx: &egui::Context) -> Option<Self> {
         // A handler instead of polling: it also wakes the GUI.
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -37,11 +37,14 @@ impl Tray {
             ctx.request_repaint();
         }));
 
-        let icon = TrayIconBuilder::new()
-            .with_tooltip("Klippo")
-            .with_icon(Icon::from_rgba(rgba, size, size).ok()?)
-            .build()
+        // The program file has the icon in each small size, and Windows takes the
+        // one that fits the notification area. A build without that resource
+        // makes the size from the large picture.
+        let small = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON) }.clamp(16, 256) as u32;
+        let picture = Icon::from_resource(crate::gui::ICON_RESOURCE, Some((small, small)))
+            .or_else(|_| Icon::from_rgba(crate::gui::icon_at(small as usize), small, small))
             .ok()?;
+        let icon = TrayIconBuilder::new().with_tooltip("Klippo").with_icon(picture).build().ok()?;
 
         Some(Self { icon, rx, last_tooltip: String::new() })
     }

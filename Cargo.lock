@@ -2550,6 +2550,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "futures-util",
+ "getrandom 0.3.4",
  "image",
  "indicatif",
  "md-5",

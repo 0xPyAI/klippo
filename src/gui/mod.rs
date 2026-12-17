@@ -313,8 +313,7 @@ impl KlippoApp {
         #[cfg(windows)]
         {
             if self.settings.show_tray_icon && self.tray.is_none() {
-                let icon = app_icon();
-                self.tray = tray::Tray::new(ctx, icon.rgba, icon.width);
+                self.tray = tray::Tray::new(ctx);
             } else if !self.settings.show_tray_icon && self.tray.is_some() {
                 if self.in_tray {
                     self.show_main_window(ctx);
@@ -482,31 +481,68 @@ impl KlippoApp {
     }
 }
 
-/// Green arrow icon for the window and taskbar.
+/// The number of the icon in the program file (`build.rs` puts it there).
+pub(crate) const ICON_RESOURCE: u16 = 1;
+
+/// Klippo's icon for the windows and the taskbar: the picture `assets/icon-256.png`.
+/// Windows makes each size that it needs from this one.
 fn app_icon() -> egui::IconData {
-    let size = 64usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32, y as f32);
-            // Rounded square background.
-            let r = 12.0;
-            let cx = fx.clamp(r, size as f32 - 1.0 - r);
-            let cy = fy.clamp(r, size as f32 - 1.0 - r);
-            let inside = (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r;
-            // Down arrow: shaft and head.
-            let shaft = (26.0..=38.0).contains(&fx) && (10.0..=36.0).contains(&fy);
-            let head = (32.0..=52.0).contains(&fy) && (fx - 32.0).abs() <= (52.0 - fy) * 0.95;
-            let i = (y * size + x) * 4;
-            if shaft || head {
-                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-            } else if inside {
-                let shade = (200.0 - fy * 1.2) as u8;
-                rgba[i..i + 4].copy_from_slice(&[30, shade.max(120), 60, 255]);
+    static ICON: std::sync::OnceLock<egui::IconData> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon-256.png")).unwrap_or_default()).clone()
+}
+
+/// The icon at `size` x `size` pixels. Each pixel is the mean of the area of
+/// the picture that it covers, so a small icon keeps clean edges.
+pub(crate) fn icon_at(size: usize) -> Vec<u8> {
+    let icon = app_icon();
+    let (w, h) = (icon.width as usize, icon.height as usize);
+    let mut out = vec![0u8; size * size * 4];
+    if w == 0 || h == 0 || size == 0 {
+        return out;
+    }
+    let (step_x, step_y) = (w as f64 / size as f64, h as f64 / size as f64);
+    for oy in 0..size {
+        let (y0, y1) = (oy as f64 * step_y, (oy + 1) as f64 * step_y);
+        for ox in 0..size {
+            let (x0, x1) = (ox as f64 * step_x, (ox + 1) as f64 * step_x);
+            // Colour weighted by alpha, so the clear corners do not darken the edge.
+            let (mut colour, mut alpha, mut area) = ([0f64; 3], 0f64, 0f64);
+            for iy in y0.floor() as usize..(y1.ceil() as usize).min(h) {
+                let wy = (y1.min((iy + 1) as f64) - y0.max(iy as f64)).max(0.0);
+                for ix in x0.floor() as usize..(x1.ceil() as usize).min(w) {
+                    let wx = (x1.min((ix + 1) as f64) - x0.max(ix as f64)).max(0.0);
+                    let p = &icon.rgba[(iy * w + ix) * 4..][..4];
+                    let a = p[3] as f64 / 255.0 * wx * wy;
+                    for c in 0..3 {
+                        colour[c] += p[c] as f64 * a;
+                    }
+                    alpha += a;
+                    area += wx * wy;
+                }
+            }
+            if alpha > 0.0 && area > 0.0 {
+                let o = &mut out[(oy * size + ox) * 4..][..4];
+                for c in 0..3 {
+                    o[c] = (colour[c] / alpha).round() as u8;
+                }
+                o[3] = (alpha / area * 255.0).round() as u8;
             }
         }
     }
-    egui::IconData { rgba, width: size as u32, height: size as u32 }
+    out
+}
+
+/// The logo as a picture for a dialog, `points` wide on the screen (made once for each size).
+pub(crate) fn logo_texture(ctx: &egui::Context, points: f32) -> egui::TextureHandle {
+    let size = ((points * ctx.pixels_per_point()).round() as usize).clamp(16, 256);
+    let id = egui::Id::new(("klippo_logo", size));
+    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return texture;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &icon_at(size));
+    let texture = ctx.load_texture("klippo-logo", image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
 }
 
 pub fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
@@ -529,9 +565,33 @@ pub fn run_gui_with_initial_url(
 
 /// Runs the main window. A second launch hands `msg` to the first one and returns.
 pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if ipc::send_to_running_instance(&msg) {
+    // `--startup` without a request (the start with Windows, the start for a
+    // browser download): Klippo must run, but a window that is in the
+    // notification area must stay there.
+    let quiet_start = start_minimized && !msg.is_request();
+    let hand_over = || if quiet_start { ipc::instance_is_running() } else { ipc::send_to_running_instance(&msg) };
+    if hand_over() {
         return Ok(());
     }
+    // Two starts at the same moment both find no running instance. Only the
+    // one that gets the lock becomes the main window. The other one waits
+    // until the first one listens, then gives its request to it.
+    let _instance_lock = match ipc::InstanceLock::acquire() {
+        Some(lock) => Some(lock),
+        None => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if hand_over() {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    // The process with the lock does not answer: start, as before.
+                    break None;
+                }
+            }
+        }
+    };
     // Started for a download (`/d <address>`): only its dialog shows.
     let start_minimized = start_minimized || !msg.url.trim().is_empty() || !msg.batch_urls.is_empty();
     let ipc_server = IpcServer::start();
@@ -562,8 +622,7 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
             }
             #[cfg(windows)]
             if app.settings.show_tray_icon {
-                let icon = app_icon();
-                app.tray = tray::Tray::new(&cc.egui_ctx, icon.rgba, icon.width);
+                app.tray = tray::Tray::new(&cc.egui_ctx);
             }
             theme::install_fonts(&cc.egui_ctx);
             app.apply_theme(&cc.egui_ctx);
@@ -574,3 +633,38 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
     .map_err(|e| format!("Failed to run GUI: {:?}", e).into())
 }
 
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_is_the_logo_picture() {
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        let pixel = |x: usize, y: usize| &icon.rgba[(y * 256 + x) * 4..(y * 256 + x) * 4 + 4];
+        assert_eq!(pixel(0, 0)[3], 0, "the corner of the rounded tile is clear");
+        let tile = pixel(128, 20);
+        assert!(tile[3] == 255 && tile[0] > 240 && tile[1] > 240 && tile[2] > 240, "the tile is white: {:?}", tile);
+        // The stem of the K, left of the centre: blue with little red.
+        let stem = pixel(76, 110);
+        assert!(stem[3] == 255 && stem[2] > 200 && stem[0] < 110, "the K is blue: {:?}", stem);
+    }
+
+    #[test]
+    fn small_sizes_keep_the_tile_and_the_k() {
+        assert_eq!(icon_at(256), app_icon().rgba, "the full size is the picture itself");
+        for size in [16usize, 20, 24, 32, 55, 64] {
+            let rgba = icon_at(size);
+            assert_eq!(rgba.len(), size * size * 4);
+            let pixel = |x: usize, y: usize| &rgba[(y * size + x) * 4..][..4];
+            assert_eq!(pixel(0, 0)[3], 0, "{}: the corner is clear", size);
+            assert_eq!(pixel(size - 1, size - 1)[3], 0, "{}: the corner is clear", size);
+            let tile = pixel(size / 2, size / 10);
+            assert!(tile[3] == 255 && tile[0] > 235, "{}: the tile is white: {:?}", size, tile);
+            let stem = pixel(size * 76 / 256, size * 110 / 256);
+            assert!(stem[3] == 255 && stem[2] > 200 && stem[0] < 140, "{}: the K is blue: {:?}", size, stem);
+        }
+        assert!(icon_at(0).is_empty());
+    }
+}

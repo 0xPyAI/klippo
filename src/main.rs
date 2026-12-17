@@ -1,11 +1,15 @@
 #![windows_subsystem = "windows"]
 
+use std::future::Future;
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use klippo::core::{DownloadEngine, HLSGrabber};
+use klippo::core::ftp::{is_ftp_url, FtpGrabber};
+use klippo::core::{DownloadEngine, DownloadStopped, HLSGrabber, HlsControl, HlsProgress, RequestOptions};
 use klippo::gui::ipc::IpcMessage;
 use klippo::gui::system::attach_console;
 use klippo::native_host;
@@ -37,7 +41,7 @@ struct Cli {
     #[arg(short = 'c', long = "connections", default_value_t = 8)]
     connections: usize,
 
-    /// Speed limit, e.g. 2M, 500K or 300 (KB/s)
+    /// Speed limit, e.g. 2M, 500K or 300 (KB/s); not for streams and FTP
     #[arg(short = 'l', long = "limit")]
     limit: Option<String>,
 
@@ -57,7 +61,7 @@ struct Cli {
     #[arg(short = 's', long = "start-queue")]
     start_queue: bool,
 
-    /// Treat the URL as an HLS (.m3u8) stream
+    /// Treat the URL as an HLS (.m3u8) or DASH (.mpd) stream
     #[arg(long = "hls")]
     hls: bool,
 
@@ -121,20 +125,96 @@ fn normalize_idm_args(args: Vec<String>) -> Vec<String> {
 
 fn looks_like_url(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://")
+    l.starts_with("http://") || l.starts_with("https://") || l.starts_with("ftp://")
 }
 
 /// "2M" -> 2 MB/s, "500K" -> 500 KB/s, "300" -> 300 KB/s (bytes per second).
+/// "2MB" and "500K/s" are read the same way. 0 is "no limit".
 fn parse_limit(s: &str) -> Result<u64, BoxError> {
-    let s = s.trim().to_ascii_uppercase();
-    let (num, mult) = match s.chars().last() {
-        Some('G') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
-        Some('M') => (&s[..s.len() - 1], 1024 * 1024),
-        Some('K') => (&s[..s.len() - 1], 1024),
-        _ => (s.as_str(), 1024),
+    let text = s.trim().to_ascii_uppercase();
+    let bad = || format!("invalid speed limit: {}", s.trim());
+    let mut unit = text.strip_suffix("/S").unwrap_or(&text).trim_end();
+    if ["KB", "MB", "GB"].iter().any(|u| unit.ends_with(u)) {
+        unit = &unit[..unit.len() - 1];
+    }
+    let (num, mult) = match unit.chars().last() {
+        Some('G') => (&unit[..unit.len() - 1], 1024 * 1024 * 1024),
+        Some('M') => (&unit[..unit.len() - 1], 1024 * 1024),
+        Some('K') => (&unit[..unit.len() - 1], 1024),
+        _ => (unit, 1024),
     };
-    let value: f64 = num.trim().parse().map_err(|_| format!("invalid speed limit: {}", s))?;
-    Ok((value * mult as f64) as u64)
+    let value: f64 = num.trim().parse().map_err(|_| bad())?;
+    let bytes = value * mult as f64;
+    // "-5", "nan" and "inf" are numbers for the parser, but they are not speeds.
+    // Before this check they became 0, which is "no limit".
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= u64::MAX as f64 {
+        return Err(bad().into());
+    }
+    // A very small limit stays a limit: 0 would remove it.
+    Ok(if bytes > 0.0 { (bytes as u64).max(1) } else { 0 })
+}
+
+/// The request settings of the command line, for the downloads that the
+/// segment engine does not do (streams).
+fn request_options(cli: &Cli) -> Result<RequestOptions, BoxError> {
+    use reqwest::header::{HeaderValue, COOKIE, REFERER};
+    let mut options = RequestOptions::default();
+    if let Some(ref referer) = cli.referer {
+        options.headers.insert(REFERER, HeaderValue::from_str(referer)?);
+    }
+    if let Some(ref cookie) = cli.cookie {
+        options.headers.insert(COOKIE, HeaderValue::from_str(cookie)?);
+    }
+    if let Some(agent) = cli.user_agent.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        options.user_agent = agent.to_string();
+    }
+    Ok(options)
+}
+
+/// One progress line of a stream or FTP download.
+fn parts_line(label: &str, progress: &HlsProgress) -> String {
+    let bytes = progress.bytes.load(Ordering::Relaxed);
+    let known = progress.known_total.load(Ordering::Relaxed);
+    let total = progress.total_parts.load(Ordering::Relaxed);
+    if known > 0 {
+        format!("{}: {} / {}", label, format_bytes(bytes), format_bytes(known))
+    } else if total > 1 {
+        format!("{} parts {}/{}  ({})", label, progress.done_parts.load(Ordering::Relaxed), total, format_bytes(bytes))
+    } else {
+        format!("{}: {}", label, format_bytes(bytes))
+    }
+}
+
+/// Runs a stream or FTP download in the console: Ctrl+C stops it, and a line
+/// each second shows the progress.
+async fn run_parts<F>(label: &'static str, progress: Arc<HlsProgress>, control: HlsControl, job: F) -> Result<(), BoxError>
+where
+    F: Future<Output = Result<PathBuf, BoxError>>,
+{
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            control.stop();
+        }
+    });
+    let reporter = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            println!("{}", parts_line(label, &progress));
+        }
+    });
+    let res = job.await;
+    reporter.abort();
+    match res {
+        Ok(path) => {
+            println!("Saved {}", path.display());
+            Ok(())
+        }
+        Err(e) if e.is::<DownloadStopped>() => {
+            println!("Stopped. Run the same command again to resume.");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn main() {
@@ -230,30 +310,21 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        // The engine speaks HTTP only: before, an ftp:// address failed here.
+        if is_ftp_url(&url) {
+            let name = cli.filename.clone().or_else(|| klippo::core::http::filename_from_url(&url)).unwrap_or_else(|| "download".to_string());
+            let out = dir.unwrap_or_else(|| PathBuf::from(".")).join(name);
+            let grabber = FtpGrabber::new(&url, &out);
+            return run_parts("FTP", grabber.progress(), grabber.control(), grabber.run()).await;
+        }
+
         if cli.hls || klippo::gui::state::is_hls_url(&url) {
             let name = cli.filename.clone().unwrap_or_else(|| "video.ts".to_string());
             let out = dir.unwrap_or_else(|| PathBuf::from(".")).join(name);
-            let grabber = HLSGrabber::new(&url, &out, cli.connections);
-            let control = grabber.control();
-            let progress = grabber.progress();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    control.stop();
-                }
-            });
-            let reporter = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let done = progress.done_parts.load(std::sync::atomic::Ordering::Relaxed);
-                    let total = progress.total_parts.load(std::sync::atomic::Ordering::Relaxed);
-                    let bytes = progress.bytes.load(std::sync::atomic::Ordering::Relaxed);
-                    println!("HLS parts {}/{}  ({})", done, total, format_bytes(bytes));
-                }
-            });
-            let res = grabber.run().await;
-            reporter.abort();
-            println!("Saved {}", res?.display());
-            return Ok(());
+            let mut grabber = HLSGrabber::new(&url, &out, cli.connections);
+            // Many stream servers refuse a request without the page address or the cookie.
+            grabber.set_request_options(request_options(cli)?);
+            return run_parts("HLS", grabber.progress(), grabber.control(), grabber.run()).await;
         }
 
         let mut engine = DownloadEngine::new(&url, dir.as_deref(), cli.filename.as_deref(), cli.connections, limit);
@@ -305,7 +376,7 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
                 println!("Saved {} ({})", engine.output_path().display(), format_bytes(engine.total_size.unwrap_or(0)));
                 Ok(())
             }
-            Err(e) if e.is::<klippo::core::DownloadStopped>() => {
+            Err(e) if e.is::<DownloadStopped>() => {
                 println!("Stopped. Run the same command again to resume.");
                 Ok(())
             }
@@ -336,6 +407,53 @@ mod tests {
         assert_eq!(parse_limit("2M").unwrap(), 2 * 1024 * 1024);
         assert_eq!(parse_limit("500k").unwrap(), 500 * 1024);
         assert_eq!(parse_limit("300").unwrap(), 300 * 1024);
-        assert!(parse_limit("fast").is_err());
+        assert_eq!(parse_limit("1.5g").unwrap(), 3 * 512 * 1024 * 1024);
+        assert_eq!(parse_limit(" 2MB ").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_limit("500 kb/s").unwrap(), 500 * 1024);
+        assert_eq!(parse_limit("0").unwrap(), 0, "0 is no limit");
+        assert_eq!(parse_limit("0.0001").unwrap(), 1, "a very small limit is not 'no limit'");
+        // These were "no limit" before: the user asked for a limit and got none.
+        for bad in ["fast", "", "-5", "-1M", "nan", "inf", "1e400", "M", "5X"] {
+            assert!(parse_limit(bad).is_err(), "{:?} is not a speed", bad);
+        }
+    }
+
+    #[test]
+    fn stream_downloads_get_the_request_settings() {
+        use reqwest::header::{COOKIE, REFERER};
+        let cli = Cli::parse_from(s(&["klippo", "--cli", "-d", "https://a.com/v.m3u8", "--referer", "https://a.com/watch", "--cookie", "sid=1; t=2", "--user-agent", " Player/1 "]));
+        let options = request_options(&cli).unwrap();
+        assert_eq!(options.headers.get(REFERER).unwrap(), "https://a.com/watch");
+        assert_eq!(options.headers.get(COOKIE).unwrap(), "sid=1; t=2");
+        assert_eq!(options.user_agent, "Player/1");
+
+        let plain = request_options(&Cli::parse_from(s(&["klippo", "-d", "https://a.com/v.m3u8"]))).unwrap();
+        assert!(plain.headers.is_empty());
+        assert_eq!(plain.user_agent, RequestOptions::default().user_agent);
+        // A line break in a header value is refused, not sent.
+        assert!(request_options(&Cli::parse_from(s(&["klippo", "-d", "https://a.com/v.m3u8", "--cookie", "a=1\r\nX: y"]))).is_err());
+    }
+
+    #[test]
+    fn ftp_addresses_are_downloads() {
+        assert!(looks_like_url("ftp://ftp.example.org/pub/file.iso"));
+        assert!(looks_like_url("HTTPS://example.org/a"));
+        assert!(!looks_like_url("install-host"));
+        // An ftp:// address alone is the download, not an unknown command.
+        let cli = Cli::parse_from(normalize_idm_args(s(&["klippo", "ftp://ftp.example.org/pub/file.iso"])));
+        assert!(cli.command.as_deref().is_some_and(looks_like_url));
+    }
+
+    #[test]
+    fn progress_lines() {
+        let progress = HlsProgress::default();
+        progress.bytes.store(2 * 1024 * 1024, Ordering::Relaxed);
+        assert_eq!(parts_line("FTP", &progress), format!("FTP: {}", format_bytes(2 * 1024 * 1024)));
+        progress.known_total.store(8 * 1024 * 1024, Ordering::Relaxed);
+        assert_eq!(parts_line("FTP", &progress), format!("FTP: {} / {}", format_bytes(2 * 1024 * 1024), format_bytes(8 * 1024 * 1024)));
+        progress.known_total.store(0, Ordering::Relaxed);
+        progress.total_parts.store(40, Ordering::Relaxed);
+        progress.done_parts.store(10, Ordering::Relaxed);
+        assert_eq!(parts_line("HLS", &progress), format!("HLS parts 10/40  ({})", format_bytes(2 * 1024 * 1024)));
     }
 }

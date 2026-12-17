@@ -1200,25 +1200,23 @@ pub fn dirs_downloads() -> Option<PathBuf> {
 
 pub fn load_settings() -> AppSettings {
     let path = app_data_dir().join("settings.json");
-    match fs::read_to_string(&path) {
-        // Missing fields take their defaults instead of discarding the file.
-        Ok(data) => {
-            let mut settings: AppSettings = serde_json::from_str(&data).unwrap_or_default();
-            if !data.contains("\"queues\"") {
-                settings.migrate_legacy_queue();
-            }
-            settings.ensure_main_queue();
-            Category::set_user_categories(&settings.user_categories);
-            Category::set_custom_types(&settings.category_types);
-            crate::core::parts::set_parts_root(Some(settings.temp_dir.clone()));
-            // Settings from before the redesign: hide the columns the new layout does not show.
-            if !data.contains("\"follow_system_theme\"") && settings.hidden_columns == ["referer"] {
-                settings.hidden_columns = AppSettings::default().hidden_columns;
-            }
-            settings
-        }
-        Err(_) => AppSettings::default(),
+    // Missing fields take their defaults instead of discarding the file. A
+    // damaged file is kept as settings.json.bad and its backup is used.
+    let Some((mut settings, data)) = read_with_backup::<AppSettings>(&path) else {
+        return AppSettings::default();
+    };
+    if !data.contains("\"queues\"") {
+        settings.migrate_legacy_queue();
     }
+    settings.ensure_main_queue();
+    Category::set_user_categories(&settings.user_categories);
+    Category::set_custom_types(&settings.category_types);
+    crate::core::parts::set_parts_root(Some(settings.temp_dir.clone()));
+    // Settings from before the redesign: hide the columns the new layout does not show.
+    if !data.contains("\"follow_system_theme\"") && settings.hidden_columns == ["referer"] {
+        settings.hidden_columns = AppSettings::default().hidden_columns;
+    }
+    settings
 }
 
 pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
@@ -1227,42 +1225,75 @@ pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
     let settings = load_settings();
 
     let downloads = {
-        let path = dir.join("downloads.json");
-        match fs::read_to_string(&path) {
-            Ok(data) => {
-                let mut list: Vec<DownloadItem> = match serde_json::from_str(&data) {
-                    Ok(list) => list,
-                    Err(_) => {
-                        // Keep a copy instead of silently losing the list.
-                        let _ = fs::copy(&path, dir.join("downloads.json.bad"));
-                        Vec::new()
-                    }
-                };
-                // Nothing is running right after start-up.
-                for item in &mut list {
-                    if item.legacy_in_queue && item.queue.is_none() {
-                        item.queue = Some(MAIN_QUEUE);
-                    }
-                    if item.status.is_active() {
-                        item.status = DownloadStatus::Paused;
-                    }
-                    item.speed_bps = 0.0;
-                    item.eta_seconds = None;
-                }
-                list
+        // A damaged list is kept as downloads.json.bad instead of silently
+        // losing it, and the list of the save before it (the backup) is used.
+        let mut list: Vec<DownloadItem> =
+            read_with_backup(&dir.join("downloads.json")).map(|(list, _)| list).unwrap_or_default();
+        // Nothing is running right after start-up.
+        for item in &mut list {
+            if item.legacy_in_queue && item.queue.is_none() {
+                item.queue = Some(MAIN_QUEUE);
             }
-            Err(_) => Vec::new(),
+            if item.status.is_active() {
+                item.status = DownloadStatus::Paused;
+            }
+            item.speed_bps = 0.0;
+            item.eta_seconds = None;
         }
+        list
     };
 
     (downloads, settings)
 }
 
+/// `name.json` -> `name.json.<suffix>`.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Puts `data` in the place of `path` in one step: a reader gets the old file
+/// or the new file, not a part of one.
+pub(crate) fn replace_file(path: &Path, data: &str) -> std::io::Result<()> {
+    let tmp = sibling(path, "tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
+/// As `replace_file`, and the file that is replaced stays as `<name>.bak`.
+/// When the power fails, the data of the new file can still be in memory, and
+/// the file is then empty or damaged after the restart. The backup was written
+/// at the save before, so it is complete: `read_with_backup` uses it then.
 fn write_atomic(path: &Path, data: &str) {
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, data).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    let tmp = sibling(path, "tmp");
+    if fs::write(&tmp, data).is_err() {
+        return;
     }
+    if path.exists() {
+        let _ = fs::rename(path, sibling(path, "bak"));
+    }
+    let _ = fs::rename(&tmp, path);
+}
+
+/// Reads a JSON file that `write_atomic` wrote: the value and the text. When
+/// the file is absent or cannot be read as `T`, its backup is used. A file
+/// that cannot be read is moved to `<name>.bad`: the user keeps it, and the
+/// next save does not put it in the place of the good backup.
+fn read_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(T, String)> {
+    let read = |file: &Path| -> Option<(T, String)> {
+        let data = fs::read_to_string(file).ok()?;
+        let value = serde_json::from_str(&data).ok()?;
+        Some((value, data))
+    };
+    if let Some(found) = read(path) {
+        return Some(found);
+    }
+    if path.exists() {
+        let _ = fs::rename(path, sibling(path, "bad"));
+    }
+    read(&sibling(path, "bak"))
 }
 
 /// Settings as written to settings.json (secrets the user chose not to keep are left out).
@@ -3385,6 +3416,66 @@ pub fn write_ef2(items: &[&DownloadItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_file_keeps_the_version_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloads.json");
+        assert!(read_with_backup::<Vec<u32>>(&path).is_none(), "nothing was saved yet");
+
+        write_atomic(&path, "[1]");
+        assert!(!sibling(&path, "bak").exists(), "the first save has nothing to keep");
+        write_atomic(&path, "[1,2]");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[1,2]");
+        assert_eq!(fs::read_to_string(sibling(&path, "bak")).unwrap(), "[1]");
+        assert!(!sibling(&path, "tmp").exists());
+        assert_eq!(read_with_backup::<Vec<u32>>(&path), Some((vec![1, 2], "[1,2]".to_string())));
+    }
+
+    #[test]
+    fn a_damaged_file_gives_its_backup_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_atomic(&path, "[1]");
+        write_atomic(&path, "[1,2]");
+        // The power failed before the data of the last save was on the disk.
+        fs::write(&path, [0u8; 5]).unwrap();
+        assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1]));
+        assert_eq!(fs::read(sibling(&path, "bad")).unwrap(), [0u8; 5], "the damaged file is kept for the user");
+        assert!(!path.exists());
+        // The file is absent (the program stopped between the two steps of a save): the backup again.
+        assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1]));
+
+        // The next save does not put the damaged file in the place of the good backup.
+        write_atomic(&path, "[1,3]");
+        assert_eq!(fs::read_to_string(sibling(&path, "bak")).unwrap(), "[1]");
+        assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1, 3]));
+
+        // Both files damaged: nothing, and the caller starts with its defaults.
+        fs::write(&path, "{").unwrap();
+        fs::write(sibling(&path, "bak"), "").unwrap();
+        assert!(read_with_backup::<Vec<u32>>(&path).is_none());
+    }
+
+    #[test]
+    fn settings_and_list_are_read_through_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings { max_connections: 7, ..Default::default() };
+        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
+        settings.max_connections = 9;
+        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
+        fs::write(&path, "").unwrap();
+        let (restored, text) = read_with_backup::<AppSettings>(&path).expect("the backup");
+        assert_eq!(restored.max_connections, 7);
+        assert!(text.contains("\"queues\""));
+
+        let replaced = dir.path().join("instance.json");
+        replace_file(&replaced, "{\"port\":1}").unwrap();
+        replace_file(&replaced, "{\"port\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&replaced).unwrap(), "{\"port\":2}");
+        assert!(!sibling(&replaced, "bak").exists() && !sibling(&replaced, "tmp").exists());
+    }
 
     #[test]
     fn hls_names_end_in_ts() {

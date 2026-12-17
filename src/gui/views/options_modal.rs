@@ -1052,7 +1052,7 @@ fn panel_view(ui: &mut Ui, mini: &mut bool, text: &str) {
     });
 }
 
-/// The browser panel as it looks: a green arrow, the text and the list arrow.
+/// The browser panel as it looks: Klippo's logo, the text and the list arrow.
 fn panel_picture(ui: &mut Ui, text: Option<&str>) {
     let font = egui::FontId::proportional(crate::gui::theme::LIST_FONT);
     let text_w = text.map(|t| ui.fonts(|f| f.layout_no_wrap(t.to_string(), font.clone(), egui::Color32::BLACK).size().x)).unwrap_or(0.0);
@@ -1061,14 +1061,8 @@ fn panel_picture(ui: &mut Ui, text: Option<&str>) {
     let p = ui.painter();
     p.rect_filled(rect, 3.0, egui::Color32::from_rgb(234, 240, 249));
     p.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(122, 156, 198)));
-    let icon = egui::Rect::from_min_size(rect.left_top() + egui::vec2(4.0, 3.5), egui::Vec2::splat(13.0));
-    p.rect_filled(icon, 2.5, egui::Color32::from_rgb(46, 155, 71));
-    let c = icon.center();
-    p.add(egui::Shape::convex_polygon(
-        vec![c + egui::vec2(-1.5, -4.5), c + egui::vec2(1.5, -4.5), c + egui::vec2(1.5, 0.0), c + egui::vec2(4.0, 0.0), c + egui::vec2(0.0, 4.5), c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.5, 0.0)],
-        egui::Color32::WHITE,
-        egui::Stroke::NONE,
-    ));
+    let icon = egui::Rect::from_min_size(rect.left_top() + egui::vec2(3.0, 3.0), egui::Vec2::splat(14.0));
+    crate::gui::icons::logo(p, icon);
     let dark = egui::Color32::from_rgb(18, 55, 107);
     if let Some(t) = text {
         p.text(rect.left_center() + egui::vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, t, font, dark);

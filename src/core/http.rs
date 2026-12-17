@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use percent_encoding::percent_decode_str;
-use reqwest::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
 use reqwest::{Client, RequestBuilder};
 
 /// Browser-like agent string; some servers refuse unknown agents.
-pub const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Klippo/1.1";
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Klippo/",
+    env!("CARGO_PKG_VERSION")
+);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -141,6 +143,29 @@ pub fn describe_error(e: &reqwest::Error) -> String {
     } else {
         e.to_string()
     }
+}
+
+/// The text of a header as servers send it: UTF-8 when the bytes are correct
+/// UTF-8, ISO-8859-1 (the HTTP default) when they are not. `HeaderValue::to_str`
+/// gives nothing for a value with one non-ASCII byte, which loses file names
+/// such as `filename="résumé.pdf"`.
+pub fn header_text(value: &HeaderValue) -> String {
+    match std::str::from_utf8(value.as_bytes()) {
+        Ok(text) => text.to_string(),
+        Err(_) => value.as_bytes().iter().map(|&b| b as char).collect(),
+    }
+}
+
+/// The pause that a server asks for with `Retry-After`: a number of seconds
+/// or an HTTP date. None when the header is absent or not readable.
+pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(wait.to_std().unwrap_or(Duration::ZERO))
 }
 
 /// Parses `Content-Range: bytes START-END/TOTAL` (TOTAL may be `*`).
@@ -389,6 +414,42 @@ mod tests {
         assert_eq!(filename_from_url("https://x.org/").as_deref(), None);
         assert_eq!(sanitize_filename("a<b>:c?.txt"), "a_b__c_.txt");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
+    }
+
+    #[test]
+    fn header_text_keeps_names_that_are_not_ascii() {
+        let utf8 = HeaderValue::from_bytes("attachment; filename=\"r\u{e9}sum\u{e9}.pdf\"".as_bytes()).unwrap();
+        assert!(utf8.to_str().is_err(), "the standard conversion drops this header");
+        assert_eq!(parse_content_disposition(&header_text(&utf8)).as_deref(), Some("r\u{e9}sum\u{e9}.pdf"));
+        // ISO-8859-1 bytes (0xE9 is the letter e with an acute accent) are not correct UTF-8.
+        let latin1 = HeaderValue::from_bytes(b"attachment; filename=\"r\xe9sum\xe9.pdf\"").unwrap();
+        assert_eq!(parse_content_disposition(&header_text(&latin1)).as_deref(), Some("r\u{e9}sum\u{e9}.pdf"));
+        assert_eq!(header_text(&HeaderValue::from_static("bytes 0-0/10")), "bytes 0-0/10");
+    }
+
+    #[test]
+    fn retry_after_seconds_and_dates() {
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+            retry_after(&headers)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), None);
+        assert_eq!(with("120"), Some(Duration::from_secs(120)));
+        assert_eq!(with(" 0 "), Some(Duration::ZERO));
+        assert_eq!(with("soon"), None);
+        assert_eq!(with("-5"), None);
+        // A date that is past gives no pause.
+        assert_eq!(with("Wed, 21 Oct 2015 07:28:00 GMT"), Some(Duration::ZERO));
+        let later = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc2822();
+        let wait = with(&later).unwrap();
+        assert!(wait > Duration::from_secs(80) && wait <= Duration::from_secs(90), "{:?}", wait);
+    }
+
+    #[test]
+    fn the_agent_text_has_the_program_version() {
+        assert!(DEFAULT_USER_AGENT.ends_with(concat!(" Klippo/", env!("CARGO_PKG_VERSION"))));
+        assert!(DEFAULT_USER_AGENT.starts_with("Mozilla/5.0 "));
     }
 
     #[test]
