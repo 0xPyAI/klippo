@@ -1877,6 +1877,9 @@ pub struct KlippoApp {
     pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::gui::update::UpdateStatus>>,
     /// The running check is the weekly one: a new version shows a balloon.
     pub(crate) update_auto: bool,
+    pub(crate) update_transfer: crate::gui::update::Transfer,
+    /// An approved installer is handed to the outer GUI runner on shutdown.
+    pub(crate) install_tx: Option<std::sync::mpsc::Sender<crate::gui::update::PreparedInstaller>>,
     /// The limit for all downloads that the engine has now (bytes/sec, 0 = none).
     pub(crate) applied_limit_bps: Option<u64>,
     /// When the speed rules were last looked at.
@@ -2010,6 +2013,8 @@ impl KlippoApp {
             update_status: None,
             update_rx: None,
             update_auto: false,
+            update_transfer: Default::default(),
+            install_tx: None,
             applied_limit_bps: Some(limit_bps),
             speed_rules_checked: None,
             power_checked: None,

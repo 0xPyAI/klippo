@@ -63,12 +63,17 @@ impl Default for RequestOptions {
 
 impl RequestOptions {
     pub fn build_client(&self) -> reqwest::Result<Client> {
+        self.client_with_redirects(reqwest::redirect::Policy::limited(15))
+    }
+
+    /// Keep the configured proxy and timeouts for requests with a stricter redirect policy.
+    pub(crate) fn client_with_redirects(&self, policy: reqwest::redirect::Policy) -> reqwest::Result<Client> {
         // No total timeout: a large segment can stream for hours. The read
         // timeout catches stalled connections instead.
         let mut builder = Client::builder()
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout)
-            .redirect(reqwest::redirect::Policy::limited(15));
+            .redirect(policy);
 
         if let Some(ref proxy) = self.proxy {
             let bypass = proxy

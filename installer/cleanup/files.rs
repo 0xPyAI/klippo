@@ -86,7 +86,7 @@ fn clear_entry(entry: fs::DirEntry, folder: Folder) -> io::Result<()> {
         Folder::Torrents => name
             .strip_suffix(".torrent")
             .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())),
-        Folder::Temp => name.ends_with(".tmp") || name.ends_with(".part"),
+        Folder::Temp => name.ends_with(".tmp") || name.ends_with(".part") || crate::profile::is_update_installer(&name),
     };
     if owned {
         fs::remove_file(path)?;

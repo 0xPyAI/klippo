@@ -22,16 +22,28 @@ for your Windows account.
 
 ### Update an existing installation
 
-Install the newer MSI over your current version. Your download history,
-settings and browser integration are preserved.
+Starting with Klippo 1.9.3 on Windows x64, you can get future versions
+without opening a browser. Updates preserve your history, settings and
+browser integration.
 
-1. Finish active downloads. Choose **Tasks > Exit** in Klippo or right-click
-   its icon in the Windows system tray and choose **Exit**. Closing the
-   window can leave Klippo running.
-2. Open the new MSI. Starting with the 1.9.3 installer, **Update Klippo**
-   shows the installed and new versions. Choose **Update**.
-3. If setup still detects Klippo, exit it and select **Retry**. You can also
-   **Cancel** and update later. Silent updates stop if Klippo is running.
+1. Choose **Help > Check for updates**. If a newer stable version is
+   available, select **Download update**. You can close the About window
+   while the download continues. Use **Cancel** to stop downloading.
+2. Klippo checks the installer size and SHA-256 against the GitHub release
+   and checks the package name, version and upgrade identifier. These
+   checks do not provide a publisher signature.
+3. Select **Update ready** in the main window. Finish or pause downloads
+   and stop any running queues or Site Grabber jobs. Choose **Install update**
+   when ready. Klippo saves your list and exits before Windows Installer
+   takes over. Leave **Launch Klippo** selected and choose **Finish** to
+   reopen the app.
+
+**Updating from 1.9.2 or earlier** requires the newer MSI once. Choose
+**Tasks > Exit** or right-click the system tray icon and choose **Exit**.
+Closing the window can leave Klippo running. Run the MSI over your existing
+version and choose **Update**. If setup still detects Klippo, exit it and
+select **Retry** or **Cancel** to update later. Silent updates stop if
+Klippo is running.
 
 ### Browser integration
 
@@ -85,7 +97,7 @@ older version, upgrade first to use this option.
   the Scheduler can wake the computer for a queue.
 - **Periodic synchronization**: a queue asks the server about its finished
   files and downloads the files that changed.
-- **Check for Update** (Help > About Klippo), when you click it or every week.
+- **In-app updates** from Help > Check for updates, with an optional weekly check.
 - **Browser extension**: the video button comes at once; the stream list shows
   the quality, codec, length and real size; magnet links go to Klippo; a
   private window keeps its cookies. `extension/package.ps1` makes the packages
@@ -367,11 +379,9 @@ older version, upgrade first to use this option.
 - Progress window "<< Hide details".
 - **Single instance**: a second launch (command line, browser) hands its
   request to the running window.
-- **Check for Update** (Help > About Klippo) asks GitHub for the newest
-  release (`api.github.com/repos/0xPyAI/klippo/releases/latest`) and links to
-  its page; Klippo installs nothing itself. "Check for updates every week"
-  (off by default) does the same once a week and shows a balloon when a new
-  version is out. GitHub sees your IP address when Klippo asks.
+- **Check for updates every week** in Help > About Klippo is off by default.
+  When enabled, Klippo checks GitHub and notifies you about new versions.
+  Downloads and installations each require your approval.
 - Settings and the list are saved to `%APPDATA%\Klippo\`. New settings fields
   get defaults, so updating never resets your settings.
 

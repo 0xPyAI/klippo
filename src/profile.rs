@@ -5,6 +5,13 @@ pub const HOST_NAME: &str = "org.klippo.downloader";
 pub(crate) const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub(crate) const RUN_VALUE: &str = "Klippo";
 
+/// Only randomly named installers staged in Klippo's own Temp directory.
+pub(crate) fn is_update_installer(name: &str) -> bool {
+    name.strip_prefix("klippo-update-")
+        .and_then(|n| n.strip_suffix(".msi"))
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Registry keys of the browsers' native messaging hosts (under HKCU).
 pub(crate) const BROWSER_KEYS: [&str; 5] = [
     r"Software\Google\Chrome\NativeMessagingHosts",

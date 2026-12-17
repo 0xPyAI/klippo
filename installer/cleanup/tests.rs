@@ -27,6 +27,7 @@ fn clears_state_backups_and_caches_and_can_run_again() {
         "Temp/clip.mp4.1234abcd.torrent_parts/session/test.part",
         "Temp/sample.tmp",
         "Temp/01.part",
+        "Temp/klippo-update-0123456789abcdef0123456789abcdef.msi",
     ] {
         fixture(&root, name);
     }
@@ -47,6 +48,8 @@ fn keeps_user_files_and_does_not_follow_settings_or_saved_download_paths() {
     let unrelated = [
         "movie.mp4",
         "Temp/clip.mp4",
+        "Temp/klippo-update-personal.msi",
+        "Temp/other.msi",
         "torrents/my.torrent",
         "backup-other/personal.txt",
     ];

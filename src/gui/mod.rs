@@ -249,7 +249,9 @@ impl eframe::App for KlippoApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_update_exit_if_busy();
         self.shutdown_background();
+        self.hand_off_update();
     }
 }
 
@@ -432,6 +434,11 @@ impl KlippoApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        if self.cancel_update_exit_if_busy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_main_window(ctx);
+            return;
+        }
         // Klippo keeps running in the notification area when its window closes.
         if !self.exit_requested && self.settings.close_to_tray && self.has_tray() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -607,7 +614,7 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
     // Two starts at the same moment both find no running instance. Only the
     // one that gets the lock becomes the main window. The other one waits
     // until the first one listens, then gives its request to it.
-    let _instance_lock = match ipc::InstanceLock::acquire() {
+    let instance_lock = match ipc::InstanceLock::acquire() {
         Some(lock) => Some(lock),
         None => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -638,11 +645,13 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
         ..Default::default()
     };
 
+    let (install_tx, install_rx) = std::sync::mpsc::channel();
     eframe::run_native(
         "Klippo",
         native_options,
         Box::new(move |cc| {
             let mut app = KlippoApp::new(start_minimized, ipc_server);
+            app.install_tx = Some(install_tx);
             {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let Ok(handle) = cc.window_handle() {
@@ -661,7 +670,21 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| format!("Failed to run GUI: {:?}", e).into())
+    .map_err(|e| format!("Failed to run GUI: {:?}", e))?;
+
+    // Setup checks this same mutex. Release it only once downloads and IPC
+    // have shut down. Let Windows Installer own its progress and Finish UI.
+    drop(instance_lock);
+    if let Ok(update) = install_rx.try_recv() {
+        if let Err(error) = update.launch() {
+            rfd::MessageDialog::new()
+                .set_title("Klippo update")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("Windows Installer could not start. Reopen Klippo and try again.\n\n{error}"))
+                .show();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

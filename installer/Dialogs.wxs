@@ -141,8 +141,10 @@
       <InstallUISequence>
         <Custom Action="CheckKlippoRunning" Before="KlippoUpgrade"
                 Condition="UILevel = 5 AND WIX_UPGRADE_DETECTED AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+        <!-- The in-app Install button already confirmed the update. Keep both
+             running-app checks, the disk warning and the normal Finish dialog. -->
         <Show Dialog="KlippoUpgrade" Before="KlippoSetup"
-              Condition="UILevel = 5 AND WIX_UPGRADE_DETECTED AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+              Condition="UILevel = 5 AND WIX_UPGRADE_DETECTED AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH) AND (KLIPPO_FROM_APP &lt;&gt; 1 OR KlippoRunning OR OutOfDiskSpace = 1)" />
         <Show Dialog="KlippoSetup" Before="ProgressDlg" Condition="NOT Installed AND NOT RESUME AND NOT WIX_UPGRADE_DETECTED" />
         <Show Dialog="KlippoRemove" Before="KlippoSetup"
               Condition="Installed AND UILevel = 5 AND REMOVE ~= &quot;ALL&quot; AND NOT (UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />

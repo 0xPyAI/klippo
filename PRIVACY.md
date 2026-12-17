@@ -43,8 +43,14 @@ files are kept. Manage the extension itself in your browser.
 
 - The servers of the files that you download (and of the sites that you give
   to the Site Grabber).
-- `api.github.com`, only when you click "Check for updates" or turn on the
-  weekly check. GitHub sees your IP address.
+- `api.github.com` for manual and optional weekly update checks. Selecting
+  **Download update** retrieves the Windows installer from `github.com` and
+  GitHub's release asset servers. GitHub sees your IP address and Klippo
+  version. These requests exclude browser cookies, saved site logins and
+  your download list. The weekly check never downloads or installs updates.
+  Verified installers are staged in Klippo's temporary data folder. Choosing
+  **Discard** removes the staged copy. After Windows Installer takes over,
+  Klippo removes leftover update files older than one day on a later start.
 - For a torrent (a magnet link or a .torrent file that you download): its
   trackers, the other computers that share it (peers), and, when DHT is on
   in Options > Downloads > BitTorrent, the nodes of the DHT network. They

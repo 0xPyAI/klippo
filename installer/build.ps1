@@ -18,7 +18,9 @@ function Test-KlippoPackage([string]$Path, [string]$ExpectedVersion) {
         $properties[$row.StringData(1)] = $row.StringData(2)
     }
     $view.Close()
+    # Existing Klippo clients check this product identity before launching an update.
     if ($database.SummaryInformation(0).Property(7) -notlike 'x64;*' -or
+        $properties.UpgradeCode -cne '{568DF531-4727-4631-8CE1-E9AC26B6462E}' -or
         $properties.ProductName -ne 'Klippo' -or $properties.ProductVersion -ne $ExpectedVersion -or
         $properties.ALLUSERS) {
         throw 'Expected the matching per-user Klippo x64 package.'

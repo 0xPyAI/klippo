@@ -45,7 +45,16 @@ foreach ($level in '5', '4', '3', '2') {
     Test-KlippoUpgrade "closed at UI level $level" $false ($level -eq '5') $true $false
 }
 $session.Property('UILevel') = '5'
+$session.Property('KLIPPO_FROM_APP') = '1'
+Assert-KlippoCondition $uiCheck $true 'in-app preflight still required'
+Assert-KlippoCondition $upgrade $false 'in-app confirmation already given'
+Assert-KlippoCondition $check $true 'in-app execution still checks the app'
+$session.Property('OutOfDiskSpace') = '1'
+Assert-KlippoCondition $upgrade $true 'show disk warning after handoff'
+$session.Property('OutOfDiskSpace') = ''
 $session.Property('KlippoRunning') = '1'
+Test-KlippoUpgrade 'reopened during handoff' $false $true $true $true
+$session.Property('KLIPPO_FROM_APP') = ''
 foreach ($flag in 'Installed', 'REMOVE', 'UPGRADINGPRODUCTCODE', 'REINSTALL', 'RESUME', 'PATCH') {
     $session.Property($flag) = 'ALL'
     Test-KlippoUpgrade $flag $false $false $false $false

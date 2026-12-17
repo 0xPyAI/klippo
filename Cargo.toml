@@ -45,6 +45,8 @@ librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"
 tray-icon = "=0.25.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Console",
     "Win32_Media_Audio",
     "Win32_System_Registry",
