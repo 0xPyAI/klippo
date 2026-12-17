@@ -3,6 +3,7 @@ use eframe::egui::{self, Context, RichText, Sense, Vec2};
 use super::dialog_window;
 use super::classic_ui::{button, group_box};
 use crate::gui::state::{app_data_dir, KlippoApp};
+use crate::gui::update::UpdateStatus;
 
 const NOTICE: &str = "Klippo is an independent download manager modeled on the look and behavior of \
                       a classic download manager. It is not made by Tonec FZE and contains none of its code or images.";
@@ -30,7 +31,34 @@ pub fn render_about_modal(app: &mut KlippoApp, ctx: &Context) {
                 });
             });
             ui.vertical_centered(|ui| {
-                button(ui, false, "Check for Update").on_disabled_hover_text("Klippo is built from its source code; there is no update server");
+                let checking = matches!(app.update_status, Some(UpdateStatus::Checking));
+                if button(ui, !checking, "Check for Update").on_hover_text("Asks GitHub for the newest Klippo release").clicked() {
+                    app.check_for_update(ctx, false);
+                }
+                match app.update_status.clone() {
+                    Some(UpdateStatus::Checking) => {
+                        ui.label("Asking GitHub for the newest version...");
+                    }
+                    Some(UpdateStatus::UpToDate) => {
+                        ui.label(format!("Klippo {} is the newest version.", env!("CARGO_PKG_VERSION")));
+                    }
+                    Some(UpdateStatus::Available { version, page }) => {
+                        ui.label(RichText::new(format!("Klippo {version} is available.")).strong());
+                        if ui.link("Open the download page").on_hover_text(&page).clicked() {
+                            let _ = open::that(&page);
+                        }
+                    }
+                    Some(UpdateStatus::Failed(error)) => {
+                        ui.label(RichText::new(format!("Klippo could not check: {error}")).color(egui::Color32::from_rgb(179, 38, 30)));
+                    }
+                    None => {}
+                }
+                let weekly = ui
+                    .checkbox(&mut app.settings.check_updates_weekly, "Check for updates every week")
+                    .on_hover_text("Klippo asks GitHub (api.github.com) for the newest release. GitHub sees your IP address.");
+                if weekly.changed() {
+                    app.save_settings_only();
+                }
             });
             group_box(ui, "This product is licensed to:", |ui| {
                 ui.label("Everyone: free and open-source software");

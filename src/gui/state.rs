@@ -814,6 +814,11 @@ pub struct AppSettings {
     /// Options > Proxy: protocols that use the manual proxy.
     pub proxy_protocol_http: bool,
     pub proxy_protocol_https: bool,
+    /// Help > About: ask GitHub for a new Klippo version once a week. Off by
+    /// default: each check shows the computer's IP address to GitHub.
+    pub check_updates_weekly: bool,
+    /// When the weekly check last ran (seconds since 1970).
+    pub last_update_check: u64,
 }
 
 impl Default for AppSettings {
@@ -966,6 +971,8 @@ impl Default for AppSettings {
             start_while_dialog: true,
             proxy_protocol_http: true,
             proxy_protocol_https: true,
+            check_updates_weekly: false,
+            last_update_check: 0,
         }
     }
 }
@@ -1762,6 +1769,12 @@ pub struct KlippoApp {
     /// Windows notification-area balloon sender, made on first use.
     #[cfg(windows)]
     pub notifier: Option<system::Notifier>,
+    /// Help > About > Check for Update: the last answer.
+    pub update_status: Option<crate::gui::update::UpdateStatus>,
+    /// The answer of the running check.
+    pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::gui::update::UpdateStatus>>,
+    /// The running check is the weekly one: a new version shows a balloon.
+    pub(crate) update_auto: bool,
     dirty_since: Option<Instant>,
 }
 
@@ -1864,6 +1877,9 @@ impl KlippoApp {
             last_minimized: false,
             #[cfg(windows)]
             notifier: None,
+            update_status: None,
+            update_rx: None,
+            update_auto: false,
             dirty_since: None,
         }
     }
@@ -3012,7 +3028,7 @@ impl KlippoApp {
     /// Shows a Windows notification-area balloon, in addition to the sound and
     /// the completion dialog. Used only while Klippo runs in the background.
     #[cfg(windows)]
-    fn os_notify(&mut self, title: &str, body: &str, failed: bool) {
+    pub(crate) fn os_notify(&mut self, title: &str, body: &str, failed: bool) {
         if let Some(hwnd) = self.hwnd {
             let notifier = self.notifier.get_or_insert_with(|| system::Notifier::new(hwnd));
             notifier.notify(title, body, failed);
@@ -3020,7 +3036,7 @@ impl KlippoApp {
     }
 
     #[cfg(not(windows))]
-    fn os_notify(&mut self, _title: &str, _body: &str, _failed: bool) {}
+    pub(crate) fn os_notify(&mut self, _title: &str, _body: &str, _failed: bool) {}
 
     /// Starts a download for each link dropped onto the window (drag-and-drop).
     pub fn process_dropped_urls(&mut self) {

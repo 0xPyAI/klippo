@@ -195,6 +195,11 @@ Klippo is an independent, free project.
 - Progress window "<< Hide details".
 - **Single instance**: a second launch (command line, browser) hands its
   request to the running window.
+- **Check for Update** (Help > About Klippo) asks GitHub for the newest
+  release (`api.github.com/repos/0xPyAI/klippo/releases/latest`) and links to
+  its page; Klippo installs nothing itself. "Check for updates every week"
+  (off by default) does the same once a week and shows a balloon when a new
+  version is out. GitHub sees your IP address when Klippo asks.
 - Settings and the list are saved to `%APPDATA%\Klippo\`. New settings fields
   get defaults, so updating never resets your settings.
 
@@ -392,8 +397,7 @@ tests/                    integration tests
   the pages themselves. The stream grabber is in Tasks > Grab video stream.
 - Left out on purpose: live stream recording (YouTube live and live HLS) and
   a "turn off computer when done" option.
-- Not applicable: registration (Klippo is free and needs no serial number),
-  the update check (Klippo has no update server), and Internet Explorer
-  integration (Windows 11 has no Internet Explorer; Chrome, Edge, Brave and
-  Firefox use the Klippo extension).
+- Not applicable: registration (Klippo is free and needs no serial number)
+  and Internet Explorer integration (Windows 11 has no Internet Explorer;
+  Chrome, Edge, Brave and Firefox use the Klippo extension).
 ```
