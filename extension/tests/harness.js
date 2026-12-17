@@ -58,7 +58,8 @@ function loadBackground(options = {}) {
     fetch: options.fetch || (async () => Promise.reject(new Error("no network in the tests"))),
     navigator: { userAgent: "klippo-test" },
   });
-  const file = options.file || path.join(EXTENSION, "chromium", "background.js");
+  // KLIPPO_BACKGROUND=<file> runs the tests on another copy (for example an older version).
+  const file = options.file || process.env.KLIPPO_BACKGROUND || path.join(EXTENSION, "chromium", "background.js");
   // The service worker loads media_head.js with importScripts.
   context.importScripts = (...names) => {
     for (const name of names) {

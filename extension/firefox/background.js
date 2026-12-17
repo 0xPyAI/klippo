@@ -74,20 +74,30 @@ function sendToHost(message) {
 /** Options > General of Klippo: special keys and context menu items. */
 const hostConfig = { keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, at: 0 };
 
-async function loadConfig(force) {
-  if (!force && Date.now() - hostConfig.at < 60000) return;
+let configLoading = null;
+/** Reads the settings from Klippo (at most once a minute). A caller during a read gets that read's answer. */
+function loadConfig(force) {
+  if (configLoading) return configLoading;
+  if (!force && Date.now() - hostConfig.at < 60000) return Promise.resolve();
   hostConfig.at = Date.now();
-  try {
-    const r = await sendToHost({ action: "config" });
-    if (!r || r.status !== "ok") return;
-    hostConfig.keys = r.keys || null;
-    hostConfig.panel = r.panel || null;
-    hostConfig.captureFetched = r.capture_fetched === true;
-    if (r.menu && JSON.stringify(r.menu) !== JSON.stringify(hostConfig.menu)) {
-      hostConfig.menu = r.menu;
-      buildMenus();
-    }
-  } catch (e) {}
+  const job = (async () => {
+    try {
+      const r = await sendToHost({ action: "config" });
+      if (!r || r.status !== "ok") return;
+      hostConfig.keys = r.keys || null;
+      hostConfig.panel = r.panel || null;
+      hostConfig.captureFetched = r.capture_fetched === true;
+      if (r.menu && JSON.stringify(r.menu) !== JSON.stringify(hostConfig.menu)) {
+        hostConfig.menu = r.menu;
+        buildMenus();
+      }
+    } catch (e) {}
+  })();
+  configLoading = job;
+  job.finally(() => {
+    if (configLoading === job) configLoading = null;
+  });
+  return job;
 }
 
 /** The last link clicked in a page, with the keys held (content.js reports it). */
@@ -596,7 +606,8 @@ async function inspectPlaylist(tabId, key) {
   done.add(key);
   let text;
   try {
-    const resp = await fetch(key, { credentials: "include" });
+    // A private window's playlist must not get the cookies of the normal windows.
+    const resp = await fetch(key, { credentials: (await isIncognitoTab(tabId)) ? "omit" : "include" });
     if (!resp.ok) return;
     text = (await resp.text()).replace(/^﻿/, "");
   } catch (e) {
@@ -754,7 +765,7 @@ async function inspectManifest(tabId, key) {
   done.add(key);
   let text;
   try {
-    const resp = await fetch(key, { credentials: "include" });
+    const resp = await fetch(key, { credentials: (await isIncognitoTab(tabId)) ? "omit" : "include" });
     if (!resp.ok) return;
     text = await resp.text();
   } catch (e) {
@@ -1502,7 +1513,7 @@ async function downloadMedia(tabId, key, frameUrl) {
       force: true,
       url: item.url,
       referer: item.referer || frameUrl || (tab && tab.url) || "",
-      cookies: await cookieHeader(item.url),
+      cookies: await cookieHeader(item.url, tab ? !!tab.incognito : await isIncognitoTab(tabId)),
       user_agent: navigator.userAgent,
       filename,
       file_size: item.size || null,
@@ -1742,7 +1753,7 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
       force: true,
       url,
       referer: info.frameUrl || info.pageUrl || (tab && tab.url) || "",
-      cookies: await cookieHeader(url),
+      cookies: await cookieHeader(url, !!(tab && tab.incognito)),
       user_agent: navigator.userAgent,
       media_type: extOf(url) === "m3u8" ? "hls" : "",
     });
