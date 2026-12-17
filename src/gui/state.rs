@@ -369,6 +369,12 @@ pub struct DownloadItem {
     /// The server's size, date and ETag at the last download (for synchronization queues).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version: Option<crate::gui::sync::ServerVersion>,
+    /// The subtitles chosen in "Download File Info" (None: the settings decide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitles: Option<Vec<crate::core::tracks::Track>>,
+    /// The master playlist of an HLS quality from the browser (its languages and subtitles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_url: Option<String>,
 }
 
 impl DownloadItem {
@@ -830,6 +836,12 @@ pub struct AppSettings {
     pub keep_awake: bool,
     /// Options > Downloads: save MPEG-TS video streams (H.264 and AAC) as MP4.
     pub ts_to_mp4: bool,
+    /// Options > Downloads: audio languages to choose first ("en, ta"; empty: the stream's default).
+    pub audio_languages: String,
+    /// Options > Downloads: save the subtitles of video streams as SRT files.
+    pub subtitles_enabled: bool,
+    /// Options > Downloads: the subtitle languages (empty: all).
+    pub subtitle_languages: String,
 }
 
 impl Default for AppSettings {
@@ -988,6 +1000,9 @@ impl Default for AppSettings {
             speed_rules: Vec::new(),
             keep_awake: true,
             ts_to_mp4: true,
+            audio_languages: String::new(),
+            subtitles_enabled: false,
+            subtitle_languages: String::new(),
         }
     }
 }
@@ -1418,6 +1433,14 @@ pub struct AddDialog {
     /// A form download from the browser: POST body (base64) and Content-Type.
     pub post_data: Option<String>,
     pub post_type: Option<String>,
+    /// The master playlist of the HLS quality that the browser sent.
+    pub master_url: Option<String>,
+    /// The stream's audio languages and subtitles.
+    pub tracks: crate::gui::streams::TracksState,
+    /// The chosen audio track (an index into the stream's audio list).
+    pub audio_choice: usize,
+    /// The chosen subtitles (one flag for each subtitle track).
+    pub subtitle_choice: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1626,6 +1649,10 @@ pub struct NewDownload {
     /// A form download: POST body (base64) and Content-Type.
     pub post_data: Option<String>,
     pub post_type: Option<String>,
+    /// The subtitles chosen in the dialog (None: the settings decide).
+    pub subtitles: Option<Vec<crate::core::tracks::Track>>,
+    /// The master playlist of an HLS quality from the browser.
+    pub master_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2092,7 +2119,10 @@ impl KlippoApp {
             self.add.kind = DownloadKind::Youtube;
             self.add.category = if spec.video.is_some() { Category::Video } else { Category::Music };
             self.update_add_dir_for_category();
-            self.add.youtube = Some(spec.clone());
+            let mut spec = spec.clone();
+            self.settings.prefer_youtube_audio(&mut spec);
+            self.add.youtube = Some(spec);
+            self.show_youtube_tracks();
         }
         if let Some(ref audio) = msg.audio_url {
             // A video with its own audio stream is fetched like a stream and joined.
@@ -2107,6 +2137,7 @@ impl KlippoApp {
             self.add.dir = PathBuf::from(d);
             self.add.dir_edited = true;
         }
+        self.add.master_url = msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://"));
         self.add.from_browser = msg.from_browser;
         self.add.browser_proxy = msg.browser_proxy.clone();
         self.add.post_data = msg.post_data.clone();
@@ -2143,6 +2174,8 @@ impl KlippoApp {
         self.add.audio_url = None;
         self.add.post_data = None;
         self.add.post_type = None;
+        self.add.master_url = None;
+        self.add.tracks = crate::gui::streams::TracksState::Idle;
         self.add.probe = ProbeState::Idle;
         self.add.url_changed_at = Some(Instant::now());
     }
@@ -2191,7 +2224,7 @@ impl KlippoApp {
         self.request_options_for(url, Some(item))
     }
 
-    fn request_options_for(&self, url: &str, item: Option<&DownloadItem>) -> RequestOptions {
+    pub(crate) fn request_options_for(&self, url: &str, item: Option<&DownloadItem>) -> RequestOptions {
         // After an error, a download from the browser may retry through the browser's proxy.
         let proxy = match item.filter(|i| i.via_browser_proxy).and_then(|i| i.browser_proxy.clone()) {
             Some(p) => Some(ProxyConfig { http: Some(p.clone()), https: Some(p), ..Default::default() }),
@@ -2318,7 +2351,7 @@ impl KlippoApp {
         if filename.is_empty() {
             filename = "download".to_string();
         }
-        NewDownload {
+        let mut new = NewDownload {
             url: self.add.url.trim().to_string(),
             filename,
             // Let the server name the file if neither the user nor a probe did.
@@ -2340,7 +2373,12 @@ impl KlippoApp {
             browser_proxy: self.add.browser_proxy.clone(),
             post_data: self.add.post_data.clone(),
             post_type: self.add.post_type.clone(),
-        }
+            subtitles: None,
+            master_url: self.add.master_url.clone(),
+        };
+        // The audio language and subtitles chosen in the dialog.
+        self.apply_track_choices(&mut new);
+        new
     }
 
     pub fn submit_add_dialog(&mut self, mode: StartMode) {
@@ -2485,6 +2523,8 @@ impl KlippoApp {
             hash_algo: HashAlgo::default(),
             verified: None,
             server_version: None,
+            subtitles: new.subtitles,
+            master_url: new.master_url,
         };
 
         self.downloads.push(item);
@@ -2576,14 +2616,19 @@ impl KlippoApp {
             _ => Category::from_filename(&filename),
         };
         let filename = if kind == DownloadKind::Hls { hls_filename(&filename) } else { filename };
+        let youtube = msg.youtube.clone().map(|mut spec| {
+            self.settings.prefer_youtube_audio(&mut spec);
+            spec
+        });
         let new = NewDownload {
-            total_size: msg.youtube.as_ref().and_then(YoutubeSpec::total_size),
-            resumable: msg.youtube.is_some(),
-            youtube: msg.youtube.clone(),
+            total_size: youtube.as_ref().and_then(YoutubeSpec::total_size),
+            resumable: youtube.is_some(),
+            youtube,
             audio_url: msg.audio_url.clone(),
             browser_proxy: msg.browser_proxy.clone(),
             post_data: msg.post_data.clone(),
             post_type: msg.post_type.clone(),
+            master_url: msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://")),
             filename_auto: msg.filename.is_none(),
             dir: msg.dir.clone().map(PathBuf::from).unwrap_or_else(|| self.settings.category_dir(category)),
             url,
@@ -2639,6 +2684,10 @@ impl KlippoApp {
             audio_url: item.audio_url.clone(),
             ftp,
             ts_to_mp4: self.settings.ts_to_mp4,
+            audio_langs: self.settings.audio_langs(),
+            subtitle_langs: self.settings.subtitle_langs(),
+            subtitles: item.subtitles.clone(),
+            master_url: item.master_url.clone(),
         }
     }
 
@@ -2954,6 +3003,14 @@ impl KlippoApp {
                     }
                 }
                 GuiEvent::ProbeResult { probe_id, result } => self.apply_probe_result(probe_id, result),
+                GuiEvent::Tracks { probe_id, result } => self.apply_tracks_result(probe_id, result),
+                GuiEvent::Note { id, text } => {
+                    // A problem that did not stop the download (a subtitle file): shown with the finished file.
+                    if let Some(item) = self.item_mut(id) {
+                        item.error_message = Some(text.clone());
+                    }
+                    self.set_status(text);
+                }
                 GuiEvent::Version { id, version } => {
                     if let Some(item) = self.item_mut(id) {
                         item.server_version = Some(version);

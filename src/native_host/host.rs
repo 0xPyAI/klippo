@@ -61,6 +61,8 @@ pub struct ExtensionRequest {
     pub post_type: Option<String>,
     /// "adopt": the file the browser saved itself (a blob: or data: download).
     pub path: Option<String>,
+    /// The master playlist of an HLS quality (its audio languages and subtitles).
+    pub master_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +190,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 browser_proxy: req.browser_proxy.filter(|p| ["http://", "https://", "socks5://", "socks5h://", "socks4://"].iter().any(|s| p.starts_with(s))),
                 post_data: req.post_data.filter(|d| !d.is_empty()),
                 post_type: req.post_type,
+                master_url: req.master_url.filter(|m| m.starts_with("http://") || m.starts_with("https://")),
                 ..Default::default()
             };
             if deliver_or_launch(&msg) {

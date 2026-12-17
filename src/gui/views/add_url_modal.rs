@@ -9,6 +9,7 @@ use super::classic_ui::{button, check_group, name_combo, note, right_buttons};
 use super::{dialog_window, fixed_width};
 use crate::gui::icons::{self, SmallIcon};
 use crate::gui::state::{format_bytes, AddStep, Category, DownloadKind, DuplicateAction, KlippoApp, ProbeState, StartMode};
+use crate::gui::streams::TracksState;
 
 pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
     if !app.add.open {
@@ -162,6 +163,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 ui.add_sized([label_w, 20.0], egui::Label::new("Description"));
                 fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.add.description).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
             });
+            tracks_rows(app, ui, label_w);
 
             notes(app, ui);
 
@@ -223,6 +225,51 @@ fn set_save_as(app: &mut KlippoApp, path: PathBuf) {
     }
 }
 
+/// The audio language and the subtitles of a video stream.
+fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
+    let found = match &app.add.tracks {
+        TracksState::Done(found) => found.clone(),
+        TracksState::Pending { .. } => {
+            note(ui, "Reading the audio languages and subtitles of the stream...");
+            return;
+        }
+        _ => return,
+    };
+    if found.audio.len() > 1 {
+        ui.horizontal(|ui| {
+            ui.add_sized([label_w, 20.0], egui::Label::new("Audio"));
+            let label = |t: &crate::core::tracks::Track| if t.default { format!("{} (default)", t.label()) } else { t.label() };
+            let current = found.audio.get(app.add.audio_choice).map(label).unwrap_or_default();
+            let combo = egui::ComboBox::from_id_salt("dfi_audio").width(300.0).selected_text(&current).show_ui(ui, |ui| {
+                for (i, t) in found.audio.iter().enumerate() {
+                    ui.selectable_value(&mut app.add.audio_choice, i, label(t));
+                }
+            });
+            name_combo(&combo, "Audio language", &current);
+        });
+    }
+    if !found.subtitles.is_empty() {
+        app.add.subtitle_choice.resize(found.subtitles.len(), false);
+        ui.horizontal(|ui| {
+            ui.add_sized([label_w, 20.0], egui::Label::new("Subtitles"));
+            let chosen: Vec<String> = found.subtitles.iter().zip(&app.add.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.label()).collect();
+            let summary = if chosen.is_empty() { "None".to_string() } else { chosen.join(", ") };
+            let combo = egui::ComboBox::from_id_salt("dfi_subtitles")
+                .width(300.0)
+                .selected_text(&summary)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    for (t, on) in found.subtitles.iter().zip(app.add.subtitle_choice.iter_mut()) {
+                        ui.checkbox(on, t.label());
+                    }
+                });
+            name_combo(&combo, "Subtitles", &summary);
+        })
+        .response
+        .on_hover_text("Each chosen language is saved as an SRT file next to the video.");
+    }
+}
+
 /// Server problems, stream kinds and duplicates, under the fields.
 fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
     if let ProbeState::Failed { error, .. } = &app.add.probe {
@@ -232,6 +279,9 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
         note(ui, "Video with a separate audio stream: both are downloaded and joined into one file.");
     } else if app.add.kind == DownloadKind::Hls && app.add.youtube.is_none() {
         note(ui, "Video stream: the parts are downloaded and joined into one file.");
+    }
+    if app.add.youtube.as_ref().is_some_and(|y| y.captions_need_player && y.captions.is_empty()) {
+        note(ui, "This video has subtitles. To get them, turn on subtitles (CC) in the YouTube player, then choose the quality again.");
     }
     if let Some(ref yt) = app.add.youtube {
         let what = if yt.live {

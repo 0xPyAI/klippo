@@ -16,6 +16,7 @@ use url::Url;
 use super::dash;
 use super::engine::{wait_for_true, DownloadStopped};
 use super::http::{self, RequestOptions};
+use super::tracks::{self, StreamTracks, Track};
 use super::{mkvmux, mp4mux};
 
 /// The error for a live stream: Klippo downloads finished videos only.
@@ -158,6 +159,16 @@ pub struct HLSGrabber {
     m3u8_url: String,
     audio_url: Option<String>,
     ts_to_mp4: bool,
+    /// Audio languages in order of choice (empty: the stream's default).
+    audio_langs: Vec<String>,
+    /// Subtitles by language when none were chosen (None: no subtitles; empty: all).
+    subtitle_langs: Option<Vec<String>>,
+    /// The subtitles chosen in the dialog (None: by `subtitle_langs`).
+    subtitles: Option<Vec<Track>>,
+    /// The master playlist of the quality in `m3u8_url` (the browser sends it).
+    master_url: Option<String>,
+    /// Problems that did not stop the download (a subtitle file that failed).
+    notes: std::sync::Mutex<Vec<String>>,
     output_path: PathBuf,
     connections: usize,
     temp_dir: PathBuf,
@@ -177,6 +188,11 @@ impl HLSGrabber {
             m3u8_url: m3u8_url.to_string(),
             audio_url: None,
             ts_to_mp4: true,
+            audio_langs: Vec::new(),
+            subtitle_langs: None,
+            subtitles: None,
+            master_url: None,
+            notes: std::sync::Mutex::new(Vec::new()),
             temp_dir: Self::temp_dir_for(&out),
             output_path: out,
             connections: connections.clamp(1, 16),
@@ -206,6 +222,30 @@ impl HLSGrabber {
         self.ts_to_mp4 = on;
     }
 
+    /// The audio languages to choose first, and the subtitle languages to
+    /// download (None: no subtitles; an empty list: all of them).
+    pub fn set_languages(&mut self, audio: Vec<String>, subtitles: Option<Vec<String>>) {
+        self.audio_langs = audio;
+        self.subtitle_langs = subtitles;
+    }
+
+    /// The subtitles chosen by the user. Some (also an empty list) means the
+    /// user chose the audio and subtitles: `set_languages` does not change them.
+    pub fn set_subtitles(&mut self, subtitles: Option<Vec<Track>>) {
+        self.subtitles = subtitles;
+    }
+
+    /// The master playlist of a quality playlist: its audio languages and
+    /// subtitles are used when the user did not choose them.
+    pub fn set_master_url(&mut self, url: Option<String>) {
+        self.master_url = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    }
+
+    /// Problems that did not stop the download (a subtitle file that failed).
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn progress(&self) -> Arc<HlsProgress> {
         self.progress.clone()
     }
@@ -230,72 +270,127 @@ impl HLSGrabber {
     }
 
     /// A playlist's segments, or one "segment" for a plain media file. A master
-    /// playlist resolves to its best variant and that variant's audio stream;
-    /// a DASH manifest to its best MP4 video (or the height in `#height=720`)
-    /// and its audio.
-    async fn resolve_source(&self, client: &Client, url: &str) -> Result<(MediaPlaylist, Option<AudioSource>), BoxError> {
+    /// playlist resolves to its best variant and that variant's audio stream
+    /// (in the first language of `audio_langs` that it has); a DASH manifest
+    /// to its best MP4 video (or the height in `#height=720`) and its audio
+    /// (`#audio=es` chooses the language). The tracks are the stream's audio
+    /// and subtitle choices.
+    async fn resolve_source(&self, client: &Client, url: &str) -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
         let mut url = url.to_string();
         let mut audio = None;
+        let mut found = StreamTracks::default();
         // Master playlists can nest; three levels is plenty.
         for _ in 0..3 {
-            let Some(text) = self.fetch_if_playlist(client, &url).await? else {
-                return Ok((MediaPlaylist { segments: vec![HlsSegment { url, byte_range: None, key: None }], ..Default::default() }, audio));
+            let Some(text) = fetch_if_playlist(&self.request, client, &url).await? else {
+                return Ok((MediaPlaylist { segments: vec![HlsSegment { url, byte_range: None, key: None }], ..Default::default() }, audio, found));
             };
             let parsed = Url::parse(&url)?;
             if dash::looks_like_mpd(&text) {
-                let height = parsed.fragment().and_then(|f| f.strip_prefix("height=")).and_then(|h| h.parse().ok());
+                let (height, audio_choice) = dash::fragment_choice(&parsed);
+                let langs: Vec<String> = audio_choice.into_iter().chain(self.audio_langs.iter().cloned()).collect();
                 let mpd = dash::parse(&text, &parsed)?;
-                let (video, audio_rep) = mpd.choose(height)?;
+                let (video, audio_rep) = mpd.choose(height, &langs)?;
                 let audio = audio_rep.map(|a| mpd.playlist(a)).transpose()?.map(AudioSource::Segments);
-                return Ok((mpd.playlist(video)?, audio));
+                return Ok((mpd.playlist(video)?, audio, mpd.tracks(height)));
             }
-            match parse_playlist(&text, &parsed)? {
-                Playlist::Master { video, audio: a } => {
+            match parse_playlist_with(&text, &parsed, &self.audio_langs, None)? {
+                Playlist::Master { video, audio: a, tracks } => {
                     url = video;
                     audio = audio.or(a.map(AudioSource::Url));
+                    if found == StreamTracks::default() {
+                        found = tracks;
+                    }
                 }
-                Playlist::Media(media) => return Ok((media, audio)),
+                Playlist::Media(media) => return Ok((media, audio, found)),
             }
         }
         Err("Too many nested master playlists".into())
     }
+}
 
-    /// The text of `url` when it is an M3U8 playlist or a DASH manifest; None for media data.
-    async fn fetch_if_playlist(&self, client: &Client, url: &str) -> Result<Option<String>, BoxError> {
-        let resp = self.request.get(client, url).send().await.map_err(|e| http::describe_error(&e))?;
-        if !resp.status().is_success() {
-            return Err(format!("Request failed: HTTP {}", resp.status().as_u16()).into());
-        }
-        let mut stream = resp.bytes_stream();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            body.extend_from_slice(&chunk.map_err(|e| http::describe_error(&e))?);
-            let head = String::from_utf8_lossy(&body[..body.len().min(64)]).trim_start_matches('\u{feff}').trim_start().to_string();
-            if head.len() >= 7 && !head.starts_with("#EXTM3U") && !head.starts_with('<') {
-                return Ok(None); // media data: the parts loop downloads it
-            }
-            if body.len() > 16 * 1024 * 1024 {
-                return Err("The playlist is too large".into());
+/// The audio and subtitle choices of a stream, for the download dialog. With
+/// `master_url` (the master playlist of a variant that the browser chose),
+/// they are the variant's own; else the stream at `url` (a master playlist or
+/// a DASH manifest) gives them. A plain media playlist has none.
+pub async fn stream_tracks(url: &str, master_url: Option<&str>, request: &RequestOptions) -> Result<StreamTracks, BoxError> {
+    let client = request.build_client()?;
+    if let Some(master) = master_url.filter(|m| !m.is_empty() && *m != url) {
+        if let Some(text) = fetch_if_playlist(request, &client, master).await? {
+            if let Ok(Playlist::Master { tracks, .. }) = parse_playlist_with(&text, &Url::parse(master)?, &[], Some(url)) {
+                return Ok(tracks);
             }
         }
-        let text = String::from_utf8_lossy(&body).into_owned();
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        Ok((trimmed.starts_with("#EXTM3U") || dash::looks_like_mpd(trimmed)).then_some(text))
     }
+    let Some(text) = fetch_if_playlist(request, &client, url).await? else { return Ok(StreamTracks::default()) };
+    let parsed = Url::parse(url)?;
+    if dash::looks_like_mpd(&text) {
+        let (height, _) = dash::fragment_choice(&parsed);
+        return Ok(dash::parse(&text, &parsed)?.tracks(height));
+    }
+    Ok(match parse_playlist_with(&text, &parsed, &[], None)? {
+        Playlist::Master { tracks, .. } => tracks,
+        Playlist::Media(_) => StreamTracks::default(),
+    })
+}
 
+/// The text of `url` when it is an M3U8 playlist or a DASH manifest; None for media data.
+async fn fetch_if_playlist(request: &RequestOptions, client: &Client, url: &str) -> Result<Option<String>, BoxError> {
+    let resp = request.get(client, url).send().await.map_err(|e| http::describe_error(&e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Request failed: HTTP {}", resp.status().as_u16()).into());
+    }
+    let mut stream = resp.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        body.extend_from_slice(&chunk.map_err(|e| http::describe_error(&e))?);
+        let head = String::from_utf8_lossy(&body[..body.len().min(64)]).trim_start_matches('\u{feff}').trim_start().to_string();
+        if head.len() >= 7 && !head.starts_with("#EXTM3U") && !head.starts_with('<') {
+            return Ok(None); // media data: the parts loop downloads it
+        }
+        if body.len() > 16 * 1024 * 1024 {
+            return Err("The playlist is too large".into());
+        }
+    }
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    Ok((trimmed.starts_with("#EXTM3U") || dash::looks_like_mpd(trimmed)).then_some(text))
+}
+
+impl HLSGrabber {
     /// Downloads every part and joins them; returns the file written (its
-    /// extension follows the content: `.mp4` for MP4 streams).
+    /// extension follows the content: `.mp4` for MP4 streams). The chosen
+    /// subtitles are saved next to it as SRT files.
     pub async fn run(&self) -> Result<PathBuf, BoxError> {
         let mut cancel_rx = self.cancel_rx.clone();
         let client = self.request.build_client()?;
-        let (video, master_audio) = tokio::select! {
+        let (video, master_audio, found) = tokio::select! {
             p = self.resolve_source(&client, &self.m3u8_url) => p?,
             _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
         };
         if video.segments.is_empty() {
             return Err("No media segments found in M3U8 playlist.".into());
         }
-        let audio = match self.audio_url.clone().map(AudioSource::Url).or(master_audio) {
+        // A quality playlist from the browser: its master playlist has the
+        // languages and subtitles. The settings choose when the user did not.
+        let mut found = found;
+        let mut audio_url = self.audio_url.clone();
+        let wanted = self.subtitle_langs.is_some() || !self.audio_langs.is_empty();
+        if let Some(master) = self.master_url.as_deref().filter(|_| wanted && self.subtitles.is_none() && found == StreamTracks::default()) {
+            let read = tokio::select! {
+                t = stream_tracks(&self.m3u8_url, Some(master), &self.request) => t,
+                _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
+            };
+            match read {
+                Ok(t) => found = t,
+                Err(e) if self.subtitle_langs.is_some() => self.note(format!("Subtitles not saved: the master playlist could not be read ({})", e)),
+                Err(_) => {}
+            }
+            let preferred = tracks::choose_audio(&found.audio, &self.audio_langs).filter(|t| self.audio_langs.iter().any(|w| tracks::fits(t, w)));
+            if let Some(track) = preferred.filter(|_| found.audio.len() > 1) {
+                audio_url = Some(track.url.clone());
+            }
+        }
+        let audio = match audio_url.map(AudioSource::Url).or(master_audio) {
             Some(AudioSource::Url(url)) => Some(tokio::select! {
                 p = self.resolve_source(&client, &url) => p?.0,
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
@@ -400,7 +495,20 @@ impl HLSGrabber {
         }
 
         let count = |s: Stream| parts.iter().filter(|(p, ..)| *p == s).count();
-        self.assemble(count(Stream::Video), count(Stream::Audio)).await
+        let (path, start) = self.assemble(count(Stream::Video), count(Stream::Audio)).await?;
+        let chosen = match (&self.subtitles, &self.subtitle_langs) {
+            (Some(list), _) => list.clone(),
+            (None, Some(langs)) => tracks::choose_subtitles(&found.subtitles, langs),
+            (None, None) => Vec::new(),
+        };
+        for note in tracks::save_subtitles(&self.request, &chosen, &path, start).await {
+            self.note(note);
+        }
+        Ok(path)
+    }
+
+    fn note(&self, text: String) {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).push(text);
     }
 
     /// Fetches the AES-128 keys of `segments` that are not loaded yet.
@@ -426,8 +534,9 @@ impl HLSGrabber {
         Ok(())
     }
 
-    /// Joins the downloaded parts into the output file.
-    async fn assemble(&self, video_parts: usize, audio_parts: usize) -> Result<PathBuf, BoxError> {
+    /// Joins the downloaded parts into the output file. Also returns the
+    /// stream's first time (seconds), where the file starts: subtitles count from it.
+    async fn assemble(&self, video_parts: usize, audio_parts: usize) -> Result<(PathBuf, f64), BoxError> {
         if let Some(parent) = self.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -441,6 +550,7 @@ impl HLSGrabber {
             self.concat(Stream::Audio, audio_parts, &audio_file)?;
         }
 
+        let mut start = 0.0;
         let final_path = if mkvmux::looks_like_webm(&video_file) {
             let mut inputs = vec![video_file.clone()];
             if has_audio {
@@ -463,6 +573,7 @@ impl HLSGrabber {
             fs::rename(&target, &out).or_else(|_| fs::copy(&target, &out).map(|_| ()))?;
             out
         } else if mp4mux::looks_like_mp4(&video_file) {
+            start = mp4mux::start_seconds(&video_file).unwrap_or(0.0);
             let out = free_path(&with_extension(&self.output_path, "mp4"), &self.output_path);
             let mut inputs = vec![video_file.clone()];
             if has_audio {
@@ -493,6 +604,7 @@ impl HLSGrabber {
             } else {
                 video_file.clone()
             };
+            start = super::ts2mp4::start_seconds(&ts_file).unwrap_or(0.0);
             let converted = if self.ts_to_mp4 { self.ts_as_mp4(&ts_file).await } else { None };
             match converted {
                 Some(out) => out,
@@ -506,7 +618,7 @@ impl HLSGrabber {
         };
 
         let _ = fs::remove_dir_all(&self.temp_dir);
-        Ok(final_path)
+        Ok((final_path, start))
     }
 
     /// Saves the TS stream as MP4 (M4A without video). None when the stream
@@ -631,10 +743,19 @@ async fn fetch_part(
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-enum Playlist {
-    /// The highest-bandwidth variant and its separate audio stream, if any.
-    Master { video: String, audio: Option<String> },
+pub(crate) enum Playlist {
+    /// The chosen variant (the highest bandwidth), its separate audio stream,
+    /// if any, and the variant's audio and subtitle choices.
+    Master { video: String, audio: Option<String>, tracks: StreamTracks },
     Media(MediaPlaylist),
+}
+
+/// A media playlist (a master playlist is an error here).
+pub(crate) fn media_playlist(text: &str, base: &Url) -> Result<MediaPlaylist, BoxError> {
+    match parse_playlist(text, base)? {
+        Playlist::Media(media) => Ok(media),
+        Playlist::Master { .. } => Err("a master playlist where a media playlist was expected".into()),
+    }
 }
 
 fn attr_value(attrs: &str, key: &str) -> Option<String> {
@@ -668,17 +789,27 @@ fn parse_byte_range(spec: &str, next_offset: u64) -> Option<(u64, u64)> {
 }
 
 fn parse_playlist(text: &str, base: &Url) -> Result<Playlist, BoxError> {
+    parse_playlist_with(text, base, &[], None)
+}
+
+/// One `#EXT-X-STREAM-INF` entry: (AAC or unknown audio, bandwidth), address, audio group, subtitle group.
+type Variant = ((bool, u64), String, Option<String>, Option<String>);
+/// A variant whose address is on the next line: (rank, audio group, subtitle group).
+type VariantInfo = ((bool, u64), Option<String>, Option<String>);
+
+/// Parses a playlist. For a master playlist, `variant` names the variant to
+/// take (else the best one), and `audio_langs` the audio languages to choose first.
+fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: Option<&str>) -> Result<Playlist, BoxError> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
     match lines.peek() {
         Some(first) if first.trim_start_matches('\u{feff}').starts_with("#EXTM3U") => {}
         _ => return Err("The address is not an M3U8 playlist".into()),
     }
 
-    // ((AAC or unknown audio, bandwidth), url, audio group)
-    let mut best_variant: Option<((bool, u64), String, Option<String>)> = None;
-    let mut pending_variant: Option<((bool, u64), Option<String>)> = None;
-    // Audio renditions with their own playlist: (group, url, default).
-    let mut audio_renditions: Vec<(String, String, bool)> = Vec::new();
+    let mut variants: Vec<Variant> = Vec::new();
+    let mut pending_variant: Option<VariantInfo> = None;
+    // Renditions with their own playlist: (audio, group, track).
+    let mut renditions: Vec<(bool, String, Track)> = Vec::new();
     let mut media = MediaPlaylist::default();
     let mut pending_range: Option<String> = None;
     let mut next_offset = 0u64;
@@ -703,12 +834,20 @@ fn parse_playlist(text: &str, base: &Url) -> Result<Playlist, BoxError> {
             // AAC audio joins into MP4 and TS alike; AC-3/E-AC-3 variants come second.
             let codecs = attr_value(attrs, "CODECS").unwrap_or_default().to_ascii_lowercase();
             let aac = !(codecs.contains("ac-3") || codecs.contains("ec-3")) || codecs.contains("mp4a");
-            pending_variant = Some(((aac, bandwidth), attr_value(attrs, "AUDIO")));
+            pending_variant = Some(((aac, bandwidth), attr_value(attrs, "AUDIO"), attr_value(attrs, "SUBTITLES")));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
-            let is_audio = attr_value(attrs, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO"));
-            if let (true, Some(uri)) = (is_audio, attr_value(attrs, "URI")) {
-                let default = attr_value(attrs, "DEFAULT").is_some_and(|d| d.eq_ignore_ascii_case("YES"));
-                audio_renditions.push((attr_value(attrs, "GROUP-ID").unwrap_or_default(), base.join(&uri)?.to_string(), default));
+            let kind = attr_value(attrs, "TYPE").unwrap_or_default().to_ascii_uppercase();
+            if let (true, Some(uri)) = (kind == "AUDIO" || kind == "SUBTITLES", attr_value(attrs, "URI")) {
+                let yes = |key: &str| attr_value(attrs, key).is_some_and(|d| d.eq_ignore_ascii_case("YES"));
+                let track = Track {
+                    name: attr_value(attrs, "NAME").unwrap_or_default(),
+                    lang: attr_value(attrs, "LANGUAGE").unwrap_or_default(),
+                    url: base.join(&uri)?.to_string(),
+                    default: yes("DEFAULT"),
+                    forced: yes("FORCED"),
+                    auto: false,
+                };
+                renditions.push((kind == "AUDIO", attr_value(attrs, "GROUP-ID").unwrap_or_default(), track));
             }
         } else if let Some(n) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             sequence = n.trim().parse().unwrap_or(0);
@@ -735,11 +874,8 @@ fn parse_playlist(text: &str, base: &Url) -> Result<Playlist, BoxError> {
             pending_range = Some(spec.to_string());
         } else if line.starts_with('#') {
             continue;
-        } else if let Some((rank, group)) = pending_variant.take() {
-            let url = base.join(line)?.to_string();
-            if best_variant.as_ref().is_none_or(|(r, ..)| rank > *r) {
-                best_variant = Some((rank, url, group));
-            }
+        } else if let Some((rank, audio_group, subtitle_group)) = pending_variant.take() {
+            variants.push((rank, base.join(line)?.to_string(), audio_group, subtitle_group));
         } else {
             let url = base.join(line)?.to_string();
             let byte_range = pending_range.take().and_then(|r| parse_byte_range(&r, next_offset));
@@ -752,14 +888,28 @@ fn parse_playlist(text: &str, base: &Url) -> Result<Playlist, BoxError> {
     }
 
     media.live = !ended;
-    match best_variant {
-        Some((_, video, group)) => {
-            let in_group: Vec<&(String, String, bool)> = audio_renditions.iter().filter(|r| Some(&r.0) == group.as_ref()).collect();
-            let audio = in_group.iter().find(|r| r.2).or(in_group.first()).map(|r| r.1.clone());
-            Ok(Playlist::Master { video, audio })
-        }
-        None => Ok(Playlist::Media(media)),
+    if variants.is_empty() {
+        return Ok(Playlist::Media(media));
     }
+    // The variant asked for (the same address, or the same without the query), else the best.
+    let plain = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_string();
+    let chosen = variant
+        .and_then(|want| variants.iter().find(|v| v.1 == want).or_else(|| variants.iter().find(|v| plain(&v.1) == plain(want))))
+        .or_else(|| variants.iter().fold(None, |best: Option<&Variant>, v| if best.is_none_or(|b| v.0 > b.0) { Some(v) } else { best }))
+        .ok_or("The master playlist has no variant")?;
+    let in_group = |audio: bool, group: &Option<String>| -> Vec<Track> {
+        let mut out: Vec<Track> = Vec::new();
+        for (is_audio, g, track) in &renditions {
+            // One entry per address: the same rendition can be named twice.
+            if *is_audio == audio && Some(g) == group.as_ref() && !out.iter().any(|t| t.url == track.url) {
+                out.push(track.clone());
+            }
+        }
+        out
+    };
+    let tracks = StreamTracks { audio: in_group(true, &chosen.2), subtitles: in_group(false, &chosen.3) };
+    let audio = tracks::choose_audio(&tracks.audio, audio_langs).map(|t| t.url.clone());
+    Ok(Playlist::Master { video: chosen.1.clone(), audio, tracks })
 }
 
 #[cfg(test)]
@@ -767,11 +917,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn master_playlist_tracks_and_languages() {
+        let base = Url::parse("https://cdn.example.com/show/master.m3u8").unwrap();
+        let text = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/en.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Español\",LANGUAGE=\"es\",URI=\"audio/es.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"ac3\",NAME=\"English 5.1\",LANGUAGE=\"en\",URI=\"audio/en-ac3.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=NO,URI=\"subs/en.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Français (forced)\",LANGUAGE=\"fr\",FORCED=YES,URI=\"subs/fr-forced.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"CC\",INSTREAM-ID=\"CC1\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,AUDIO=\"aac\",SUBTITLES=\"subs\",CLOSED-CAPTIONS=\"cc\"\nlow.m3u8?token=1\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO=\"aac\",SUBTITLES=\"subs\"\nhigh.m3u8?token=1\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5600000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,ac-3\",AUDIO=\"ac3\"\nhigh-ac3.m3u8\n";
+        let Playlist::Master { video, audio, tracks } = parse_playlist(text, &base).unwrap() else { panic!("a master playlist") };
+        assert_eq!(video, "https://cdn.example.com/show/high.m3u8?token=1", "AAC before a larger AC-3 copy");
+        assert_eq!(audio.as_deref(), Some("https://cdn.example.com/show/audio/en.m3u8"), "the default audio");
+        let names: Vec<&str> = tracks.audio.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["English", "Español"], "the audio of the variant's own group");
+        assert_eq!(tracks.subtitles.len(), 2);
+        assert!(tracks.subtitles[1].forced && tracks.subtitles[1].lang == "fr");
+        assert_eq!(tracks.subtitles[0].url, "https://cdn.example.com/show/subs/en.m3u8");
+
+        // The first wanted language that the stream has.
+        let langs = vec!["de".to_string(), "es".to_string()];
+        let Playlist::Master { audio, .. } = parse_playlist_with(text, &base, &langs, None).unwrap() else { panic!() };
+        assert_eq!(audio.as_deref(), Some("https://cdn.example.com/show/audio/es.m3u8"));
+
+        // The browser chose the low variant (its token can differ): its own groups.
+        let Playlist::Master { video, tracks, .. } = parse_playlist_with(text, &base, &[], Some("https://cdn.example.com/show/low.m3u8?token=2")).unwrap() else { panic!() };
+        assert_eq!(video, "https://cdn.example.com/show/low.m3u8?token=1");
+        assert_eq!(tracks.subtitles.len(), 2);
+        let Playlist::Master { tracks, .. } = parse_playlist_with(text, &base, &[], Some("https://cdn.example.com/show/high-ac3.m3u8")).unwrap() else { panic!() };
+        assert_eq!((tracks.audio.len(), tracks.subtitles.len()), (1, 0), "the AC-3 variant has its own audio and no subtitles");
+    }
+
+    #[test]
     fn master_playlist_picks_highest_bandwidth() {
         let base = Url::parse("https://cdn.example.com/live/master.m3u8").unwrap();
         let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS=\"avc1.4d401f,mp4a.40.2\"\nhigh/index.m3u8\n";
         match parse_playlist(text, &base).unwrap() {
-            Playlist::Master { video, audio } => {
+            Playlist::Master { video, audio, .. } => {
                 assert_eq!(video, "https://cdn.example.com/live/high/index.m3u8");
                 assert_eq!(audio, None);
             }
@@ -789,7 +974,7 @@ mod tests {
             #EXT-X-STREAM-INF:BANDWIDTH=1723198,RESOLUTION=720x1280,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"6\"\nCMAF_720.m3u8\n\
             #EXT-X-STREAM-INF:BANDWIDTH=111310,RESOLUTION=220x392,AUDIO=\"7\"\nCMAF_220.m3u8\n";
         match parse_playlist(text, &base).unwrap() {
-            Playlist::Master { video, audio } => {
+            Playlist::Master { video, audio, .. } => {
                 assert_eq!(video, "https://v.redd.it/abc/CMAF_720.m3u8");
                 assert_eq!(audio.as_deref(), Some("https://v.redd.it/abc/CMAF_AUDIO_128.m3u8"));
             }

@@ -69,6 +69,14 @@ struct Cli {
     #[arg(long = "keep-ts")]
     keep_ts: bool,
 
+    /// Audio languages of a stream, in order of choice ("en,ta")
+    #[arg(long = "audio-lang")]
+    audio_lang: Option<String>,
+
+    /// Save the stream's subtitles as SRT files: languages ("en,fr") or "all"
+    #[arg(long = "sub-lang")]
+    sub_lang: Option<String>,
+
     /// Download in the console instead of the window
     #[arg(long = "cli")]
     cli_mode: bool,
@@ -329,7 +337,14 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
             // Many stream servers refuse a request without the page address or the cookie.
             grabber.set_request_options(request_options(cli)?);
             grabber.set_ts_to_mp4(!cli.keep_ts);
-            return run_parts("HLS", grabber.progress(), grabber.control(), grabber.run()).await;
+            let langs = |text: &str| klippo::core::tracks::parse_languages(text);
+            let subtitles = cli.sub_lang.as_deref().map(|l| if l.trim().eq_ignore_ascii_case("all") { Vec::new() } else { langs(l) });
+            grabber.set_languages(cli.audio_lang.as_deref().map(langs).unwrap_or_default(), subtitles);
+            let result = run_parts("HLS", grabber.progress(), grabber.control(), grabber.run()).await;
+            for note in grabber.take_notes() {
+                eprintln!("{}", note);
+            }
+            return result;
         }
 
         let mut engine = DownloadEngine::new(&url, dir.as_deref(), cli.filename.as_deref(), cli.connections, limit);

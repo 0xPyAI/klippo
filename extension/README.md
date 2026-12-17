@@ -123,6 +123,14 @@ other players seek and play the sound correctly).
 - The recorded session expires after some hours. If a paused YouTube
   download fails with "session has expired", open the video page again and
   start the download from the video button.
+- Dubbed audio and subtitles: `youtube_main.js` also reads the audio tracks
+  (`audioTrack` of each format) and the caption tracks. YouTube can ask for a
+  token (`pot`) for subtitles that only the player makes; the token is bound
+  to the video. When subtitles are on in the player, `background.js` sees the
+  player's own `api/timedtext` request and keeps its token for that video.
+  Klippo then saves the chosen languages as SRT files. Without the token,
+  "Download File Info" asks you to turn on subtitles (CC) in the player and
+  choose the quality again.
 
 Limits:
 

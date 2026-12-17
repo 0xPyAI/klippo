@@ -85,8 +85,18 @@ Klippo is an independent, free project.
   copied, not encoded again: the index goes at the start of the file, B-frame
   times and the gap between audio and video are kept, and a time jump in the
   stream (`#EXT-X-DISCONTINUITY`) continues without a gap. Other codecs
-  (H.265, AC-3, MP3) stay `.ts`. Off in Options > Downloads, or `--keep-ts`
-  on the command line.
+  (H.265, AC-3, MP3) stay `.ts`. Off in Options > Downloads > Video streams,
+  or `--keep-ts` on the command line.
+- **Audio language and subtitles** (`core/tracks.rs`): "Download File Info"
+  shows the audio languages and subtitles of an HLS or DASH stream and of a
+  YouTube video (original and dubbed audio). Options > Downloads > Video
+  streams sets the audio languages to choose first ("en, ta") and the
+  subtitle languages to save. Subtitles (WebVTT, also in parts, and TTML) are
+  saved next to the video as SRT files (`Video.en.srt`), timed to the video:
+  `X-TIMESTAMP-MAP` and the start time of the stream are taken into account.
+  On the command line: `--audio-lang es --sub-lang all`. YouTube subtitles
+  need the player's token: turn on subtitles (CC) in the player first, then
+  choose the quality.
 - **Site Grabber** (`core/site_grabber.rs`, the Grabber button or Tasks > Run
   site grabber): a project template (images, audio, video, documents,
   archives, all files, or your own file types) and a start page, then how far
@@ -333,6 +343,8 @@ klippo.exe /s
 klippo.exe --cli -d "https://example.com/large.iso" -c 16 -l 2M
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
 # (saved as video.mp4 when the stream is H.264 and AAC; add --keep-ts to keep video.ts)
+klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls --audio-lang "es,en" --sub-lang all
+# (Spanish audio when the stream has it; every subtitle language as video.<language>.srt)
 
 # Extra request headers (also in window mode)
 klippo.exe --cli -d URL --referer https://example.com/ --cookie "sid=1" --user-agent "..."

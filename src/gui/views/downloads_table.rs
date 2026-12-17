@@ -241,8 +241,9 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
                         "status" => {
                             // The state is written as plain text ("Complete", "45.27%", "Error").
                             let label = ui.label(RichText::new(item.status_string()).size(theme::LIST_FONT).color(text_color));
+                            // The error of a failed file, or a note on a finished one (a subtitle file that failed).
                             if let Some(ref err) = item.error_message {
-                                if item.status == DownloadStatus::Failed {
+                                if matches!(item.status, DownloadStatus::Failed | DownloadStatus::Completed) {
                                     label.on_hover_text(err);
                                 }
                             }

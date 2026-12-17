@@ -47,6 +47,14 @@ pub struct DownloadRequest {
     pub ftp: crate::core::ftp::FtpOptions,
     /// Save MPEG-TS streams (H.264 and AAC) as MP4.
     pub ts_to_mp4: bool,
+    /// Audio languages to choose first (HLS and DASH streams).
+    pub audio_langs: Vec<String>,
+    /// Subtitle languages to save when none were chosen (None: no subtitles; empty: all).
+    pub subtitle_langs: Option<Vec<String>>,
+    /// The subtitles chosen in the dialog (None: by `subtitle_langs`).
+    pub subtitles: Option<Vec<crate::core::tracks::Track>>,
+    /// The master playlist of an HLS quality from the browser.
+    pub master_url: Option<String>,
 }
 
 /// Server facts for the "Enter new address" dialog.
@@ -97,6 +105,16 @@ pub enum GuiEvent {
         probe_id: u64,
         result: Result<Box<ProbeInfo>, String>,
     },
+    /// The audio languages and subtitles of a stream, for the dialog.
+    Tracks {
+        probe_id: u64,
+        result: Result<crate::core::tracks::StreamTracks, String>,
+    },
+    /// A problem that did not stop the download (a subtitle file that failed).
+    Note {
+        id: u64,
+        text: String,
+    },
     HashResult {
         id: u64,
         result: Result<String, String>,
@@ -111,6 +129,7 @@ enum Command {
     SetSpeedLimit { id: u64, bps: u64 },
     SetGlobalLimit { bps: u64 },
     Probe { probe_id: u64, url: String, dir: PathBuf, request: Box<RequestOptions> },
+    Tracks { probe_id: u64, url: String, master_url: Option<String>, request: Box<RequestOptions> },
     Hash { id: u64, path: PathBuf, algo: HashAlgo },
     Shutdown { done: Sender<()> },
 }
@@ -215,6 +234,11 @@ impl DownloadManagerBridge {
         let _ = self.cmd_tx.send(Command::Probe { probe_id, url, dir, request: Box::new(request) });
     }
 
+    /// Reads the audio languages and subtitles of a stream (`GuiEvent::Tracks`).
+    pub fn probe_tracks(&self, probe_id: u64, url: String, master_url: Option<String>, request: RequestOptions) {
+        let _ = self.cmd_tx.send(Command::Tracks { probe_id, url, master_url, request: Box::new(request) });
+    }
+
     pub fn compute_hash(&self, id: u64, path: PathBuf, algo: HashAlgo) {
         let _ = self.cmd_tx.send(Command::Hash { id, path, algo });
     }
@@ -289,6 +313,17 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
                 tokio::spawn(async move {
                     let result = probe(&url, &dir, *request).await.map(Box::new);
                     sink.send(GuiEvent::ProbeResult { probe_id, result });
+                });
+            }
+            Command::Tracks { probe_id, url, master_url, request } => {
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let found = crate::core::hls::stream_tracks(&url, master_url.as_deref(), &request);
+                    let result = match tokio::time::timeout(Duration::from_secs(25), found).await {
+                        Err(_) => Err("Connection timed out".to_string()),
+                        Ok(r) => r.map_err(|e| e.to_string()),
+                    };
+                    sink.send(GuiEvent::Tracks { probe_id, result });
                 });
             }
             Command::Hash { id, path, algo } => {
@@ -401,20 +436,44 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             grabber.set_request_options(req.request.clone());
             grabber.set_audio_url(req.audio_url.clone());
             grabber.set_ts_to_mp4(req.ts_to_mp4);
+            grabber.set_languages(req.audio_langs.clone(), req.subtitle_langs.clone());
+            grabber.set_subtitles(req.subtitles.clone());
+            grabber.set_master_url(req.master_url.clone());
             let control = grabber.control();
             let progress = grabber.progress();
-            let job = async move { grabber.run().await };
+            let (id, notes_sink) = (req.id, sink.clone());
+            let job = async move {
+                let result = grabber.run().await;
+                for text in grabber.take_notes() {
+                    notes_sink.send(GuiEvent::Note { id, text });
+                }
+                result
+            };
             (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
         }
         DownloadKind::Youtube => {
             if req.fresh {
                 let _ = std::fs::remove_dir_all(YoutubeGrabber::parts_dir_for(&req.save_path));
             }
-            let mut grabber = YoutubeGrabber::new(req.youtube.clone().unwrap_or_default(), &req.save_path);
+            let spec = req.youtube.clone().unwrap_or_default();
+            // The subtitles chosen in the dialog, else by the settings' languages.
+            let captions = match (&req.subtitles, &req.subtitle_langs) {
+                (Some(list), _) => list.clone(),
+                (None, Some(langs)) => crate::core::tracks::choose_subtitles(&spec.captions, langs),
+                (None, None) => Vec::new(),
+            };
+            let mut grabber = YoutubeGrabber::new(spec, &req.save_path);
             grabber.set_request_options(req.request.clone());
             let control = grabber.control();
             let progress = grabber.progress();
-            let job = async move { grabber.run().await };
+            let (id, notes_sink, request) = (req.id, sink.clone(), req.request.clone());
+            let job = async move {
+                let path = grabber.run().await?;
+                for text in crate::core::tracks::save_subtitles(&request, &captions, &path, 0.0).await {
+                    notes_sink.send(GuiEvent::Note { id, text });
+                }
+                Ok(path)
+            };
             (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
         }
         DownloadKind::Ftp => {

@@ -900,6 +900,45 @@ fn mp4a_entry(header: &AdtsHeader, esds: Vec<u8>) -> Vec<u8> {
     make_box(b"mp4a", &p)
 }
 
+/// The stream's first time on the MPEG-TS clock, in seconds: the earliest
+/// time of the first frames of its audio and video (any codec). Players and
+/// the MP4 file show this time as 0; subtitles count from it.
+pub fn start_seconds(input: &Path) -> Option<f64> {
+    let mut reader = BufReader::new(File::open(input).ok()?);
+    let (mut pmt_pid, mut pids) = (None, Vec::<u16>::new());
+    let (mut first, mut seen) = (None::<u64>, 0);
+    for _ in 0..200_000 {
+        let p = ts::read_packet(&mut reader).ok()??;
+        let pid = ts::pid_of(&p);
+        if pid == 0 {
+            if let Some(s) = ts::section(&p) {
+                pmt_pid = ts::parse_pat(s).or(pmt_pid);
+            }
+            continue;
+        }
+        if Some(pid) == pmt_pid {
+            if let Some((_, streams)) = ts::section(&p).and_then(ts::parse_pmt) {
+                // Not the metadata (ID3, SCTE-35) streams.
+                pids = streams.iter().filter(|s| !matches!(s.stream_type, 0x05 | 0x15 | 0x86)).map(|s| s.pid).collect();
+            }
+            continue;
+        }
+        if p[1] & 0x40 == 0 || !pids.contains(&pid) {
+            continue;
+        }
+        let d = ts::payload(&p);
+        if d.len() >= 14 && d[..3] == [0, 0, 1] && d[7] & 0x80 != 0 {
+            let pts = ts::read_timestamp(&d[9..14]);
+            first = Some(first.map_or(pts, |f| f.min(pts)));
+            seen += 1;
+            if seen >= 64 {
+                break;
+            }
+        }
+    }
+    first.map(|t| t as f64 / CLOCK as f64)
+}
+
 /// True when the TS has only audio (the MP4 is then an .m4a file).
 pub fn is_audio_only(input: &Path) -> io::Result<bool> {
     let mut demux = Demuxer::open(input)?;

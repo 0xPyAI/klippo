@@ -11,6 +11,7 @@
 use url::Url;
 
 use super::hls::{HlsSegment, MediaPlaylist};
+use super::tracks::{self, StreamTracks, Track};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -152,6 +153,10 @@ pub struct Representation {
     pub height: u32,
     pub codecs: String,
     pub mime: String,
+    /// The language (`lang` of the representation or its adaptation set).
+    pub lang: String,
+    /// The adaptation set's role: "main", "dub", "commentary", "description", "forced-subtitle", ...
+    pub role: String,
     base: String,
     template: Option<Template>,
     list: Option<SegList>,
@@ -164,6 +169,11 @@ impl Representation {
 
     pub fn is_audio(&self) -> bool {
         self.mime.starts_with("audio/")
+    }
+
+    /// Subtitles in one file (WebVTT or TTML); subtitles in MP4 parts are not read.
+    pub fn is_text(&self) -> bool {
+        (self.mime.starts_with("text/") || self.mime == "application/ttml+xml") && self.template.is_none() && self.list.is_none()
     }
 
     fn is_mp4(&self) -> bool {
@@ -206,8 +216,10 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
         template: Option<Template>,
         list: Option<SegList>,
         set: Tag,
+        /// The `<Role value>` of an adaptation set.
+        role: String,
     }
-    let mut stack: Vec<Level> = vec![Level { name: String::new(), base: base.to_string(), template: None, list: None, set: Tag::default() }];
+    let mut stack: Vec<Level> = vec![Level { name: String::new(), base: base.to_string(), template: None, list: None, set: Tag::default(), role: String::new() }];
     let mut current: Option<Representation> = None;
     let mut in_base_url = false;
     let mut in_timeline = false;
@@ -232,6 +244,9 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                         }
                     }
                     "BaseURL" => in_base_url = true,
+                    "Role" if current.is_none() => {
+                        stack.last_mut().unwrap().role = tag.get("value").unwrap_or("").to_string();
+                    }
                     "SegmentTimeline" => in_timeline = true,
                     "S" if in_timeline => {
                         let t = tag.get("t").and_then(|v| v.parse().ok());
@@ -278,7 +293,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     }
                     "AdaptationSet" => {
                         if !tag.self_closing {
-                            stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: tag.clone() });
+                            stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: tag.clone(), role: String::new() });
                         }
                         continue;
                     }
@@ -289,6 +304,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                             mime = match set_now.get("contentType") {
                                 Some("video") => "video/mp4".into(),
                                 Some("audio") => "audio/mp4".into(),
+                                Some("text") => "text/vtt".into(),
                                 _ => String::new(),
                             };
                         }
@@ -299,6 +315,8 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                             height: attr("height").parse().unwrap_or(0),
                             codecs: attr("codecs"),
                             mime,
+                            lang: attr("lang"),
+                            role: stack.last().map(|l| l.role.clone()).unwrap_or_default(),
                             base: base_now,
                             template: template_now,
                             list: list_now,
@@ -311,7 +329,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     _ => {}
                 }
                 if !tag.self_closing && matches!(tag.name.as_str(), "MPD" | "Period") {
-                    stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: set_now });
+                    stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: set_now, role: String::new() });
                 }
             }
             Token::Text(text) if in_base_url => {
@@ -431,8 +449,10 @@ impl Mpd {
     }
 
     /// Best MP4 video (closest to `height` when given) and best MP4 audio;
-    /// WebM video and audio when the manifest has no MP4 video.
-    pub fn choose(&self, height: Option<u32>) -> Result<(&Representation, Option<&Representation>), BoxError> {
+    /// WebM video and audio when the manifest has no MP4 video. The audio is
+    /// in the first of `langs` ("es" or "es:commentary") that the manifest
+    /// has, else in its main language.
+    pub fn choose(&self, height: Option<u32>, langs: &[String]) -> Result<(&Representation, Option<&Representation>), BoxError> {
         let mut webm = false;
         let mut videos: Vec<&Representation> = self.representations.iter().filter(|r| r.is_video() && r.is_mp4()).collect();
         if videos.is_empty() {
@@ -453,14 +473,74 @@ impl Mpd {
         }
         .copied()
         .ok_or("The DASH manifest has no video")?;
-        let audio = self
-            .representations
-            .iter()
-            .filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() })
-            .max_by_key(|r| (r.codecs.starts_with("mp4a") || r.codecs.starts_with("opus"), r.bandwidth));
+        let audios: Vec<&Representation> = self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }).collect();
+        let wanted = langs.iter().find_map(|w| {
+            let (lang, role) = w.split_once(':').map_or((w.as_str(), None), |(l, r)| (l, Some(r)));
+            let fits: Vec<&Representation> = audios
+                .iter()
+                .copied()
+                .filter(|r| tracks::fits(&Track { lang: r.lang.clone(), ..Default::default() }, lang))
+                .filter(|r| role.is_none_or(|ro| r.role.eq_ignore_ascii_case(ro)))
+                .collect();
+            (!fits.is_empty()).then_some(fits)
+        });
+        let main: Vec<&Representation> = audios.iter().copied().filter(|r| r.role.eq_ignore_ascii_case("main")).collect();
+        let pool = wanted.unwrap_or(if main.is_empty() { audios } else { main });
+        let audio = pool.into_iter().max_by_key(|r| (r.codecs.starts_with("mp4a") || r.codecs.starts_with("opus"), r.bandwidth));
         Ok((video, audio))
     }
+
+    /// The audio languages and the subtitle files of the manifest (for the
+    /// video that `choose` takes). An audio track's address is "lang" or
+    /// "lang:role", for the `#audio=` choice.
+    pub fn tracks(&self, height: Option<u32>) -> StreamTracks {
+        let Ok((video, _)) = self.choose(height, &[]) else { return StreamTracks::default() };
+        let webm = video.is_webm();
+        let mut out = StreamTracks::default();
+        let audios: Vec<&Representation> = self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }).collect();
+        // Several roles of one language need the role in the choice.
+        let roles_of = |lang: &str| audios.iter().filter(|r| r.lang == lang).map(|r| r.role.as_str()).collect::<std::collections::HashSet<_>>().len();
+        for r in &audios {
+            if r.lang.is_empty() {
+                continue;
+            }
+            let id = if roles_of(&r.lang) > 1 && !r.role.is_empty() { format!("{}:{}", r.lang, r.role) } else { r.lang.clone() };
+            if out.audio.iter().any(|t| t.url == id) {
+                continue;
+            }
+            let mut name = tracks::language_name(&r.lang);
+            if !r.role.is_empty() && !r.role.eq_ignore_ascii_case("main") {
+                name = format!("{} ({})", name, r.role);
+            }
+            out.audio.push(Track { name, lang: r.lang.clone(), url: id, default: r.role.eq_ignore_ascii_case("main"), ..Default::default() });
+        }
+        if out.audio.len() < 2 {
+            out.audio.clear(); // nothing to choose
+        }
+        for r in self.representations.iter().filter(|r| r.is_text()) {
+            if out.subtitles.iter().any(|t| t.url == r.base) {
+                continue;
+            }
+            let forced = r.role.to_ascii_lowercase().contains("forced");
+            out.subtitles.push(Track { name: tracks::language_name(&r.lang), lang: r.lang.clone(), url: r.base.clone(), forced, ..Default::default() });
+        }
+        out
+    }
 }
+
+/// The choices in a manifest address' fragment: `#height=720&audio=es`.
+pub fn fragment_choice(url: &Url) -> (Option<u32>, Option<String>) {
+    let (mut height, mut audio) = (None, None);
+    for pair in url.fragment().unwrap_or("").split('&') {
+        match pair.split_once('=') {
+            Some(("height", h)) => height = h.parse().ok(),
+            Some(("audio", a)) if !a.is_empty() => audio = Some(a.to_string()),
+            _ => {}
+        }
+    }
+    (height, audio)
+}
+
 
 /// True when the text is a DASH manifest.
 pub fn looks_like_mpd(text: &str) -> bool {
@@ -499,7 +579,7 @@ mod tests {
         let mpd = parse(TEMPLATE_MPD, &base).unwrap();
         assert_eq!(mpd.duration, 10.0);
         assert_eq!(mpd.representations.len(), 3);
-        let (video, audio) = mpd.choose(None).unwrap();
+        let (video, audio) = mpd.choose(None, &[]).unwrap();
         assert_eq!(video.id, "v720");
         let v = mpd.playlist(video).unwrap();
         assert_eq!(v.init.unwrap().url, "https://cdn.example.com/vod/media/v720/init.mp4");
@@ -508,7 +588,7 @@ mod tests {
         let a = mpd.playlist(audio.unwrap()).unwrap();
         let urls: Vec<&str> = a.segments.iter().map(|s| s.url.rsplit('/').next().unwrap()).collect();
         assert_eq!(urls, vec!["0.m4s", "192000.m4s", "384000.m4s"]);
-        assert_eq!(mpd.choose(Some(360)).unwrap().0.id, "v360");
+        assert_eq!(mpd.choose(Some(360), &[]).unwrap().0.id, "v360");
     }
 
     #[test]
@@ -524,7 +604,7 @@ mod tests {
           </Representation></AdaptationSet></Period></MPD>"#;
         let mpd = parse(xml, &Url::parse("https://x.example/m/a.mpd").unwrap()).unwrap();
         assert_eq!(mpd.duration, 60.5);
-        let (video, audio) = mpd.choose(None).unwrap();
+        let (video, audio) = mpd.choose(None, &[]).unwrap();
         let v = mpd.playlist(video).unwrap();
         assert!(v.init.is_none());
         assert_eq!(v.segments[0].url, "https://x.example/v480.mp4");
@@ -544,7 +624,7 @@ mod tests {
           </Representation></AdaptationSet></Period></MPD>"#;
         let base = Url::parse("https://x.example/a.mpd").unwrap();
         let mpd = parse(xml, &base).unwrap();
-        let (video, _) = mpd.choose(None).unwrap();
+        let (video, _) = mpd.choose(None, &[]).unwrap();
         assert_eq!(mpd.playlist(video).unwrap().segments[0].url, "https://cdn.example/v.mp4?sig=a%3Eb&exp=9");
 
         let live = r#"<MPD type="dynamic" minimumUpdatePeriod="PT2S"><Period><AdaptationSet mimeType="video/mp4">
@@ -562,7 +642,38 @@ mod tests {
             &base,
         )
         .unwrap();
-        let (video, audio) = webm.choose(None).unwrap();
+        let (video, audio) = webm.choose(None, &[]).unwrap();
         assert_eq!((video.id.as_str(), audio.unwrap().id.as_str()), ("1", "o"));
+    }
+    #[test]
+    fn audio_languages_roles_and_subtitle_files() {
+        let xml = r#"<MPD mediaPresentationDuration="PT60S"><Period>
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="900" height="720"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
+            <Representation id="en" codecs="mp4a.40.2" bandwidth="128"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role schemeIdUri="urn:mpeg:dash:role:2011" value="description"/>
+            <Representation id="en-ad" codecs="mp4a.40.2" bandwidth="96"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="deu"><Role schemeIdUri="urn:mpeg:dash:role:2011" value="dub"/>
+            <Representation id="de" codecs="mp4a.40.2" bandwidth="256"/></AdaptationSet>
+          <AdaptationSet mimeType="text/vtt" lang="en"><Representation id="s1"><BaseURL>subs/en.vtt</BaseURL></Representation></AdaptationSet>
+          <AdaptationSet contentType="text" mimeType="application/ttml+xml" lang="fr"><Role schemeIdUri="urn:mpeg:dash:role:2011" value="forced-subtitle"/>
+            <Representation id="s2"><BaseURL>subs/fr.ttml</BaseURL></Representation></AdaptationSet>
+          <AdaptationSet mimeType="application/mp4" codecs="stpp" lang="es"><SegmentTemplate media="s3-$Number$.m4s" duration="2" startNumber="1"/>
+            <Representation id="s3" bandwidth="1"/></AdaptationSet>
+        </Period></MPD>"#;
+        let mpd = parse(xml, &Url::parse("https://x/m/a.mpd").unwrap()).unwrap();
+        let ids = |langs: &[&str]| mpd.choose(None, &langs.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().1.unwrap().id.clone();
+        assert_eq!(ids(&[]), "en", "the main role, not the larger dub");
+        assert_eq!(ids(&["de"]), "de", "a two-letter wish finds the three-letter code");
+        assert_eq!(ids(&["german"]), "de", "a language name");
+        assert_eq!(ids(&["en:description"]), "en-ad");
+        assert_eq!(ids(&["it", "en"]), "en");
+        let tracks = mpd.tracks(None);
+        let audio: Vec<(&str, &str)> = tracks.audio.iter().map(|t| (t.name.as_str(), t.url.as_str())).collect();
+        assert_eq!(audio, vec![("English", "en:main"), ("English (description)", "en:description"), ("German (dub)", "deu")]);
+        let subs: Vec<(&str, bool)> = tracks.subtitles.iter().map(|t| (t.url.as_str(), t.forced)).collect();
+        assert_eq!(subs, vec![("https://x/m/subs/en.vtt", false), ("https://x/m/subs/fr.ttml", true)], "MP4 subtitle parts are left out");
+        assert_eq!(fragment_choice(&Url::parse("https://x/a.mpd#height=720&audio=en:description").unwrap()), (Some(720), Some("en:description".into())));
+        assert_eq!(fragment_choice(&Url::parse("https://x/a.mpd#height=480").unwrap()), (Some(480), None));
     }
 }

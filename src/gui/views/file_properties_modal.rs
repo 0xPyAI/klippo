@@ -232,6 +232,7 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
                     ui.add_space(20.0);
                     let result = match (&item.error_message, item.status) {
                         (Some(e), DownloadStatus::Failed) => format!("Result: {}", e),
+                        (Some(note), DownloadStatus::Completed) => format!("Result: {}. {}", DownloadStatus::Completed.display_text(), note),
                         (_, status) => format!("Result: {}", status.display_text()),
                     };
                     ui.add(egui::Label::new(result).truncate());

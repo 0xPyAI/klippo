@@ -36,6 +36,8 @@ pub enum OptionsSub {
     Keys,
     BrowserMenu,
     Panels(Box<PanelEdit>),
+    /// Video streams: TS to MP4, audio languages, subtitles.
+    Streams,
 }
 
 /// "Customize download panels in browsers": a copy of the settings until OK.
@@ -340,6 +342,7 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
         app.options_sub = Some(OptionsSub::ProgressDialog);
     }
     let mut virus = false;
+    let mut streams = false;
     {
         let s = &mut app.settings;
         ui.checkbox(&mut s.show_start_dialog, "Show start download dialog");
@@ -359,8 +362,9 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
         ui.checkbox(&mut s.ignore_time_changes, "Ignore file modification time changes when resuming a download");
         ui.checkbox(&mut s.keep_awake, "Keep the computer awake while files download")
             .on_hover_text("Windows does not go to sleep while a download runs. The screen can still turn off.");
-        ui.checkbox(&mut s.ts_to_mp4, "Save TS video streams as MP4")
-            .on_hover_text("HLS streams in MPEG-TS with H.264 video and AAC audio become MP4 files (no re-encoding). Other streams stay .ts.");
+        if label_button(ui, "Video streams: MP4, audio language, subtitles", "Edit...", true, None) {
+            streams = true;
+        }
         ui.separator();
         ui.label("If a duplicate download link is added:");
         let combo = egui::ComboBox::from_id_salt("dup_action").width(ui.available_width() - 8.0).selected_text(s.duplicate_action.label()).show_ui(ui, |ui| {
@@ -381,6 +385,9 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
     }
     if virus {
         app.options_sub = Some(OptionsSub::Virus);
+    }
+    if streams {
+        app.options_sub = Some(OptionsSub::Streams);
     }
 }
 
@@ -742,6 +749,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
         OptionsSub::Keys => "Using special keys",
         OptionsSub::BrowserMenu => "Context menu of browsers",
         OptionsSub::Panels(_) => "Customize download panels",
+        OptionsSub::Streams => "Video streams",
     };
     let width = match sub {
         OptionsSub::Panels(_) => 515.0,
@@ -836,6 +844,22 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                     ui.label("Note 2:");
                     ui.checkbox(&mut s.keys_skip_web, "While holding down a special key DO NOT take over the downloads which are web-pages, pictures, scripts and etc.");
                 }
+                OptionsSub::Streams => {
+                    ui.checkbox(&mut s.ts_to_mp4, "Save TS video streams as MP4 (H.264 and AAC)")
+                        .on_hover_text("HLS streams in MPEG-TS become MP4 files without encoding again. Other codecs stay .ts.");
+                    ui.add_space(6.0);
+                    ui.label("Audio languages, in order of choice:");
+                    ui.add(egui::TextEdit::singleline(&mut s.audio_languages).margin(crate::gui::theme::EDIT_MARGIN).hint_text("for example: en, ta").desired_width(f32::INFINITY));
+                    note(ui, "Language codes (en, pt-BR) or names (Tamil). Empty: the stream's own choice.");
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut s.subtitles_enabled, "Save subtitles as SRT files next to the video");
+                    ui.add_enabled_ui(s.subtitles_enabled, |ui| {
+                        ui.label("Subtitle languages:");
+                        ui.add(egui::TextEdit::singleline(&mut s.subtitle_languages).margin(crate::gui::theme::EDIT_MARGIN).hint_text("empty: all languages").desired_width(f32::INFINITY));
+                    });
+                    ui.add_space(4.0);
+                    note(ui, "\"Download File Info\" shows the audio languages and subtitles of each stream. Change them there for one download.");
+                }
                 OptionsSub::BrowserMenu => {
                     ui.label("Selected menu items will appear in browser context menu:");
                     let names = [
@@ -916,7 +940,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                 s.category_types.insert(cat, text.split_whitespace().map(|t| t.to_uppercase()).collect::<Vec<_>>().join(" "));
             }
             OptionsSub::Panels(edit) => s.panel = edit.value,
-            OptionsSub::ProgressDialog | OptionsSub::Virus | OptionsSub::ProxyAdvanced | OptionsSub::Keys | OptionsSub::BrowserMenu => {}
+            OptionsSub::ProgressDialog | OptionsSub::Virus | OptionsSub::ProxyAdvanced | OptionsSub::Keys | OptionsSub::BrowserMenu | OptionsSub::Streams => {}
         }
     } else if open && !cancel {
         if let OptionsSub::Panels(edit) = &mut sub {

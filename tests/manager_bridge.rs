@@ -91,6 +91,10 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         audio_url: None,
         ftp: Default::default(),
         ts_to_mp4: true,
+        audio_langs: Vec::new(),
+        subtitle_langs: None,
+        subtitles: None,
+        master_url: None,
     }
 }
 

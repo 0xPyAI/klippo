@@ -77,6 +77,35 @@ pub struct YoutubeSpec {
     pub duration_ms: u64,
     /// A live stream: Klippo does not record live streams and refuses it.
     pub live: bool,
+    /// The video's audio languages (original and dubbed), when it has more than one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<YoutubeAudioTrack>,
+    /// The video's subtitles, with addresses that the player's token opens.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<super::tracks::Track>,
+    /// The video has subtitles, but the extension found no token for them:
+    /// subtitles must be on in the player first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub captions_need_player: bool,
+}
+
+/// One audio language of a YouTube video.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YoutubeAudioTrack {
+    pub name: String,
+    pub lang: String,
+    pub default: bool,
+    /// AAC in MP4 (for MP4 video and audio only).
+    pub m4a: Option<YoutubeFormat>,
+    /// Opus (for WebM video).
+    pub opus: Option<YoutubeFormat>,
+}
+
+impl YoutubeAudioTrack {
+    pub fn as_track(&self) -> super::tracks::Track {
+        super::tracks::Track { name: self.name.clone(), lang: self.lang.clone(), default: self.default, ..Default::default() }
+    }
 }
 
 impl YoutubeSpec {
@@ -90,6 +119,24 @@ impl YoutubeSpec {
 
     pub fn watch_url(&self) -> String {
         format!("https://www.youtube.com/watch?v={}", self.video_id)
+    }
+
+    /// Uses audio track `index` (Opus with WebM video, else AAC). False when it has no fitting format.
+    pub fn use_audio_track(&mut self, index: usize) -> bool {
+        let webm = self.video.as_ref().is_some_and(|v| v.mime.contains("webm"));
+        let format = self.audio_tracks.get(index).and_then(|t| if webm { t.opus.clone() } else { t.m4a.clone() });
+        match format {
+            Some(f) => {
+                self.audio = f;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The index of the audio track in use.
+    pub fn audio_track_index(&self) -> Option<usize> {
+        self.audio_tracks.iter().position(|t| [&t.m4a, &t.opus].iter().any(|f| f.as_ref().is_some_and(|f| f.itag == self.audio.itag && f.xtags == self.audio.xtags)))
     }
 
     fn template_bytes(&self) -> Result<Vec<u8>, BoxError> {
@@ -768,6 +815,38 @@ mod tests {
         let err = YoutubeGrabber::new(spec, &out).run().await.unwrap_err();
         assert_eq!(err.to_string(), super::super::hls::LIVE_STREAM);
         assert!(!out.exists() && !YoutubeGrabber::parts_dir_for(&out).exists());
+    }
+
+    #[test]
+    fn dubbed_audio_and_subtitles_from_the_extension() {
+        let fmt = |itag: u32, xtags: &str, mime: &str| format!(r#"{{"itag":{},"lmt":"1700000000000001","xtags":"{}","size":1000,"mime":"{}"}}"#, itag, xtags, mime);
+        let json = format!(
+            r#"{{"video_id":"abcdefghijk","sabr_url":"https://x.googlevideo.com/videoplayback?sabr=1","template":"","video":{},"audio":{},"duration_ms":1000,
+              "audio_tracks":[{{"name":"English original","lang":"en","default":true,"m4a":{},"opus":{}}},{{"name":"Spanish","lang":"es","m4a":{},"opus":{}}}],
+              "captions":[{{"name":"English","lang":"en","url":"https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&fmt=vtt"}},{{"name":"English (auto-generated)","lang":"en","url":"https://www.youtube.com/api/timedtext?v=abcdefghijk&kind=asr&fmt=vtt","auto":true}}]}}"#,
+            fmt(137, "", "video/mp4"),
+            fmt(140, "acont=original", "audio/mp4"),
+            fmt(140, "acont=original", "audio/mp4"),
+            fmt(251, "acont=original", "audio/webm"),
+            fmt(140, "acont=dubbed:lang=es", "audio/mp4"),
+            fmt(251, "acont=dubbed:lang=es", "audio/webm")
+        );
+        let mut spec: YoutubeSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(spec.audio_tracks.len(), 2);
+        assert_eq!(spec.audio_track_index(), Some(0));
+        assert!(spec.captions[1].auto && !spec.captions_need_player);
+        // MP4 video takes the AAC stream of the language.
+        assert!(spec.use_audio_track(1));
+        assert_eq!((spec.audio.itag, spec.audio.xtags.as_str()), (140, "acont=dubbed:lang=es"));
+        assert_eq!(spec.audio_track_index(), Some(1));
+        // WebM video takes the Opus stream.
+        spec.video.as_mut().unwrap().mime = "video/webm".into();
+        assert!(spec.use_audio_track(0));
+        assert_eq!((spec.audio.itag, spec.audio.xtags.as_str()), (251, "acont=original"));
+        assert!(!spec.use_audio_track(5));
+        // A spec without the new fields still reads.
+        let old: YoutubeSpec = serde_json::from_str(r#"{"video_id":"abcdefghijk","audio":{"itag":140,"lmt":"1","xtags":"","size":1,"mime":"audio/mp4"}}"#).unwrap();
+        assert!(old.audio_tracks.is_empty() && old.captions.is_empty() && old.audio_track_index().is_none());
     }
 
     #[test]

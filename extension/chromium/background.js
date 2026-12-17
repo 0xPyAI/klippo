@@ -1280,6 +1280,61 @@ api.webRequest.onBeforeRequest.addListener(
   ["requestBody"]
 );
 
+// Subtitles: YouTube can ask for a token (pot) that only the player makes. When
+// subtitles are on in the player, its own request shows the token. The token
+// is bound to the video, so Klippo can use it for every language of the video.
+api.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    let p;
+    try {
+      p = new URL(details.url).searchParams;
+    } catch (e) {
+      return;
+    }
+    const videoId = p.get("v");
+    if (!p.get("pot") || !/^[\w-]{11}$/.test(videoId || "")) return;
+    restored.then(() => {
+      ytState(details.tabId).captionToken = { videoId, pot: p.get("pot"), potc: p.get("potc") || "1", c: p.get("c") || "WEB", cver: p.get("cver") || "" };
+      persist();
+    });
+  },
+  { urls: ["*://*.youtube.com/api/timedtext*"] }
+);
+
+/** The video's subtitles for Klippo: WebVTT addresses with the player's token. */
+function youtubeCaptions(yt, videoId) {
+  const list = (yt.info && Array.isArray(yt.info.captions)) ? yt.info.captions : [];
+  const token = yt.captionToken && yt.captionToken.videoId === videoId ? yt.captionToken : null;
+  const captions = [];
+  let needPlayer = false;
+  for (const c of list) {
+    let url;
+    try {
+      url = new URL(c.url);
+    } catch (e) {
+      continue;
+    }
+    if (url.protocol !== "https:") continue;
+    // yt-dlp's test: the "exp" value names the experiment that needs the token.
+    const needsToken = url.searchParams.getAll("exp").some((e) => /xpe|xpv/.test(e));
+    if (needsToken && !token) {
+      needPlayer = true;
+      continue;
+    }
+    url.searchParams.set("fmt", "vtt");
+    url.searchParams.delete("xosf");
+    if (token) {
+      url.searchParams.set("pot", token.pot);
+      url.searchParams.set("potc", token.potc);
+      url.searchParams.set("c", token.c);
+      if (token.cver) url.searchParams.set("cver", token.cver);
+    }
+    captions.push({ name: String(c.name || c.lang || ""), lang: String(c.lang || ""), url: url.href, auto: !!c.auto });
+  }
+  return { captions, needPlayer: needPlayer && !captions.length };
+}
+
 /** The newest stream session that was not recorded during an ad. */
 function latestTemplate(yt) {
   const real = yt.templates.filter((t) => !t.ad);
@@ -1291,8 +1346,9 @@ function codecOf(mime) {
   return m ? m[1] : "";
 }
 
-function pickAudio(formats) {
-  const m4a = formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && f.audioDefault && !SURROUND_AUDIO.has(f.itag));
+/** AAC audio (itag 140 when YouTube has it); `anyTrack` also takes dubbed audio. */
+function pickAudio(formats, anyTrack = false) {
+  const m4a = formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
   return (
     m4a.find((f) => f.itag === 140 && !f.xtags) ||
     m4a.find((f) => f.itag === 140) ||
@@ -1302,8 +1358,8 @@ function pickAudio(formats) {
 }
 
 /** Opus audio for WebM video (itag 251 when YouTube has it). */
-function pickOpus(formats) {
-  const opus = formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && f.audioDefault && !SURROUND_AUDIO.has(f.itag));
+function pickOpus(formats, anyTrack = false) {
+  const opus = formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
   return opus.find((f) => f.itag === 251 && !f.xtags) || opus.find((f) => f.itag === 251) || opus.sort((a, b) => b.bitrate - a.bitrate)[0] || null;
 }
 
@@ -1391,6 +1447,31 @@ function ytFormat(f) {
   return { itag: f.itag, lmt: f.lmt, xtags: f.xtags || "", size: f.size || null, mime: f.mime.split(";")[0] };
 }
 
+/** The audio languages of a dubbed video: the AAC and Opus stream of each (none for one language). */
+function youtubeAudioTracks(formats) {
+  const byId = new Map();
+  for (const f of formats) {
+    if (!f.audioTrackId || !f.mime.startsWith("audio/")) continue;
+    if (!byId.has(f.audioTrackId)) byId.set(f.audioTrackId, []);
+    byId.get(f.audioTrackId).push(f);
+  }
+  if (byId.size < 2) return [];
+  const tracks = [];
+  for (const [id, list] of byId) {
+    const m4a = pickAudio(list, true);
+    const opus = pickOpus(list, true);
+    if (!m4a && !opus) continue;
+    tracks.push({
+      name: list[0].audioTrackName || id,
+      lang: id.split(".")[0],
+      default: list.some((f) => f.audioDefault),
+      m4a: m4a ? ytFormat(m4a) : null,
+      opus: opus ? ytFormat(opus) : null,
+    });
+  }
+  return tracks.length > 1 ? tracks : [];
+}
+
 async function downloadYoutube(tabId, key) {
   await restored;
   const [, videoId, which] = key.split(":");
@@ -1413,6 +1494,12 @@ async function downloadYoutube(tabId, key) {
     audio: ytFormat(audio),
     duration_ms: yt.info.lengthSeconds * 1000,
   };
+  // Dubbed audio and subtitles: Klippo shows them in "Download File Info".
+  const tracks = youtubeAudioTracks(yt.info.formats);
+  if (tracks.length) spec.audio_tracks = tracks;
+  const subs = youtubeCaptions(yt, videoId);
+  if (subs.captions.length) spec.captions = subs.captions;
+  if (subs.needPlayer) spec.captions_need_player = true;
   const name = cleanName(yt.info.title) || videoId;
   let resp;
   try {
@@ -1520,6 +1607,8 @@ async function downloadMedia(tabId, key, frameUrl) {
       mime: item.mime || "",
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
       audio_url: item.audioUrl || (pairedAudio(tabId, item) || {}).url || "",
+      // The master playlist of an HLS quality: Klippo reads its audio languages and subtitles.
+      master_url: item.kind === "hls" && /^https?:/i.test(item.parent || "") ? item.parent : "",
     });
   } catch (e) {
     return { ok: false, error: "Klippo is not reachable. Run \"klippo.exe install-host\" and reload the extension." };

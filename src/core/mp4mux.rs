@@ -567,6 +567,15 @@ pub fn looks_like_mp4(path: &Path) -> bool {
         && matches!(&head[4..8], b"ftyp" | b"styp" | b"moov" | b"moof" | b"sidx" | b"free")
 }
 
+/// The decode time of the first sample of the file's first track, in
+/// seconds: the joined MP4 starts there (its time 0).
+pub fn start_seconds(path: &Path) -> Option<f64> {
+    let (_, tracks) = open_input(path, 0).ok()?;
+    let track = tracks.first()?;
+    let first = track.chunks.iter().map(|c| c.decode_time).min()?;
+    Some(first as f64 / f64::from(track.timescale))
+}
+
 /// Writes all tracks of `inputs` (the video first) as one regular MP4.
 /// Inputs may be fragmented (DASH, CMAF, HLS) or regular MP4 files.
 pub fn remux(inputs: &[&Path], output: &Path) -> io::Result<()> {
