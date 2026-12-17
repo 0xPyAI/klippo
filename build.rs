@@ -1,4 +1,4 @@
-//! Puts Klippo's icon and its version details into `klippo.exe` (Windows only).
+//! Bundles both extension downloads and adds the Windows icon and version details.
 //!
 //! Explorer, the taskbar, shortcuts and Task Manager read them from the
 //! program file. No resource compiler is necessary: this script writes the
@@ -9,6 +9,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 const ICON: &str = "assets/klippo.ico";
@@ -29,6 +30,9 @@ struct Resource {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    for browser in ["chromium", "firefox"] {
+        package_extension(browser).expect("Could not package the bundled browser extension");
+    }
     println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-env-changed=KLIPPO_NO_RESOURCES");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || env::var_os("KLIPPO_NO_RESOURCES").is_some() {
@@ -53,6 +57,26 @@ fn main() {
         // The program works without its icon: a problem here must not stop the build.
         Err(e) => println!("cargo:warning=klippo.exe gets no icon: {e}"),
     }
+}
+
+// Keep the manifest at the ZIP root. These are the unpacked builds, including
+// the fixed Chromium key that the native host recognizes, not the store uploads.
+fn package_extension(browser: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let src = PathBuf::from("extension").join(browser);
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("no OUT_DIR")?).join(format!("{browser}.zip"));
+    let mut archive = zip::ZipWriter::new(fs::File::create(out)?);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for name in [
+        "manifest.json", "background.js", "content.js", "media_head.js", "popup.html", "popup.js",
+        "youtube_main.js", "icons/icon16.png", "icons/icon32.png", "icons/icon48.png", "icons/icon128.png",
+    ] {
+        let path = src.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        archive.start_file(name, options)?;
+        archive.write_all(&fs::read(path)?)?;
+    }
+    archive.finish()?;
+    Ok(())
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {

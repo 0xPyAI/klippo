@@ -9,6 +9,7 @@ pub mod add_url_modal;
 pub mod progress_modal;
 pub mod complete_modal;
 pub mod options_modal;
+pub(crate) mod browser_setup;
 pub mod scheduler_modal;
 pub mod speed_limiter_modal;
 pub mod file_properties_modal;

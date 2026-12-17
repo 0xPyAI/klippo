@@ -7,7 +7,6 @@ use super::{dialog_window, fixed_width};
 use crate::gui::icons::PageIcon;
 use crate::gui::state::{AppSettings, Category, DuplicateAction, LinksPanel, KlippoApp, PanelSettings, ServerLimit, SiteLogin};
 use crate::gui::system::{self, SoundEvent};
-use crate::native_host::{self, BrowserTargets};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum OptionsTab {
@@ -22,7 +21,7 @@ pub enum OptionsTab {
     Sounds,
 }
 
-/// Small dialogs opened from the pages (the "Edit...", "New", "Add browser..." buttons).
+/// Small dialogs opened from the settings pages.
 #[derive(Debug, Clone)]
 pub enum OptionsSub {
     ExtensionIds(String),
@@ -164,92 +163,49 @@ fn set_selection(ui: &Ui, key: &str, value: Option<usize>) {
     ui.data_mut(|d| d.insert_temp(egui::Id::new(("options_sel", key)), value));
 }
 
-/// Place the command against the right edge, leaving the label room to wrap.
-fn label_button(ui: &mut Ui, text: &str, button_text: &str, enabled: bool, tip: Option<&str>) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.label(text);
-        right_buttons(ui, |ui| {
-            let r = button(ui, enabled, button_text);
-            let r = match tip {
-                Some(t) => r.on_disabled_hover_text(t).on_hover_text(t),
-                None => r,
-            };
-            clicked = r.clicked();
-        });
-    });
-    clicked
-}
-
 fn general_tab(app: &mut KlippoApp, ui: &mut Ui) {
     page_header(ui, PageIcon::General, "Browser integration");
-    let installed = native_host::is_registered();
-    let status = if installed { "Browser integration is enabled" } else { "Browser integration is not installed" };
-    if label_button(ui, status, if installed { "Restart" } else { "Install" }, true, Some("Registers Klippo with the selected browsers again")) {
-        install_integration(app);
-    }
+    app.browser_setup.show(ui, &app.settings);
     ui.add_space(6.0);
     ui.checkbox(&mut app.settings.launch_on_startup, "Launch Klippo on startup");
     ui.checkbox(&mut app.settings.monitor_clipboard, "Capture download links copied to the clipboard");
 
-    let mut add_browser = false;
-    let mut sub = None;
     group_box(ui, "Capture downloads from these browsers", |ui| {
         let s = &mut app.settings;
-        let list: [(&mut bool, &str); 6] = [
-            (&mut s.browser_brave, "Brave Browser"),
+        let list = [
+            (&mut s.browser_brave, "Brave"),
             (&mut s.browser_chrome, "Google Chrome"),
             (&mut s.browser_edge, "Microsoft Edge"),
             (&mut s.browser_firefox, "Mozilla Firefox"),
             (&mut s.browser_opera, "Opera"),
             (&mut s.browser_vivaldi, "Vivaldi"),
         ];
-        let theme = crate::gui::theme::current(ui.ctx());
-        egui::Frame::none().fill(theme.list_bg).stroke(egui::Stroke::new(1.0_f32, theme.border_color)).inner_margin(egui::Margin::same(4.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().max_height(152.0).auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (value, name) in list {
-                    ui.checkbox(value, name);
+        egui::Grid::new("capture_browsers").num_columns(3).min_col_width(143.).spacing(egui::vec2(8., 5.)).show(ui, |ui| {
+            for (i, (value, name)) in list.into_iter().enumerate() {
+                ui.checkbox(value, name);
+                if i % 3 == 2 {
+                    ui.end_row();
                 }
-            });
+            }
         });
-        ui.horizontal(|ui| {
-            right_buttons(ui, |ui| {
-                add_browser = button(ui, true, "Add browser...").on_hover_text("Extension IDs of the Klippo browser extension").clicked();
-            });
+        ui.add_space(4.);
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, true, "Extension IDs...").on_hover_text("Allow additional Klippo extension IDs").clicked() {
+                app.options_sub = Some(OptionsSub::ExtensionIds(s.extension_ids.join("\n")));
+            }
+            if button(ui, true, "Shortcuts...").on_hover_text("Keyboard shortcuts for capture").clicked() {
+                app.options_sub = Some(OptionsSub::Keys);
+            }
+            if button(ui, true, "Context menus...").clicked() {
+                app.options_sub = Some(OptionsSub::BrowserMenu);
+            }
+            if button(ui, true, "Download panels...").on_hover_text("Customize the video and selected link panels").clicked() {
+                app.options_sub = Some(OptionsSub::Panels(Box::new(PanelEdit {
+                    tab: 0, value: s.panel.clone(), site: None, inner: None,
+                })));
+            }
         });
-        ui.separator();
-        if label_button(ui, "Keyboard shortcuts for capture", "Keys...", true, None) {
-            sub = Some(OptionsSub::Keys);
-        }
     });
-    if add_browser {
-        app.options_sub = Some(OptionsSub::ExtensionIds(app.settings.extension_ids.join("\n")));
-    }
-    if sub.is_some() {
-        app.options_sub = sub;
-    }
-    ui.add_space(4.0);
-    if label_button(ui, "Browser context menus", "Edit...", true, None) {
-        app.options_sub = Some(OptionsSub::BrowserMenu);
-    }
-    if label_button(ui, "Customize download panels in browsers", "Edit...", true, None) {
-        app.options_sub = Some(OptionsSub::Panels(Box::new(PanelEdit { tab: 0, value: app.settings.panel.clone(), site: None, inner: None })));
-    }
-}
-
-fn install_integration(app: &mut KlippoApp) {
-    let targets = BrowserTargets {
-        chromium: app.settings.browser_chrome || app.settings.browser_opera || app.settings.browser_vivaldi,
-        edge: app.settings.browser_edge,
-        brave: app.settings.browser_brave,
-        firefox: app.settings.browser_firefox,
-    };
-    match native_host::register_native_host_for(&app.settings.extension_ids, targets) {
-        Ok(report) => app.set_status(report),
-        Err(e) => app.set_status(format!("Browser integration failed: {}", e)),
-    }
 }
 
 fn file_types_tab(app: &mut KlippoApp, ui: &mut Ui) {
@@ -763,7 +719,7 @@ fn sounds_tab(app: &mut KlippoApp, ui: &mut Ui) {
 fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
     let Some(mut sub) = app.options_sub.take() else { return };
     let title = match sub {
-        OptionsSub::ExtensionIds(_) => "Add browser",
+        OptionsSub::ExtensionIds(_) => "Extension IDs",
         OptionsSub::Addresses(_) => "The list of address exceptions",
         OptionsSub::ProgressDialog => "Customize \"Download progress\" dialog",
         OptionsSub::Virus => "Virus checking",
@@ -797,9 +753,9 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
             match &mut sub {
                 OptionsSub::Panels(edit) => panels_dialog(ui, edit),
                 OptionsSub::ExtensionIds(text) => {
-                    ui.label("IDs of the Klippo extension in your browsers (one per line):");
+                    ui.label("Chromium extension IDs allowed to connect to Klippo, one per line");
                     ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY));
-                    note(ui, "Load the \"extension\" folder as an unpacked extension (chrome://extensions, Developer mode). The bundled extension ID is filled in for you.");
+                    note(ui, "The bundled folder and the downloaded ZIP use the same built-in ID. If you add an ID, click Install or Repair in Browser integration to apply the change.");
                 }
                 OptionsSub::Addresses(text) => {
                     ui.label("Don't start downloading automatically from these addresses (one per line, * is a wildcard):");
