@@ -6,7 +6,7 @@
     <Cultures>en-US</Cultures>
     <OutputName>Klippo-$(AppVersion)-windows-x64</OutputName>
     <OutputPath>$(MSBuildThisFileDirectory)..\target\installer\bin\</OutputPath>
-    <DefineConstants>AppVersion=$(AppVersion);KlippoExe=$(KlippoExe)</DefineConstants>
+    <DefineConstants>AppVersion=$(AppVersion);KlippoExe=$(KlippoExe);CleanupDll=$(CleanupDll)</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />

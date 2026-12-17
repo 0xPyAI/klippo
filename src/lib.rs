@@ -2,6 +2,7 @@ pub mod core;
 pub mod ui;
 pub mod native_host;
 pub mod gui;
+mod profile;
 
 pub use core::{
     DirectStorage, DownloadEngine, DownloadStopped, EngineControl, EngineStatus, HLSGrabber, ResumeManager, Segment,

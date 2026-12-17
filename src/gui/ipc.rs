@@ -167,57 +167,11 @@ fn read_request(stream: &TcpStream, token: &str, max_bytes: u64) -> Option<IpcMe
     (envelope.token == token).then_some(envelope.message)
 }
 
-/// Makes sure that only one Klippo process becomes the main window: a named
-/// Windows mutex that lives as long as this value. Without it, two starts at
-/// the same moment (two browser downloads while Klippo is closed) both find no
-/// running instance and both open the download list, and each overwrites the
-/// list of the other.
-pub struct InstanceLock {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
+pub use crate::profile::InstanceLock;
 
 impl InstanceLock {
-    /// None when another process holds the lock.
     pub fn acquire() -> Option<Self> {
-        // One lock for each data folder: a test or a portable copy with its
-        // own folder does not collide with the installed program.
-        use sha2::{Digest, Sha256};
-        let folder = app_data_dir().to_string_lossy().to_lowercase();
-        let id: String = Sha256::digest(folder.as_bytes()).iter().take(8).map(|b| format!("{:02x}", b)).collect();
-        Self::acquire_named(&format!("Local\\Klippo-{}", id))
-    }
-
-    #[cfg(windows)]
-    fn acquire_named(name: &str) -> Option<Self> {
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-        use windows_sys::Win32::System::Threading::CreateMutexW;
-        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: `wide` ends with a zero, and the handle is closed one time (here or in `drop`).
-        unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
-            if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(handle);
-                return None;
-            }
-            // No mutex from Windows (a null handle) must not keep the user out of the program.
-            Some(Self { handle })
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn acquire_named(_name: &str) -> Option<Self> {
-        Some(Self {})
-    }
-}
-
-#[cfg(windows)]
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: the handle came from CreateMutexW and is closed only here.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
-        }
+        Self::for_profile(&app_data_dir())
     }
 }
 

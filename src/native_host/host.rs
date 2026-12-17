@@ -13,7 +13,8 @@ use crate::core::youtube::YoutubeSpec;
 use crate::gui::ipc::{deliver_or_launch, IpcMessage};
 use crate::gui::state::{app_data_dir, load_settings};
 
-pub const HOST_NAME: &str = "org.klippo.downloader";
+pub use crate::profile::HOST_NAME;
+use crate::profile::BROWSER_KEYS;
 /// ID of the extension in the `extension/chromium` folder (fixed by its manifest key).
 pub const BUNDLED_EXTENSION_ID: &str = "hkfpllhmbmikkeobmbnggbjloggpibef";
 pub const FIREFOX_EXTENSION_ID: &str = "klippo@klippo.local";
@@ -22,15 +23,6 @@ pub const FIREFOX_EXTENSION_ID: &str = "klippo@klippo.local";
 /// manifest then allows it next to the bundled ID. (Firefox keeps
 /// FIREFOX_EXTENSION_ID in every store.)
 pub const STORE_EXTENSION_IDS: &[&str] = &[];
-
-/// Registry keys of the browsers' native messaging hosts (under HKCU).
-const BROWSER_KEYS: [&str; 5] = [
-    r"Software\Google\Chrome\NativeMessagingHosts",
-    r"Software\Chromium\NativeMessagingHosts",
-    r"Software\Microsoft\Edge\NativeMessagingHosts",
-    r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
-    r"Software\Mozilla\NativeMessagingHosts",
-];
 
 /// The native messaging host name.
 fn host_names() -> impl Iterator<Item = &'static str> {

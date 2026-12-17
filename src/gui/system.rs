@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use crate::profile::{RUN_KEY, RUN_VALUE};
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -142,9 +144,6 @@ pub fn open_with(path: &Path) {
         let _ = open::that(path);
     }
 }
-
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Klippo";
 
 /// True when Klippo is registered to start with Windows.
 pub fn is_launch_on_startup() -> bool {

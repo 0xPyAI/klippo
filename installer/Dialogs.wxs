@@ -1,6 +1,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Fragment>
     <Binary Id="KlippoMark" SourceFile="..\assets\klippo.ico" />
+    <Binary Id="KlippoCleanup" SourceFile="$(var.CleanupDll)" />
+    <CustomAction Id="CheckKlippoProfile" BinaryRef="KlippoCleanup" DllEntry="CheckProfile" Return="check" />
+    <CustomAction Id="ClearKlippoProfile" BinaryRef="KlippoCleanup" DllEntry="ClearProfile" Return="check" />
     <CustomAction Id="OpenKlippo" FileRef="KlippoExe" ExeCommand="gui"
                   Execute="immediate" Return="asyncNoWait" Impersonate="yes" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Klippo" />
@@ -35,8 +38,60 @@
         </Control>
       </Dialog>
 
+      <Dialog Id="KlippoRemove" Width="370" Height="270" Title="Uninstall Klippo">
+        <Control Id="Logo" Type="Icon" Text="KlippoMark" IconSize="48" FixedSize="yes" X="19" Y="17" Width="38" Height="38" />
+        <Control Id="Heading" Type="Text" X="62" Y="15" Width="295" Height="23" Text="{\KlippoHeading}Uninstall Klippo" />
+        <Control Id="Version" Type="Text" X="63" Y="40" Width="290" Height="16" Text="Video download helper   |   [ProductVersion]   |   Windows x64" />
+        <Control Id="TopLine" Type="Line" X="20" Y="65" Width="330" Height="0" />
+        <Control Id="Instructions" Type="Text" X="20" Y="76" Width="330" Height="34"
+                 Text="Finish active downloads and exit Klippo from the system tray. By default, Klippo keeps your download list and settings for a future installation." />
+        <!-- Private, initially unset properties keep command-line options and upgrades from opting in. -->
+        <Control Id="DeleteData" Type="CheckBox" Property="KlippoDeleteData" CheckBoxValue="1"
+                 X="20" Y="116" Width="330" Height="20" Text="{\WixUI_Font_Title}&amp;Delete all Klippo app data" />
+        <Control Id="Consequences" Type="Text" X="34" Y="139" Width="315" Height="49"
+                 Text="Permanently delete your download history, settings, saved logins, backups, temporary data and browser integration settings for this Windows account." />
+        <Control Id="KeepFiles" Type="Text" X="34" Y="193" Width="315" Height="30"
+                 Text="Your downloaded files will stay on your computer." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Uninstall" Type="PushButton" X="196" Y="242" Width="85" Height="19" Text="&amp;Uninstall">
+          <Publish Event="DoAction" Value="CheckKlippoProfile" Order="1" Condition="KlippoDeleteData = 1" />
+          <Publish Event="SpawnDialog" Value="KlippoProfileBusy" Order="2" Condition="KlippoDeleteData = 1 AND NOT KlippoProfileReady" />
+          <Publish Property="KlippoCleanupApproved" Value="1" Order="3" Condition="KlippoDeleteData = 1 AND KlippoProfileReady = 1" />
+          <Publish Property="REMOVE" Value="ALL" Order="4" Condition="NOT KlippoDeleteData OR KlippoProfileReady = 1" />
+          <Publish Event="Remove" Value="ALL" Order="5" Condition="NOT KlippoDeleteData OR KlippoProfileReady = 1" />
+          <Publish Event="EndDialog" Value="Return" Order="6" Condition="NOT KlippoDeleteData OR KlippoProfileReady = 1" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="289" Y="242" Width="70" Height="19" Default="yes" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="KlippoProfileBusy" Width="300" Height="110" Title="Klippo data is in use">
+        <Control Id="Info" Type="Text" X="15" Y="15" Width="270" Height="53"
+                 Text="Setup cannot access your Klippo data safely. Exit Klippo from the system tray and try again, or leave the checkbox clear to keep your data." />
+        <Control Id="Ok" Type="PushButton" X="215" Y="78" Width="70" Height="19" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Dialog Id="KlippoCleanupWarning" Width="300" Height="110" Title="Klippo uninstalled">
+        <Control Id="Info" Type="Text" X="15" Y="15" Width="270" Height="56"
+                 Text="Klippo was uninstalled, but some app data could not be removed. Check the Klippo folder in your roaming app data after closing Klippo." />
+        <Control Id="Ok" Type="PushButton" X="215" Y="78" Width="70" Height="19" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
       <InstallUISequence>
         <Show Dialog="KlippoSetup" Before="ProgressDlg" Condition="NOT Installed AND NOT RESUME" />
+        <Show Dialog="KlippoRemove" Before="KlippoSetup"
+              Condition="Installed AND UILevel = 5 AND REMOVE ~= &quot;ALL&quot; AND NOT (UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+        <Show Dialog="override ResumeDlg" Before="ProgressDlg" Condition="Installed AND (RESUME OR (Preselected AND NOT (REMOVE ~= &quot;ALL&quot;)))" />
+        <Show Dialog="override MaintenanceWelcomeDlg" Before="ProgressDlg"
+              Condition="Installed AND NOT (RESUME OR Preselected OR PATCH OR (REMOVE ~= &quot;ALL&quot;))" />
+        <!-- ExecuteAction must have succeeded. Neither silent removal nor a major
+             upgrade visits the checkbox or runs this per-user cleanup. -->
+        <Custom Action="ClearKlippoProfile" After="ExecuteAction"
+                Condition="Installed AND UILevel = 5 AND KlippoCleanupApproved = 1 AND KlippoDeleteData = 1 AND KlippoProfileReady = 1 AND REMOVE ~= &quot;ALL&quot; AND NOT (UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+        <Show Dialog="KlippoCleanupWarning" After="ClearKlippoProfile" Condition="KlippoCleanupFailed" />
       </InstallUISequence>
       <DialogRef Id="ErrorDlg" />
       <DialogRef Id="FatalError" />
@@ -44,13 +99,12 @@
       <DialogRef Id="MsiRMFilesInUse" />
       <DialogRef Id="PrepareDlg" />
       <DialogRef Id="ProgressDlg" />
-      <DialogRef Id="ResumeDlg" />
       <DialogRef Id="UserExit" />
 
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
-      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="KlippoRemove" Order="2" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="OpenKlippo" Order="1"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed AND NOT ACTION = &quot;ADMIN&quot;" />

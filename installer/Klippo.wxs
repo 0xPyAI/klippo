@@ -12,6 +12,9 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/0xPyAI/klippo" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/0xPyAI/klippo/releases/latest" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- The default MSI entry runs with basic UI and skips the uninstall dialog.
+         Expose one per-user entry that explicitly requests the full MSI UI. -->
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <!-- Repair can ignore command-line properties. Keep restart policy in the MSI. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
@@ -39,6 +42,24 @@
 
     <!-- Per-user registry key paths keep repairs and upgrades in the same user profile. -->
     <Feature Id="Klippo" Title="Klippo" Level="1">
+      <Component Directory="INSTALLFOLDER" Id="InstalledApps" Guid="{B885866C-E6F2-4BFA-916A-6B1ACCAE567E}">
+        <RegistryKey Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\Klippo">
+          <RegistryValue Name="DisplayName" Value="[ProductName]" Type="string" KeyPath="yes" />
+          <RegistryValue Name="DisplayVersion" Value="[ProductVersion]" Type="string" />
+          <RegistryValue Name="DisplayIcon" Value="[INSTALLFOLDER]klippo.exe" Type="string" />
+          <RegistryValue Name="Publisher" Value="[Manufacturer]" Type="string" />
+          <RegistryValue Name="InstallLocation" Value="[INSTALLFOLDER]" Type="string" />
+          <RegistryValue Name="HelpLink" Value="[ARPHELPLINK]" Type="string" />
+          <RegistryValue Name="URLInfoAbout" Value="[ARPURLINFOABOUT]" Type="string" />
+          <RegistryValue Name="URLUpdateInfo" Value="[ARPURLUPDATEINFO]" Type="string" />
+          <RegistryValue Name="ModifyPath" Type="string"
+                         Value="&quot;[System64Folder]msiexec.exe&quot; /i [ProductCode] /qf /norestart" />
+          <RegistryValue Name="UninstallString" Type="string"
+                         Value="&quot;[System64Folder]msiexec.exe&quot; /x [ProductCode] /qf /norestart" />
+          <RegistryValue Name="QuietUninstallString" Type="string"
+                         Value="&quot;[System64Folder]msiexec.exe&quot; /x [ProductCode] /qn /norestart" />
+        </RegistryKey>
+      </Component>
       <Component Directory="INSTALLFOLDER" Id="DesktopApp" Guid="{C32B8460-257B-4780-8942-B2D10992E04B}">
         <File Id="KlippoExe" Source="$(var.KlippoExe)" />
         <File Id="Readme" Source="..\README.md" />

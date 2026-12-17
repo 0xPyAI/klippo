@@ -27,6 +27,23 @@ Choose **Download extension** to save a ZIP for your browser, or **Open folder**
 to use the unpacked files. Follow the [browser instructions](extension/README.md)
 to load the extension and check the connection.
 
+### Uninstall or start fresh
+
+Finish active downloads and exit Klippo from the system tray. In Windows
+**Settings > Apps > Installed apps**, choose **Klippo > Uninstall**. You can
+also open the installed version's MSI and choose **Remove**.
+
+Starting with 1.9.2, **Delete all Klippo app data** is unchecked by default.
+Leave it clear to keep your list and settings for a reinstall. To start
+fresh, check it and click **Uninstall**. After removal succeeds, Klippo
+clears its download history, settings, saved logins, backups, temporary
+data, and matching startup and browser registrations for your Windows account.
+Completed downloads and folders you chose outside the app profile are kept.
+You can remove the extension itself in your browser.
+
+Upgrades, repairs and silent uninstalls preserve the profile. If you have an
+older version, upgrade first to use this option.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/klippo-main-dark.png">
   <img src="docs/images/klippo-main.png" alt="Klippo download library with inline search, status filters, progress and speed">
@@ -440,8 +457,9 @@ repository root in Windows PowerShell.
 .\installer\build.ps1
 ```
 
-The script builds the release executable, restores the pinned WiX packages,
-and checks the contents of the MSI by extracting it into a temporary folder.
+The script builds Klippo and the cleanup DLL, restores the pinned WiX
+packages, checks the uninstall conditions in a read-only MSI session
+and verifies the packaged files by extracting them into a temporary folder.
 It places the installer and a SHA-256 checksum in `dist\`. The .NET SDK
 is only needed to build the installer. To use a separate Cargo build folder,
 pass `-TargetDir target\installer-cargo`.
@@ -488,7 +506,7 @@ klippo.exe uninstall-host
 ## Tests
 
 ```powershell
-cargo test
+cargo test --workspace
 ```
 
 For tests of the whole program, `KLIPPO_TEST_LOG=<file>` makes Klippo write

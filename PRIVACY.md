@@ -34,6 +34,11 @@ Klippo uses the data only to download the file that you chose, from the
 server that serves it. Klippo keeps its download list and settings on your
 computer (`%APPDATA%\Klippo`). Nothing is sold or given to anyone.
 
+Uninstalling keeps this profile by default. Select **Delete all Klippo app
+data** during an interactive uninstall to clear your history, settings,
+saved logins, backups and temporary data for this Windows account. Downloaded
+files are kept. Manage the extension itself in your browser.
+
 ## Connections that Klippo makes
 
 - The servers of the files that you download (and of the sites that you give
