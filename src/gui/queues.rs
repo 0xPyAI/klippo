@@ -164,9 +164,11 @@ impl KlippoApp {
 
     /// Puts files in a queue (or takes them out with `None`).
     pub fn set_queue(&mut self, ids: &[u64], queue: Option<u32>) {
+        // Finished files go only into synchronization queues, which check them again.
+        let sync = self.is_sync_queue(queue);
         for &id in ids {
             if let Some(item) = self.item_mut(id) {
-                item.queue = if item.status == DownloadStatus::Completed { None } else { queue };
+                item.queue = if item.status == DownloadStatus::Completed && !sync { None } else { queue };
             }
         }
         self.save_downloads();
@@ -202,6 +204,7 @@ impl KlippoApp {
         for item in self.downloads.iter_mut().filter(|d| d.queue == Some(id)) {
             item.retries_done = 0;
         }
+        self.start_sync_checks(id);
         self.queue_tick();
     }
 
@@ -260,7 +263,8 @@ impl KlippoApp {
                         item.retries_done += 1;
                     }
                 }
-                self.start_item(*id, false);
+                let fresh = self.sync_fresh.remove(id);
+                self.start_item(*id, fresh);
                 self.queue_did_work.insert(queue);
             }
 
@@ -271,7 +275,7 @@ impl KlippoApp {
                     && d.retries_done < cfg.retries
                     && !self.queue_skip.contains(&d.id)
             });
-            if active == 0 && waiting.is_empty() && !pending_retry {
+            if active == 0 && waiting.is_empty() && !pending_retry && !self.sync_checks_pending(queue) {
                 let did_work = self.queue_did_work.remove(&queue);
                 if cfg.stop_when_done || !did_work {
                     self.running_queues.remove(&queue);

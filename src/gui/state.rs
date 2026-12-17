@@ -366,6 +366,9 @@ pub struct DownloadItem {
     /// Result of the checksum check: Some(true) = matched, Some(false) = mismatch.
     #[serde(default)]
     pub verified: Option<bool>,
+    /// The server's size, date and ETag at the last download (for synchronization queues).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<crate::gui::sync::ServerVersion>,
 }
 
 impl DownloadItem {
@@ -1797,6 +1800,12 @@ pub struct KlippoApp {
     pub(crate) wake_timer: Option<crate::gui::power::WakeTimer>,
     /// The last wake timer error shown, so that it shows one time.
     pub(crate) wake_error: Option<String>,
+    /// Synchronization checks that wait for the server: probe id -> file id.
+    pub(crate) sync_checks: HashMap<u64, u64>,
+    /// Files that changed on the server: the queue downloads them from the start.
+    pub(crate) sync_fresh: HashSet<u64>,
+    /// Results of the running checks of each queue.
+    pub(crate) sync_tally: HashMap<u32, crate::gui::sync::SyncTally>,
     dirty_since: Option<Instant>,
 }
 
@@ -1911,6 +1920,9 @@ impl KlippoApp {
             #[cfg(windows)]
             wake_timer: None,
             wake_error: None,
+            sync_checks: HashMap::new(),
+            sync_fresh: HashSet::new(),
+            sync_tally: HashMap::new(),
             dirty_since: None,
         }
     }
@@ -2163,6 +2175,11 @@ impl KlippoApp {
         options
     }
 
+    /// The request options of a file in the list (cookies, referer, login, proxy).
+    pub(crate) fn request_options_for_item(&self, url: &str, id: u64) -> RequestOptions {
+        self.request_options_for(url, self.item(id))
+    }
+
     fn request_options_for(&self, url: &str, item: Option<&DownloadItem>) -> RequestOptions {
         // After an error, a download from the browser may retry through the browser's proxy.
         let proxy = match item.filter(|i| i.via_browser_proxy).and_then(|i| i.browser_proxy.clone()) {
@@ -2229,6 +2246,9 @@ impl KlippoApp {
     }
 
     fn apply_probe_result(&mut self, probe_id: u64, result: Result<Box<ProbeInfo>, String>) {
+        if self.take_sync_check(probe_id, &result) {
+            return;
+        }
         let ProbeState::Pending { probe_id: pending, ref url } = self.add.probe else { return };
         if pending != probe_id {
             return;
@@ -2453,6 +2473,7 @@ impl KlippoApp {
             expected_hash: String::new(),
             hash_algo: HashAlgo::default(),
             verified: None,
+            server_version: None,
         };
 
         self.downloads.push(item);
@@ -2921,6 +2942,11 @@ impl KlippoApp {
                     }
                 }
                 GuiEvent::ProbeResult { probe_id, result } => self.apply_probe_result(probe_id, result),
+                GuiEvent::Version { id, version } => {
+                    if let Some(item) = self.item_mut(id) {
+                        item.server_version = Some(version);
+                    }
+                }
                 GuiEvent::HashResult { id, result } => match result {
                     Ok(h) => {
                         // Verify against the checksum the user entered, if any.
@@ -2997,6 +3023,7 @@ impl KlippoApp {
                 save_path = target;
             }
         }
+        let keep_in_queue = self.is_sync_queue(self.item(id).and_then(|i| i.queue));
         if let Some(item) = self.item_mut(id) {
             item.status = DownloadStatus::Completed;
             // Streams may end in another container than planned (.ts -> .mp4).
@@ -3006,7 +3033,10 @@ impl KlippoApp {
             item.save_path = save_path.clone();
             item.speed_bps = 0.0;
             item.eta_seconds = None;
-            item.queue = None;
+            // A synchronization queue keeps its finished files, to check them at the next start.
+            if !keep_in_queue {
+                item.queue = None;
+            }
             item.retries_done = 0;
             if let Some(total) = item.total_size {
                 item.downloaded_bytes = total;

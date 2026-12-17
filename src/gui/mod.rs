@@ -12,6 +12,7 @@ pub mod tray;
 pub mod dnd;
 pub mod power;
 pub mod speed_rules;
+pub mod sync;
 pub mod update;
 pub mod views;
 

@@ -145,11 +145,18 @@ Klippo is an independent, free project.
   and a new name or folder chosen in the dialog is applied when it is done.
 - **Queues and Scheduler**: the Main download queue plus your own queues (New
   queue / Delete). Each queue has its own schedule: start once on a date,
-  daily or on chosen days, "start again every" N hours/minutes (periodic
-  synchronization), stop time, start on Klippo startup, files at the same
+  daily or on chosen days, "start again every" N hours/minutes, stop time,
+  start on Klippo startup, files at the same
   time, retries for failed files, reorder; when done: stop the queue, open
   a file, hang up, or exit. (Klippo does not turn the computer off.)
   "Download Later" lets you pick the queue.
+- **Periodic synchronization** (a queue's Schedule tab): finished files stay
+  in the queue, and each start of the queue (at its time, "start again
+  every", or Start now) asks the server for each file's size, date and ETag.
+  A file that changed on the server, or that is not on this computer any
+  more, downloads again from the start; the other files stay as they are.
+  The status line gives the count of changed and unchanged files. Finished
+  files can also be put into a synchronization queue later.
 - **Sleep and wake**: Windows does not go to sleep while files download
   (Options > Downloads > "Keep the computer awake while files download", on
   by default; the screen can still turn off). In the Scheduler, "Wake the

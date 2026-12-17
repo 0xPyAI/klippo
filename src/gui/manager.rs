@@ -55,6 +55,8 @@ pub struct ProbeInfo {
     pub total_size: Option<u64>,
     pub resumable: bool,
     pub content_type: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 #[derive(Debug)]
@@ -83,6 +85,11 @@ pub enum GuiEvent {
     Completed {
         id: u64,
         save_path: PathBuf,
+    },
+    /// The server's size, date and ETag of a finished file (for synchronization).
+    Version {
+        id: u64,
+        version: crate::gui::sync::ServerVersion,
     },
     ProbeResult {
         probe_id: u64,
@@ -315,6 +322,8 @@ async fn probe(url: &str, dir: &Path, request: RequestOptions) -> Result<ProbeIn
             total_size: engine.total_size,
             resumable: engine.resumable,
             content_type: engine.content_type.clone(),
+            etag: engine.etag.clone(),
+            last_modified: engine.last_modified.clone(),
         }),
     }
 }
@@ -518,6 +527,8 @@ async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink) {
 
     match *engine.status.read().await {
         EngineStatus::Completed => {
+            let version = crate::gui::sync::ServerVersion { size: engine.total_size, last_modified: engine.last_modified.clone(), etag: engine.etag.clone() };
+            sink.send(GuiEvent::Version { id, version });
             sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Completed, error: None });
             sink.send(GuiEvent::Completed { id, save_path: engine.output_path().to_path_buf() });
         }

@@ -186,8 +186,12 @@ fn schedule_tab(q: &mut QueueConfig, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.radio_value(&mut q.repeat_enabled, false, "One-time downloading");
         ui.add_space(40.0);
-        ui.radio_value(&mut q.repeat_enabled, true, "Periodic synchronization");
+        ui.radio_value(&mut q.repeat_enabled, true, "Periodic synchronization")
+            .on_hover_text("Finished files stay in the queue. Each start asks the server for their size, date and ETag, and downloads the changed files again.");
     });
+    if q.repeat_enabled {
+        ui.label(egui::RichText::new("Each start checks the finished files of this queue on the server and downloads the changed ones again.").size(11.0));
+    }
     ui.separator();
     ui.checkbox(&mut q.start_on_startup, "Start download on Klippo startup");
     ui.separator();
