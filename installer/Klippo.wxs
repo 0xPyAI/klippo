@@ -1,0 +1,104 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Klippo" Manufacturer="Klippo Team" Version="$(var.AppVersion)"
+           UpgradeCode="{568DF531-4727-4631-8CE1-E9AC26B6462E}"
+           Scope="perUser" InstallerVersion="500" Compressed="yes" Language="1033">
+    <SummaryInformation Description="Klippo video download helper for Windows x64" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Klippo is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="Klippo.exe" SourceFile="..\assets\klippo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Klippo.exe" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/0xPyAI/klippo/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/0xPyAI/klippo" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/0xPyAI/klippo/releases/latest" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- Repair can ignore command-line properties. Keep restart policy in the MSI. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <!-- Windows Installer does not replay command-line directory overrides during repair. -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="InstalledLocation" Root="HKCU" Key="Software\Klippo\Installer"
+                      Name="Location" Type="raw" />
+    </Property>
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Klippo">
+        <Directory Id="Extension" Name="extension">
+          <?foreach browser in chromium;firefox?>
+            <Directory Id="$(var.browser)" Name="$(var.browser)">
+              <Directory Id="$(var.browser)Icons" Name="icons" />
+            </Directory>
+          <?endforeach?>
+        </Directory>
+        <Directory Id="Docs" Name="docs">
+          <Directory Id="Images" Name="images" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Per-user registry key paths keep repairs and upgrades in the same user profile. -->
+    <Feature Id="Klippo" Title="Klippo" Level="1">
+      <Component Directory="INSTALLFOLDER" Id="DesktopApp" Guid="{C32B8460-257B-4780-8942-B2D10992E04B}">
+        <File Id="KlippoExe" Source="$(var.KlippoExe)" />
+        <File Id="Readme" Source="..\README.md" />
+        <File Id="Privacy" Source="..\PRIVACY.md" />
+        <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Klippo"
+                  Description="Klippo video download helper" Target="[#KlippoExe]"
+                  WorkingDirectory="INSTALLFOLDER" Icon="Klippo.exe" />
+        <RemoveFolder Id="RemoveApp" Directory="INSTALLFOLDER" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Klippo\Installer" Name="Version"
+                       Type="string" Value="[ProductVersion]" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Klippo\Installer" Name="Location"
+                       Type="string" Value="[INSTALLFOLDER]" />
+      </Component>
+
+      <Component Directory="Extension" Id="BrowserHelp" Guid="{843057E0-C639-44B5-AADB-A5C6BE147D74}">
+        <File Id="ExtensionHelp" Source="..\extension\README.md" />
+        <File Id="StoreGuide" Source="..\extension\STORE.md" />
+        <RemoveFolder Id="RemoveExtension" Directory="Extension" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Klippo\Installer" Name="BrowserHelp"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <!-- Ship the unpacked extensions with their stable IDs. Enabling one is a user choice. -->
+      <?foreach browser in chromium;firefox?>
+        <?if $(var.browser) = "chromium"?>
+          <?define FilesGuid="{3C425793-06DC-40F8-984A-AA7F1D5214D1}"?>
+          <?define IconsGuid="{A36E343E-1DD0-4A2A-A25F-1539979D08AD}"?>
+        <?else?>
+          <?define FilesGuid="{7CA3857B-2033-441C-80E9-E619DFC251CC}"?>
+          <?define IconsGuid="{17A21489-23AF-465B-950D-A9D0B7D9CF69}"?>
+        <?endif?>
+        <Component Directory="$(var.browser)" Id="$(var.browser)Extension" Guid="$(var.FilesGuid)">
+          <?foreach file in manifest.json;background.js;content.js;media_head.js;popup.html;popup.js;youtube_main.js?>
+            <File Id="$(var.browser)_$(var.file)" Source="..\extension\$(var.browser)\$(var.file)" />
+          <?endforeach?>
+          <RemoveFolder Id="Remove_$(var.browser)" Directory="$(var.browser)" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\Klippo\Installer" Name="$(var.browser)"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <Component Directory="$(var.browser)Icons" Id="$(var.browser)Artwork" Guid="$(var.IconsGuid)">
+          <?foreach size in 16;32;48;128?>
+            <File Id="$(var.browser)_$(var.size)" Source="..\extension\$(var.browser)\icons\icon$(var.size).png" />
+          <?endforeach?>
+          <RemoveFolder Id="Remove_$(var.browser)Icons" Directory="$(var.browser)Icons" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\Klippo\Installer" Name="$(var.browser)Icons"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <?undef FilesGuid?>
+        <?undef IconsGuid?>
+      <?endforeach?>
+
+      <Component Directory="Images" Id="HelpImages" Guid="{84BF11EC-E66D-4156-97E6-A6BD4C9ADDC9}">
+        <?foreach image in about;browser;download-info;grab-stream;logo-dark;logo;main-dark;main;options-downloads;options-streams;options-torrent;options;progress;properties;refresh;scheduler;sitegrabber;speed;torrent;tracks?>
+          <File Source="..\docs\images\klippo-$(var.image).png" />
+        <?endforeach?>
+        <RemoveFolder Id="RemoveImages" Directory="Images" On="uninstall" />
+        <RemoveFolder Id="RemoveDocs" Directory="Docs" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Klippo\Installer" Name="HelpImages"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+    <UIRef Id="KlippoUI" />
+  </Package>
+</Wix>
