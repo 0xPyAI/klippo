@@ -35,6 +35,8 @@ pub struct IpcMessage {
     pub quit_when_done: bool,
     /// The request came from the browser extension.
     pub from_browser: bool,
+    /// A toolbar connection check, never a request to open the window.
+    pub browser_ping: bool,
     /// The link was copied to the clipboard.
     pub from_clipboard: bool,
     /// The address is an HLS playlist even if its name does not end in `.m3u8`.
@@ -68,6 +70,9 @@ struct InstanceFile {
     port: u16,
     token: String,
     pid: u32,
+    // Earlier desktop versions would bring their window to the front on an empty message.
+    #[serde(default)]
+    accepts_browser_ping: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,7 +84,7 @@ struct Envelope {
 impl IpcMessage {
     /// True when the message asks for more than "show the window".
     pub fn is_request(&self) -> bool {
-        !self.url.trim().is_empty() || !self.batch_urls.is_empty() || self.start_queue || self.quit_when_done || self.adopt_path.is_some()
+        self.browser_ping || !self.url.trim().is_empty() || !self.batch_urls.is_empty() || self.start_queue || self.quit_when_done || self.adopt_path.is_some()
     }
 }
 
@@ -119,6 +124,14 @@ pub fn send_to_running_instance(message: &IpcMessage) -> bool {
     read_instance_file().is_some_and(|info| send_to(info.port, &info.token, message))
 }
 
+/// Forward only a connection signal. Opening the browser popup must never launch Klippo.
+pub fn notify_browser_ping() {
+    if let Some(info) = read_instance_file().filter(|info| info.accepts_browser_ping) {
+        let ping = IpcMessage { from_browser: true, browser_ping: true, ..Default::default() };
+        send_to(info.port, &info.token, &ping);
+    }
+}
+
 /// True when a running instance listens. Nothing is sent, so its window does
 /// not come to the front.
 pub fn instance_is_running() -> bool {
@@ -133,6 +146,10 @@ fn send_to(port: u16, token: &str, message: &IpcMessage) -> bool {
     line.push('\n');
     if stream.write_all(line.as_bytes()).is_err() {
         return false;
+    }
+    // The extension needs the native host's response even when the desktop is busy.
+    if message.browser_ping {
+        return true;
     }
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "ok"
@@ -257,7 +274,7 @@ impl IpcServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let port = listener.local_addr().ok()?.port();
         let token = random_token();
-        let info = InstanceFile { port, token: token.clone(), pid: std::process::id() };
+        let info = InstanceFile { port, token: token.clone(), pid: std::process::id(), accepts_browser_ping: true };
         let _ = std::fs::create_dir_all(app_data_dir());
         // In one step: a later launch that reads half a file would find no
         // instance and become a second one.
@@ -327,6 +344,17 @@ mod tests {
             let _ = tx.send(message);
         });
         (port, rx)
+    }
+
+    #[test]
+    fn popup_check_is_a_background_signal_only() {
+        let previous: InstanceFile = serde_json::from_str(r#"{"port":1,"pid":2,"token":"example"}"#).unwrap();
+        assert!(!previous.accepts_browser_ping);
+        let ping = IpcMessage { browser_ping: true, from_browser: true, ..Default::default() };
+        assert!(ping.is_request());
+        let (port, rx) = one_request("example", 4096);
+        assert!(send_to(port, "example", &ping));
+        assert_eq!(rx.recv().unwrap(), Some(ping));
     }
 
     #[test]

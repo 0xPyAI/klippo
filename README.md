@@ -21,10 +21,11 @@ If Klippo is running, finish your downloads and exit it from the system tray.
 Run the installer, then open **Klippo** from Start. The installer uses your
 Windows account and keeps your download history and settings in place.
 
-For optional browser capture, open **Settings > General** and click
-**Install** under **Browser integration**. Choose **Help > Browser extension
-folder** to find the bundled files and follow the
-[browser instructions](extension/README.md).
+For browser capture, open **Settings > General > Browser integration**.
+Select your browsers and click **Install** to register Klippo with Windows.
+Choose **Download extension** to save a ZIP for your browser, or **Open folder**
+to use the unpacked files. Follow the [browser instructions](extension/README.md)
+to load the extension and check the connection.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/klippo-main-dark.png">
@@ -344,6 +345,13 @@ folder** to find the bundled files and follow the
   get defaults, so updating never resets your settings.
 
 ### Browser integration
+- **Download extension** works offline. Choose the first option for Brave,
+  Chrome, Edge, Opera or Vivaldi, or choose **Firefox**. Both ZIPs match the
+  installed version of Klippo. **Show in folder** selects the saved ZIP.
+- **Windows registration ready** means Windows knows where to find Klippo.
+  **Repair** refreshes this registration. Open **Klippo Integration** in your
+  browser and check for **Connected**. With Klippo running, the settings
+  panel also confirms that it heard from the extension for one minute.
 - Native messaging host `org.klippo.downloader` for Chrome, Edge, Brave,
   Chromium-based browsers and Firefox.
 - Extension in `extension/` (Chromium MV3 and Firefox): takes over the
@@ -365,12 +373,11 @@ folder** to find the bundled files and follow the
   - **files that a page makes itself** (`blob:` and `data:` addresses), which
     no download manager can fetch: the browser saves them, then Klippo moves
     the file to the folder of its category and lists it as complete.
-- **Special keys**: hold the "prevent" key (Alt by default) when you
-  click a link to let the browser download it, or the "force" key (Ins by
-  default; both are set in Options > General > Keys...) to give Klippo a
-  link it would not take.
-- Four **context-menu items**, each one switched on or off in Options >
-  General > Edit...: Download with Klippo, Download last requested video,
+- Hold **Alt** while clicking a link to let the browser download it, or
+  **Insert** to send it to Klippo. Change these keys in **Settings >
+  General > Shortcuts**.
+- In **Settings > General > Context menus**, choose which browser menu
+  items to show. They include Download with Klippo, Download last requested video,
   Download videos from 10 last requested, and **Download all links** (all
   links of the page, or the selected ones, go to the batch dialog).
 - Captured downloads carry the browser's proxy, so Klippo can retry through
@@ -385,8 +392,8 @@ folder** to find the bundled files and follow the
   sends the chosen one to the "Download File Info" dialog. The toolbar popup
   shows the connection status and capture switch. Enable **Show media** to
   see the tab's video and audio choices in the popup. It is off by default.
-- **Customize download panels in browsers** (Options > General > Edit...),
-  two pages: the panel on web players (full or mini mode, the file
+- **Settings > General > Download panels** lets you customize the
+  panel on web players (full or mini mode, the file
   types it shows for, a minimum size, sites without the panel, protected
   content, "Don't capture downloads from web-players automatically") and the
   **panel for selected links**: select text with links on a page and a

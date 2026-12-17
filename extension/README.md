@@ -14,23 +14,39 @@ Store packages (Chrome Web Store, Edge Add-ons, Firefox Add-ons) come from
 `package.ps1`; see [STORE.md](STORE.md). The Chrome Web Store package has no
 YouTube downloads (the store does not allow them).
 
-## Chrome, Edge, Brave, Opera, Vivaldi
+## Set up the Windows connection
 
-1. Run `klippo.exe install-host` once or open **Settings > General** in
-   Klippo and click **Install** under **Browser integration**.
-2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`),
-   turn on **Developer mode**, click **Load unpacked** and select the
-   `chromium` folder.
-3. The extension ID must be `hkfpllhmbmikkeobmbnggbjloggpibef`. The `key` in
-   `manifest.json` fixes this ID, and the host manifest allows it.
-4. After you update the files, click the reload icon on the extension's card.
+In Klippo, open **Settings > General > Browser integration**. Select the
+browsers you use and click **Install**. If Windows registration is ready,
+continue below. Use **Repair** after moving Klippo or if registration is
+incomplete. You can also run `klippo.exe install-host` for all browsers.
+
+Under **Browser extension**, choose your browser group. **Download extension**
+saves a ZIP from this copy of Klippo, even offline. Click **Show in folder**
+to find it. If you already have the bundled files, **Open folder** and
+**Copy path** take you straight to the unpacked extension.
+
+## Brave, Chrome, Edge, Opera and Vivaldi
+
+1. Use the bundled `chromium` folder or extract the ZIP to a folder you can
+   keep. The browser will continue to use that folder.
+2. Open your browser's Extensions page, such as `brave://extensions/`,
+   `chrome://extensions/` or `edge://extensions/`. Turn on **Developer mode**
+   and click **Load unpacked**. Choose the folder containing `manifest.json`.
+3. Open **Klippo Integration** from the browser toolbar and check for
+   **Connected**. Reload any video tabs you already had open.
+
+The extension ID is `hkfpllhmbmikkeobmbnggbjloggpibef`. The manifest key
+preserves it in both the ZIP and the bundled folder. After updating the
+files, click the reload icon on the extension's card.
 
 ## Firefox
 
-1. Run `klippo.exe install-host`.
+1. Select **Firefox** in Klippo and save the ZIP or open the bundled folder.
 2. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary
-   Add-on** and select `firefox/manifest.json`. (Unsigned add-ons stay only
-   until Firefox restarts, except in Developer Edition / Nightly.)
+   Add-on** and select the ZIP or the bundled `firefox/manifest.json`.
+3. Open **Klippo Integration** and check for **Connected**. Repeat step 2
+   after restarting Firefox because the add-on is temporary.
 
 The `firefox` folder has the same scripts as `chromium`; only the manifest
 differs (Manifest V2). Copy the scripts again after you change them.

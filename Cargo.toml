@@ -1,6 +1,6 @@
 [package]
 name = "klippo"
-version = "1.9.0"
+version = "1.9.1"
 edition = "2021"
 authors = ["Klippo Team"]
 description = "High-performance multi-connection download accelerator in Rust"
@@ -63,8 +63,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Power",
 ] }
 
+[build-dependencies]
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
 [dev-dependencies]
 tempfile = "3"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [patch.crates-io]
 # eframe 0.30.0 with one change (vendor/eframe/KLIPPO-PATCH.md): dialog windows

@@ -1820,6 +1820,7 @@ pub struct KlippoApp {
     pub site_login_pass: String,
 
     pub options_active_tab: OptionsTab,
+    pub(crate) browser_setup: crate::gui::views::browser_setup::BrowserSetup,
     pub scheduler_active_tab: SchedulerTab,
     pub options_save_to_category: Category,
     /// A small dialog opened from an Options page.
@@ -1970,6 +1971,7 @@ impl KlippoApp {
             site_login_pass: String::new(),
 
             options_active_tab: OptionsTab::General,
+            browser_setup: Default::default(),
             scheduler_active_tab: SchedulerTab::Schedule,
             options_save_to_category: Category::General,
             options_sub: None,
@@ -3348,6 +3350,10 @@ impl KlippoApp {
     }
 
     pub fn handle_message(&mut self, msg: IpcMessage, ctx: Option<&egui::Context>) {
+        if msg.browser_ping {
+            self.browser_setup.extension_replied();
+            return;
+        }
         // "Refresh download address" waits for the link that the user clicks in the browser.
         if self.refresh_take_message(&msg) {
             self.set_status("New address from the browser: Klippo checks it");
@@ -3412,6 +3418,7 @@ impl KlippoApp {
 
     pub fn open_options(&mut self) {
         if !self.show_options_dialog {
+            self.browser_setup.refresh();
             self.settings.launch_on_startup = system::is_launch_on_startup();
             self.settings_backup = Some(self.settings.clone());
             self.show_options_dialog = true;

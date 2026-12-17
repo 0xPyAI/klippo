@@ -4,7 +4,7 @@
 //! and talks over stdin/stdout with 32-bit length-prefixed JSON messages.
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -137,9 +137,11 @@ fn write_message(stdout: &mut impl Write, resp: &ExtensionResponse) -> io::Resul
 
 /// Handles one request from the extension.
 pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
+    if req.action.as_deref() == Some("ping") {
+        return ExtensionResponse::new("ok", format!("Klippo {}", env!("CARGO_PKG_VERSION")));
+    }
     let settings = load_settings();
     match req.action.as_deref().unwrap_or("download") {
-        "ping" => ExtensionResponse::new("ok", format!("Klippo {}", env!("CARGO_PKG_VERSION"))),
         "config" => ExtensionResponse {
             file_types: Some(settings.file_types_extensions.clone()),
             exceptions: Some(settings.exceptions_servers.clone()),
@@ -262,12 +264,18 @@ fn make_stdio_private() {
 
 pub fn run_native_host() -> io::Result<()> {
     make_stdio_private();
+    let browser = std::env::args().skip(1).any(|arg| arg.starts_with("chrome-extension://") || arg == FIREFOX_EXTENSION_ID);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
     while let Some(buffer) = read_message(&mut stdin)? {
         let resp = match serde_json::from_slice::<ExtensionRequest>(&buffer) {
-            Ok(req) => handle_request(req),
+            Ok(req) => {
+                if browser && req.action.as_deref() == Some("ping") {
+                    crate::gui::ipc::notify_browser_ping();
+                }
+                handle_request(req)
+            }
             Err(e) => ExtensionResponse::new("error", format!("bad request: {}", e)),
         };
         write_message(&mut stdout, &resp)?;
@@ -276,7 +284,7 @@ pub fn run_native_host() -> io::Result<()> {
 }
 
 /// Which browser families to register the host for.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BrowserTargets {
     /// Chrome, and Chromium-based browsers that read Chrome's registry key (Opera, Vivaldi).
     pub chromium: bool,
@@ -289,6 +297,94 @@ impl BrowserTargets {
     pub fn all() -> Self {
         Self { chromium: true, edge: true, brave: true, firefox: true }
     }
+
+    fn keys(self) -> impl Iterator<Item = (&'static str, &'static str, bool)> {
+        [
+            (self.chromium, BROWSER_KEYS[0], "Chrome", false),
+            (self.chromium, BROWSER_KEYS[1], "Chromium", false),
+            (self.edge, BROWSER_KEYS[2], "Edge", false),
+            (self.brave, BROWSER_KEYS[3], "Brave", false),
+            (self.firefox, BROWSER_KEYS[4], "Firefox", true),
+        ]
+        .into_iter()
+        .filter_map(|(selected, key, label, firefox)| selected.then_some((key, label, firefox)))
+    }
+}
+
+fn chrome_origins(extension_ids: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = extension_ids
+        .iter()
+        .map(|s| s.trim().trim_start_matches("chrome-extension://").trim_end_matches('/').to_string())
+        .filter(|s| s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c)))
+        .collect();
+    for known in std::iter::once(BUNDLED_EXTENSION_ID).chain(STORE_EXTENSION_IDS.iter().copied()) {
+        if !ids.iter().any(|i| i == known) {
+            ids.push(known.to_string());
+        }
+    }
+    ids.iter().map(|id| format!("chrome-extension://{}/", id)).collect()
+}
+
+/// Windows registration and a successful connection from the extension are separate checks.
+#[derive(Default, Debug)]
+pub struct Registration {
+    pub ready: Vec<&'static str>,
+    pub missing: Vec<&'static str>,
+}
+
+fn valid_manifest(path: &Path, exe: &Path, allowed: &str, expected: &[String]) -> bool {
+    let Ok(file) = std::fs::read(path) else { return false };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&file) else { return false };
+    value["name"] == HOST_NAME
+        && value["type"] == "stdio"
+        && value["path"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(&exe.to_string_lossy()))
+        && value[allowed].as_array().is_some_and(|entries| expected.iter().all(|id| entries.iter().any(|item| item == id)))
+}
+
+#[cfg(windows)]
+fn registry_matches(key: &str, manifest: &Path) -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let key: Vec<u16> = format!(r"{key}\{HOST_NAME}").encode_utf16().chain([0]).collect();
+    let expected = manifest.to_string_lossy();
+    let mut value = vec![0u16; expected.encode_utf16().count() + 1];
+    let mut bytes = (value.len() * size_of::<u16>()) as u32;
+    // SAFETY: the key is NUL-terminated, a null name selects the default value,
+    // and bytes is the capacity of the writable UTF-16 buffer in bytes.
+    let result = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), std::ptr::null(), RRF_RT_REG_SZ, std::ptr::null_mut(), value.as_mut_ptr().cast(), &mut bytes)
+    };
+    result == 0 && String::from_utf16_lossy(&value).trim_end_matches('\0').eq_ignore_ascii_case(&expected)
+}
+
+#[cfg(not(windows))]
+fn registry_matches(_: &str, _: &Path) -> bool {
+    false
+}
+
+fn inspect_registration(
+    dir: &Path, exe: &Path, ids: &[String], targets: BrowserTargets, registered: impl Fn(&str, &Path) -> bool,
+) -> Registration {
+    let chrome = dir.join(format!("{HOST_NAME}.json"));
+    let moz = dir.join(format!("{HOST_NAME}.moz.json"));
+    let chrome_ok = valid_manifest(&chrome, exe, "allowed_origins", &chrome_origins(ids));
+    let moz_ok = valid_manifest(&moz, exe, "allowed_extensions", &[FIREFOX_EXTENSION_ID.to_owned()]);
+    let mut result = Registration::default();
+    for (key, browser, firefox) in targets.keys() {
+        let (manifest, valid) = if firefox { (&moz, moz_ok) } else { (&chrome, chrome_ok) };
+        if valid && registered(key, manifest) {
+            result.ready.push(browser);
+        } else {
+            result.missing.push(browser);
+        }
+    }
+    result
+}
+
+pub fn registration(extension_ids: &[String], targets: BrowserTargets) -> Registration {
+    let Ok(exe) = std::env::current_exe() else {
+        return Registration { ready: vec![], missing: targets.keys().map(|(_, label, _)| label).collect() };
+    };
+    inspect_registration(&host_dir(), &exe, extension_ids, targets, registry_matches)
 }
 
 fn host_dir() -> PathBuf {
@@ -308,21 +404,14 @@ fn reg(args: &[&str]) -> bool {
 
 /// Writes the host manifests and registry keys. Returns a short report.
 pub fn register_native_host_for(extension_ids: &[String], targets: BrowserTargets) -> io::Result<String> {
+    if targets.keys().next().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Select at least one browser."));
+    }
     let current_exe = std::env::current_exe()?;
     let dir = host_dir();
     std::fs::create_dir_all(&dir)?;
 
-    let mut ids: Vec<String> = extension_ids
-        .iter()
-        .map(|s| s.trim().trim_start_matches("chrome-extension://").trim_end_matches('/').to_string())
-        .filter(|s| s.len() == 32 && s.chars().all(|c| ('a'..='p').contains(&c)))
-        .collect();
-    for known in std::iter::once(BUNDLED_EXTENSION_ID).chain(STORE_EXTENSION_IDS.iter().copied()) {
-        if !ids.iter().any(|i| i == known) {
-            ids.push(known.to_string());
-        }
-    }
-    let origins: Vec<String> = ids.iter().map(|id| format!("chrome-extension://{}/", id)).collect();
+    let origins = chrome_origins(extension_ids);
     let firefox_ids: Vec<&str> = vec![FIREFOX_EXTENSION_ID];
 
     let mut ok = Vec::new();
@@ -348,21 +437,8 @@ pub fn register_native_host_for(extension_ids: &[String], targets: BrowserTarget
         });
         std::fs::write(&moz_manifest, serde_json::to_string_pretty(&manifest)?)?;
 
-        let mut keys: Vec<(&str, &PathBuf, &str)> = Vec::new();
-        if targets.chromium {
-            keys.push((BROWSER_KEYS[0], &chrome_manifest, "Chrome"));
-            keys.push((BROWSER_KEYS[1], &chrome_manifest, "Chromium"));
-        }
-        if targets.edge {
-            keys.push((BROWSER_KEYS[2], &chrome_manifest, "Edge"));
-        }
-        if targets.brave {
-            keys.push((BROWSER_KEYS[3], &chrome_manifest, "Brave"));
-        }
-        if targets.firefox {
-            keys.push((BROWSER_KEYS[4], &moz_manifest, "Firefox"));
-        }
-        for (key, manifest, browser) in keys {
+        for (key, browser, firefox) in targets.keys() {
+            let manifest = if firefox { &moz_manifest } else { &chrome_manifest };
             let full = format!("HKCU\\{}\\{}", key, name);
             let value = manifest.to_string_lossy().to_string();
             let done = reg(&["add", &full, "/ve", "/t", "REG_SZ", "/d", &value, "/f"]);
@@ -377,22 +453,15 @@ pub fn register_native_host_for(extension_ids: &[String], targets: BrowserTarget
         }
     }
 
-    let mut report = format!("Browser integration registered for: {}", if ok.is_empty() { "none".to_string() } else { ok.join(", ") });
     if !failed.is_empty() {
-        report.push_str(&format!(" (failed: {})", failed.join(", ")));
+        return Err(io::Error::other(format!("Could not register {}", failed.join(", "))));
     }
-    Ok(report)
+    Ok(format!("Registered for {}", ok.join(", ")))
 }
 
-/// True when the browser host manifest points at this program.
+/// True if at least one browser can find this program's host manifest.
 pub fn is_registered() -> bool {
-    let manifest = host_dir().join(format!("{}.json", HOST_NAME));
-    let Ok(text) = std::fs::read_to_string(manifest) else { return false };
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v["path"].as_str().map(|p| p.eq_ignore_ascii_case(&exe)))
-        .unwrap_or(false)
+    !registration(&[], BrowserTargets::all()).ready.is_empty()
 }
 
 /// CLI `install-host`: every browser, with the IDs saved in the settings.
@@ -433,6 +502,59 @@ pub fn extension_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brave_needs_its_own_registry_key_and_a_matching_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let exe = dir.join("klippo.exe");
+        let file = dir.join(format!("{HOST_NAME}.json"));
+        let targets = BrowserTargets { brave: true, ..Default::default() };
+        let check = |key: &str, path: &Path| key == BROWSER_KEYS[3] && path == file;
+        let status = || inspect_registration(dir, &exe, &[], targets, check);
+        assert_eq!(status().missing, ["Brave"]);
+        let mut manifest = serde_json::json!({
+            "name": HOST_NAME,
+            "type": "stdio",
+            "path": exe,
+            "allowed_origins": chrome_origins(&[]),
+        });
+        let write = |m: &serde_json::Value| std::fs::write(&file, m.to_string()).unwrap();
+        write(&manifest);
+        assert_eq!(status().ready, ["Brave"]);
+        assert_eq!(inspect_registration(dir, &exe, &[], targets, |_, _| false).missing, ["Brave"]);
+        let all = inspect_registration(dir, &exe, &[], BrowserTargets::all(), check);
+        assert_eq!(all.ready, ["Brave"]);
+        assert_eq!(all.missing, ["Chrome", "Chromium", "Edge", "Firefox"]);
+        let extra_id = "a".repeat(32);
+        assert_eq!(inspect_registration(dir, &exe, &[extra_id], targets, check).missing, ["Brave"]);
+        manifest["path"] = "old-copy.exe".into();
+        write(&manifest);
+        assert_eq!(status().missing, ["Brave"]);
+        manifest["path"] = serde_json::json!(exe);
+        manifest["allowed_origins"] = serde_json::json!([]);
+        write(&manifest);
+        assert_eq!(status().missing, ["Brave"]);
+        std::fs::write(&file, "malformed").unwrap();
+        assert_eq!(status().missing, ["Brave"]);
+    }
+
+    #[test]
+    fn firefox_checks_its_own_manifest_and_extension_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let exe = dir.join("klippo.exe");
+        let file = dir.join(format!("{HOST_NAME}.moz.json"));
+        let targets = BrowserTargets { firefox: true, ..Default::default() };
+        let status = || inspect_registration(dir, &exe, &[], targets, |key, path| key == BROWSER_KEYS[4] && path == file);
+        for id in ["other", FIREFOX_EXTENSION_ID] {
+            let manifest = serde_json::json!({
+                "name": HOST_NAME, "type": "stdio", "path": exe, "allowed_extensions": [id],
+            });
+            std::fs::write(&file, manifest.to_string()).unwrap();
+            assert_eq!(status().ready == ["Firefox"], id == FIREFOX_EXTENSION_ID);
+        }
+    }
 
     #[test]
     fn detects_browser_launch_arguments() {
