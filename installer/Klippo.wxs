@@ -15,9 +15,14 @@
     <!-- The default MSI entry runs with basic UI and skips the uninstall dialog.
          Expose one per-user entry that explicitly requests the full MSI UI. -->
     <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
-    <!-- Repair can ignore command-line properties. Keep restart policy in the MSI. -->
+    <!-- Keep the manual FilesInUse fallback. A window close request can send
+         Klippo to the tray, so Restart Manager must not try to shut it down. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
-    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="KLIPPO_INSTALLED_VERSION">
+      <RegistrySearch Id="InstalledVersion" Root="HKCU" Key="Software\Klippo\Installer"
+                      Name="Version" Type="raw" />
+    </Property>
     <!-- Windows Installer does not replay command-line directory overrides during repair. -->
     <Property Id="INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="InstalledLocation" Root="HKCU" Key="Software\Klippo\Installer"

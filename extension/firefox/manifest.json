@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Klippo Integration",
-  "version": "1.9.2",
+  "version": "1.9.3",
   "description": "Sends browser downloads and the videos you watch (YouTube too) to the Klippo download manager.",
   "web_accessible_resources": [
     "youtube_main.js"

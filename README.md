@@ -17,9 +17,23 @@ Klippo is an independent, free project.
 ## Install on Windows
 
 Download the **Windows x64 MSI** from [GitHub Releases](https://github.com/0xPyAI/klippo/releases/latest).
-If Klippo is running, finish your downloads and exit it from the system tray.
-Run the installer, then open **Klippo** from Start. The installer uses your
-Windows account and keeps your download history and settings in place.
+Run the installer, then open **Klippo** from Start. Setup installs Klippo
+for your Windows account.
+
+### Update an existing installation
+
+Install the newer MSI over your current version. Your download history,
+settings and browser integration are preserved.
+
+1. Finish active downloads. Choose **Tasks > Exit** in Klippo or right-click
+   its icon in the Windows system tray and choose **Exit**. Closing the
+   window can leave Klippo running.
+2. Open the new MSI. Starting with the 1.9.3 installer, **Update Klippo**
+   shows the installed and new versions. Choose **Update**.
+3. If setup still detects Klippo, exit it and select **Retry**. You can also
+   **Cancel** and update later. Silent updates stop if Klippo is running.
+
+### Browser integration
 
 For browser capture, open **Settings > General > Browser integration**.
 Select your browsers and click **Install** to register Klippo with Windows.

@@ -1,4 +1,4 @@
-//! Per-user custom actions kept inside the MSI, so removal can finish before data is cleared.
+//! Per-user MSI checks and the optional cleanup after a successful uninstall.
 #![cfg(windows)]
 
 mod files;
@@ -61,10 +61,20 @@ fn install_dir(session: MSIHANDLE) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&buffer[..size as usize])))
 }
 
-// Both entry points run in the user's UI sequence. Never unwind into Windows Installer.
+// Never unwind into Windows Installer.
 fn set_flag(session: MSIHANDLE, key: windows_sys::core::PCWSTR, set: bool) -> u32 {
     // SAFETY: these two terminated strings remain live until MsiSetPropertyW returns.
     unsafe { MsiSetPropertyW(session, key, if set { w!("1") } else { w!("") }) }
+}
+
+/// Check the same per-user mutex as the running GUI, even when its window is hidden.
+/// No profile files are read. If the mutex is unavailable, MSI still checks files in use.
+#[no_mangle]
+pub extern "system" fn CheckRunning(session: MSIHANDLE) -> u32 {
+    let running = std::panic::catch_unwind(|| {
+        profile_dir().is_ok_and(|dir| InstanceLock::for_profile(&dir).is_none())
+    });
+    set_flag(session, w!("KlippoRunning"), matches!(running, Ok(true)))
 }
 
 /// Block a destructive removal while Klippo could still write its history back.

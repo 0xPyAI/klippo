@@ -1,6 +1,6 @@
 [package]
 name = "klippo"
-version = "1.9.2"
+version = "1.9.3"
 edition = "2021"
 authors = ["Klippo Team"]
 description = "High-performance multi-connection download accelerator in Rust"

@@ -23,8 +23,8 @@ function Test-KlippoPackage([string]$Path, [string]$ExpectedVersion) {
         $properties.ALLUSERS) {
         throw 'Expected the matching per-user Klippo x64 package.'
     }
-    if ($properties.REBOOT -ne 'ReallySuppress' -or $properties.MSIRESTARTMANAGERCONTROL -ne 'DisableShutdown') {
-        throw 'The MSI must disable automatic restarts and application shutdown.'
+    if ($properties.REBOOT -ne 'ReallySuppress' -or $properties.MSIRESTARTMANAGERCONTROL -ne 'Disable') {
+        throw 'The MSI must suppress automatic restarts and use the manual files-in-use prompt.'
     }
 }
 
@@ -65,6 +65,7 @@ try {
     )
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $msi -PathType Leaf)) { throw 'MSI build failed.' }
     Test-KlippoPackage $msi $version
+    & "$PSScriptRoot\verify-upgrade.ps1" -Path $msi
     & "$PSScriptRoot\verify-uninstall.ps1" -Path $msi
 
     # An administrative image extracts the embedded cabinet without registering the product.
