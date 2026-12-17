@@ -14,6 +14,18 @@ torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
+## Install on Windows
+
+Download the **Windows x64 MSI** from [GitHub Releases](https://github.com/0xPyAI/klippo/releases/latest).
+If Klippo is running, finish your downloads and exit it from the system tray.
+Run the installer, then open **Klippo** from Start. The installer uses your
+Windows account and keeps your download history and settings in place.
+
+For optional browser capture, open **Settings > General** and click
+**Install** under **Browser integration**. Choose **Help > Browser extension
+folder** to find the bundled files and follow the
+[browser instructions](extension/README.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/klippo-main-dark.png">
   <img src="docs/images/klippo-main.png" alt="Klippo download library with inline search, status filters, progress and speed">
@@ -411,6 +423,21 @@ accessibility patches (see their `KLIPPO-PATCH.md`): every dialog window gets
 an accessibility tree, a click opens a submenu, and text boxes accept "set
 value". Screen readers, voice control and Windows UI Automation can then use
 every window, menu and field.
+
+### Windows installer
+
+With the x64 Rust toolchain and .NET SDK 9 installed, run this from the
+repository root in Windows PowerShell.
+
+```powershell
+.\installer\build.ps1
+```
+
+The script builds the release executable, restores the pinned WiX packages,
+and checks the contents of the MSI by extracting it into a temporary folder.
+It places the installer and a SHA-256 checksum in `dist\`. The .NET SDK
+is only needed to build the installer. To use a separate Cargo build folder,
+pass `-TargetDir target\installer-cargo`.
 
 ## Command line
 
