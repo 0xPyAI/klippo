@@ -2,9 +2,7 @@ use eframe::egui::{self, Context, RichText, Sense, Vec2};
 
 use super::dialog_window;
 use super::classic_ui::{button, group_box};
-use crate::gui::icons::{self, ToolIcon};
 use crate::gui::state::{app_data_dir, KlippoApp};
-use crate::gui::theme;
 
 const NOTICE: &str = "Klippo is an independent download manager modeled on the look and behavior of \
                       a classic download manager. It is not made by Tonec FZE and contains none of its code or images.";
@@ -24,7 +22,8 @@ pub fn render_about_modal(app: &mut KlippoApp, ctx: &Context) {
             ui.set_max_width(348.0);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                icons::tool(ui.painter(), rect, ToolIcon::Resume, true, &theme::current(ui.ctx()));
+                let logo = crate::gui::logo_texture(ui.ctx(), 44.0);
+                ui.painter().image(logo.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Klippo").size(22.0));
                     ui.label(format!("Version: {}", env!("CARGO_PKG_VERSION")));
