@@ -823,6 +823,8 @@ pub struct AppSettings {
     pub speed_rules_enabled: bool,
     /// The first rule that applies sets the limit for all downloads.
     pub speed_rules: Vec<crate::gui::speed_rules::SpeedRule>,
+    /// Options > Downloads: Windows does not go to sleep while files download.
+    pub keep_awake: bool,
 }
 
 impl Default for AppSettings {
@@ -979,6 +981,7 @@ impl Default for AppSettings {
             last_update_check: 0,
             speed_rules_enabled: false,
             speed_rules: Vec::new(),
+            keep_awake: true,
         }
     }
 }
@@ -1785,6 +1788,15 @@ pub struct KlippoApp {
     pub(crate) applied_limit_bps: Option<u64>,
     /// When the speed rules were last looked at.
     pub(crate) speed_rules_checked: Option<Instant>,
+    /// When sleep and the wake timer were last looked at.
+    pub(crate) power_checked: Option<Instant>,
+    /// Klippo asks Windows to stay awake now.
+    pub(crate) system_awake: bool,
+    /// Wakes the computer for the next queue with "Wake the computer".
+    #[cfg(windows)]
+    pub(crate) wake_timer: Option<crate::gui::power::WakeTimer>,
+    /// The last wake timer error shown, so that it shows one time.
+    pub(crate) wake_error: Option<String>,
     dirty_since: Option<Instant>,
 }
 
@@ -1894,6 +1906,11 @@ impl KlippoApp {
             update_auto: false,
             applied_limit_bps: Some(limit_bps),
             speed_rules_checked: None,
+            power_checked: None,
+            system_awake: false,
+            #[cfg(windows)]
+            wake_timer: None,
+            wake_error: None,
             dirty_since: None,
         }
     }

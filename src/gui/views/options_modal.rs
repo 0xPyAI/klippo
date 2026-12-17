@@ -357,6 +357,8 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
         ui.checkbox(&mut s.queue_panel_on_later, "Show queue selection panel on pressing \"Download Later\" button");
         ui.checkbox(&mut s.queue_panel_on_batch, "Show queue selection panel on closing batch download dialogs");
         ui.checkbox(&mut s.ignore_time_changes, "Ignore file modification time changes when resuming a download");
+        ui.checkbox(&mut s.keep_awake, "Keep the computer awake while files download")
+            .on_hover_text("Windows does not go to sleep while a download runs. The screen can still turn off.");
         ui.separator();
         ui.label("If a duplicate download link is added:");
         let combo = egui::ComboBox::from_id_salt("dup_action").width(ui.available_width() - 8.0).selected_text(s.duplicate_action.label()).show_ui(ui, |ui| {

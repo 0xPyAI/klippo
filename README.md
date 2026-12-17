@@ -150,6 +150,15 @@ Klippo is an independent, free project.
   time, retries for failed files, reorder; when done: stop the queue, open
   a file, hang up, or exit. (Klippo does not turn the computer off.)
   "Download Later" lets you pick the queue.
+- **Sleep and wake**: Windows does not go to sleep while files download
+  (Options > Downloads > "Keep the computer awake while files download", on
+  by default; the screen can still turn off). In the Scheduler, "Wake the
+  computer" sets a Windows wake timer one minute before a queue's start time,
+  and Klippo keeps the computer awake until the queue starts. Klippo must
+  run (it can wait in the notification area), the computer must be asleep or
+  hibernated (not shut down), and Windows must allow wake timers (Power
+  Options > Sleep > Allow wake timers: Enable); the Scheduler shows a warning
+  when the power plan does not allow them.
 - **Duplicate download link**: add with a numbered name, overwrite the
   existing file, or show/resume the existing download; "remember my selection".
 - **Connecting to the site**: an HTTP 401 opens a login prompt with the
