@@ -4,7 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,6 +40,10 @@ struct Behavior {
     status_override: Option<u16>,
     /// The first N probes (`bytes=0-0`) get HTTP 503.
     fail_probes: usize,
+    /// Extra raw header lines of the 503 answers, each ending in CRLF.
+    fail_headers: String,
+    /// The total size that the Content-Range of the body answers gives (the probe gives the real size).
+    body_total: Option<usize>,
 }
 
 /// Serves `data`; returns the address and a counter of body (non-probe) requests.
@@ -89,7 +93,7 @@ async fn serve(data: Arc<Vec<u8>>, behavior: Behavior) -> (SocketAddr, Arc<Atomi
                 if !is_probe {
                     let nth = counter.fetch_add(1, Ordering::SeqCst);
                     if nth < b.fail_first {
-                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let resp = format!("HTTP/1.1 503 Service Unavailable\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", b.fail_headers);
                         let _ = socket.write_all(resp.as_bytes()).await;
                         return;
                     }
@@ -100,7 +104,8 @@ async fn serve(data: Arc<Vec<u8>>, behavior: Behavior) -> (SocketAddr, Arc<Atomi
                     Some(_) if b.ranges && total == 0 => ("416 Range Not Satisfiable", Vec::new(), Some("bytes */0".to_string())),
                     Some((s, e)) if b.ranges && s <= e && s < total => {
                         let e = e.min(total - 1);
-                        ("206 Partial Content", data[s..=e].to_vec(), Some(format!("bytes {}-{}/{}", s, e, total)))
+                        let shown = if is_probe { total } else { b.body_total.unwrap_or(total) };
+                        ("206 Partial Content", data[s..=e].to_vec(), Some(format!("bytes {}-{}/{}", s, e, shown)))
                     }
                     _ => ("200 OK", data.to_vec(), None),
                 };
@@ -549,4 +554,184 @@ async fn unauthorized_reports_realm() {
     let err = engine.run().await.expect_err("401 must fail");
     let msg = err.to_string();
     assert!(msg.contains("HTTP 401") && msg.contains("realm \"Members area\""), "{}", msg);
+}
+
+#[tokio::test]
+async fn content_disposition_with_utf8_letters_names_the_file() {
+    // Many servers send the name as plain UTF-8, not in the `filename*` form.
+    let behavior = Behavior {
+        extra_headers: "Content-Disposition: attachment; filename=\"R\u{e9}sum\u{e9} \u{2013} \u{5c65}\u{6b74}\u{66f8}.pdf\"\r\n".to_string(),
+        ..ranged()
+    };
+    let (addr, _) = serve(Arc::new(b"cv".to_vec()), behavior).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = DownloadEngine::new(&format!("http://{}/get?id=3", addr), Some(dir.path()), None, 2, 0);
+    engine.run().await.expect("download");
+    assert_eq!(engine.suggested_filename(), "R\u{e9}sum\u{e9} \u{2013} \u{5c65}\u{6b74}\u{66f8}.pdf");
+    assert_eq!(fs::read(dir.path().join("R\u{e9}sum\u{e9} \u{2013} \u{5c65}\u{6b74}\u{66f8}.pdf")).unwrap(), b"cv");
+}
+
+#[tokio::test]
+async fn retry_after_of_a_busy_server_is_obeyed() {
+    let data = payload(64 * 1024);
+    let behavior = Behavior { fail_first: 1, fail_headers: "Retry-After: 2\r\n".to_string(), ..ranged() };
+    let (addr, requests) = serve(data.clone(), behavior).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = DownloadEngine::new(&format!("http://{}/wait.bin", addr), Some(dir.path()), None, 1, 0);
+    let started = Instant::now();
+    engine.run().await.expect("the part is tried again after the pause");
+    let elapsed = started.elapsed();
+    // Without the header the second attempt comes after 1 s.
+    assert!(elapsed >= Duration::from_millis(1900), "the second attempt came after {:?}", elapsed);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(sha(&fs::read(dir.path().join("wait.bin")).unwrap()), sha(&data));
+}
+
+#[tokio::test]
+async fn a_file_that_changes_on_the_server_stops_the_download() {
+    // The parts report another total size than the first request did.
+    let data = payload(1024 * 1024);
+    let behavior = Behavior { body_total: Some(data.len() + 10), ..ranged() };
+    let (addr, _) = serve(data.clone(), behavior).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = DownloadEngine::new(&format!("http://{}/replaced.bin", addr), Some(dir.path()), None, 4, 0);
+    let err = engine.run().await.expect_err("parts of two files must not be joined");
+    assert!(err.to_string().contains("changed during the download"), "{}", err);
+    assert_eq!(*engine.status.read().await, EngineStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_cut_file_with_a_complete_record_is_downloaded_again() {
+    let data = payload(1024 * 1024);
+    let (addr, _) = serve(data.clone(), ranged()).await;
+    let url = format!("http://{}/cut.bin", addr);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("cut.bin");
+    let total = data.len() as u64;
+
+    // The record says that every byte is on the disk, but the file has 1000 bytes.
+    fs::write(&target, vec![0u8; 1000]).unwrap();
+    let mut seg = Segment::new(0, 0, total - 1);
+    seg.current_offset = total;
+    ResumeManager::new(&target).save_state(&url, Some(total), None, None, &[seg]).unwrap();
+    let mut engine = DownloadEngine::new(&url, Some(dir.path()), None, 4, 0);
+    engine.run().await.expect("download");
+    assert_eq!(sha(&fs::read(&target).unwrap()), sha(&data));
+
+    // A record with a gap between its parts: the bytes of the gap would stay zero.
+    fs::write(&target, vec![0u8; data.len()]).unwrap();
+    let mut first = Segment::new(0, 0, 99_999);
+    first.current_offset = 100_000;
+    let mut last = Segment::new(1, 200_000, total - 1);
+    last.current_offset = total;
+    ResumeManager::new(&target).save_state(&url, Some(total), None, None, &[first, last]).unwrap();
+    let mut engine = DownloadEngine::new(&url, Some(dir.path()), None, 4, 0);
+    engine.run().await.expect("download");
+    assert_eq!(sha(&fs::read(&target).unwrap()), sha(&data));
+}
+
+#[tokio::test]
+async fn splits_during_writes_keep_every_byte() {
+    let data = payload(6 * 1024 * 1024);
+    let (addr, _) = serve(data.clone(), ranged()).await;
+    let url = format!("http://{}/split.bin", addr);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("split.bin");
+    let total = data.len() as u64;
+
+    // A record with one large part to do: the free connections take halves of
+    // it again and again while its data is written.
+    let mut file = vec![0u8; data.len()];
+    file[..100_000].copy_from_slice(&data[..100_000]);
+    fs::write(&target, &file).unwrap();
+    let mut done = Segment::new(0, 0, 99_999);
+    done.current_offset = 100_000;
+    let rest = Segment::new(1, 100_000, total - 1);
+    ResumeManager::new(&target).save_state(&url, Some(total), None, None, &[done, rest]).unwrap();
+
+    let mut engine = DownloadEngine::new(&url, Some(dir.path()), None, 8, 3 * 1024 * 1024);
+    engine.set_min_split_size(4096);
+    engine.run().await.expect("download");
+    assert_eq!(engine.downloaded_bytes().await, total, "each byte is counted one time");
+    let parts = engine.segments.read().await.len();
+    assert!(parts > 8, "the large part was split ({} parts)", parts);
+    assert_eq!(sha(&fs::read(&target).unwrap()), sha(&data));
+    assert!(!ResumeManager::new(&target).exists(), "no record stays after completion");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_with_connections_is_sparse_until_it_is_complete() {
+    use std::fs::File;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Path;
+    /// True when the volume of `dir` has sparse files (NTFS and ReFS have, FAT32 and exFAT do not).
+    fn volume_has_sparse_files(dir: &Path) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+        const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
+        let probe = File::create(dir.join("volume-probe")).unwrap();
+        let mut flags = 0u32;
+        // SAFETY: the handle is open, `flags` is a valid output and the other outputs are not asked for.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(probe.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0)
+        };
+        ok != 0 && flags & FILE_SUPPORTS_SPARSE_FILES != 0
+    }
+    let is_sparse = |p: &Path| fs::metadata(p).unwrap().file_attributes() & 0x200 != 0;
+
+    let data = payload(2 * 1024 * 1024);
+    let (addr, _) = serve(data.clone(), ranged()).await;
+    let url = format!("http://{}/sparse.bin", addr);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("sparse.bin");
+
+    let mut engine = DownloadEngine::new(&url, Some(dir.path()), None, 4, 512 * 1024);
+    let control = engine.control();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        control.stop();
+    });
+    engine.run().await.expect_err("stopped");
+    stopper.await.unwrap();
+    assert_eq!(fs::metadata(&target).unwrap().len(), data.len() as u64, "the file has its full length from the start");
+    if !volume_has_sparse_files(dir.path()) {
+        return; // FAT32 or exFAT: the file is allocated at once, as for one connection.
+    }
+    assert!(is_sparse(&target), "the paused file has no zero-fill up to its last part");
+
+    let mut resumed = DownloadEngine::new(&url, Some(dir.path()), None, 4, 0);
+    resumed.run().await.expect("resume");
+    assert!(!is_sparse(&target), "the complete file is a normal file");
+    assert_eq!(sha(&fs::read(&target).unwrap()), sha(&data));
+
+    // One connection writes from the start to the end: no sparse file.
+    let single = dir.path().join("single.bin");
+    let mut engine = DownloadEngine::new(&url, Some(dir.path()), Some("single.bin"), 1, 512 * 1024);
+    let control = engine.control();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        control.stop();
+    });
+    engine.run().await.expect_err("stopped");
+    stopper.await.unwrap();
+    assert!(!is_sparse(&single));
+}
+
+#[tokio::test]
+async fn small_files_do_not_wait_for_the_next_tick() {
+    let data = payload(2000);
+    let (addr, _) = serve(data.clone(), ranged()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    for i in 0..20 {
+        let mut engine = DownloadEngine::new(&format!("http://{}/small-{}.bin", addr, i), Some(dir.path()), None, 4, 0);
+        engine.run().await.expect("download");
+    }
+    let elapsed = started.elapsed();
+    eprintln!("20 small files: {:?}", elapsed);
+    // The engine looked for finished connections every 100 ms only, so each
+    // file took 100 ms or more: 2 s for 20 files.
+    assert!(elapsed < Duration::from_millis(1500), "20 small files took {:?}", elapsed);
+    assert_eq!(fs::read(dir.path().join("small-19.bin")).unwrap(), *data);
 }

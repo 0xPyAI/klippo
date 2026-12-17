@@ -10,7 +10,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, StatusCode};
 use tokio::sync::{watch, Mutex, RwLock};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use super::http::{self, ProxyConfig, RequestOptions};
 use super::rate_limiter::TokenBucketLimiter;
@@ -80,6 +80,15 @@ impl EngineControl {
 
 /// Smallest initial part; files below twice this size use one connection.
 const MIN_INITIAL_PART: u64 = 256 * 1024;
+
+/// Time between two progress records of a running download.
+const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Longest pause that a server can ask for with a Retry-After header.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+
+/// Weight of the newest half-second sample in the speed that is shown.
+const SPEED_SMOOTHING: f64 = 0.4;
 
 pub struct DownloadEngine {
     url: String,
@@ -289,15 +298,15 @@ impl DownloadEngine {
             let sent = self.request.download(&client, &self.url).header(RANGE, "bytes=0-0").send().await;
             // As for the parts of a download: refused or cut connections, timeouts
             // and busy servers (5xx, 408, 429) are tried again with a growing pause.
-            let retry = match &sent {
-                Ok(r) => matches!(classify_status(r.status()), WorkerOutcome::Retry(_)),
-                Err(e) => e.is_connect() || e.is_timeout() || e.is_request(),
+            let (retry, asked) = match &sent {
+                Ok(r) => (matches!(classify_status(r.status()), WorkerOutcome::Retry(_)), http::retry_after(r.headers())),
+                Err(e) => (e.is_connect() || e.is_timeout() || e.is_request(), None),
             };
             if !retry || attempt >= self.max_retries {
                 break sent.map_err(|e| http::describe_error(&e))?;
             }
             attempt += 1;
-            let pause = Duration::from_millis(500 * 2u64.pow(attempt.min(6))).min(Duration::from_secs(30));
+            let pause = retry_pause(attempt, asked);
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {}
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
@@ -305,7 +314,9 @@ impl DownloadEngine {
         };
 
         let headers = resp.headers().clone();
-        let header_str = |name| headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok()).map(|s: &str| s.to_string());
+        // Not `to_str`: it refuses a header with one non-ASCII byte, and the
+        // file name in Content-Disposition is often plain UTF-8.
+        let header_str = |name| headers.get(name).map(http::header_text);
 
         self.effective_url = resp.url().to_string();
         self.etag = header_str(ETAG);
@@ -423,7 +434,7 @@ impl DownloadEngine {
                     self.etag.as_deref(),
                     self.last_modified.as_deref(),
                     self.ignore_time_changes,
-                ) && self.output_path.exists();
+                ) && std::fs::metadata(&self.output_path).is_ok_and(|file| file.is_file() && state.is_consistent(file.len()));
                 if valid && !state.segments.is_empty() {
                     let restored = ResumeManager::reset_segments(state.segments);
                     self.next_segment_id = restored.iter().map(|s| s.segment_id).max().unwrap_or(0) + 1;
@@ -485,7 +496,13 @@ impl DownloadEngine {
 
         let truncate = self.init_segments().await;
         let storage = self.storage.clone().expect("storage is set by probe_server");
-        storage.open_with(truncate).map_err(|e| format!("Cannot open {}: {}", self.output_path.display(), e))?;
+        // More than one connection writes at different offsets at the same time.
+        let opened = if self.resumable && self.total_size.is_some() && self.connections > 1 {
+            storage.open_for_parallel(truncate)
+        } else {
+            storage.open_with(truncate)
+        };
+        opened.map_err(|e| format!("Cannot open {}: {}", self.output_path.display(), e))?;
 
         if self.total_size == Some(0) {
             storage.truncate_to(0)?;
@@ -510,9 +527,22 @@ impl DownloadEngine {
             global_limiter: self.global_limiter.clone(),
             stop_rx,
             ranged: self.resumable && self.total_size.is_some(),
+            total_size: self.total_size,
         });
+        let checkpoint = Arc::new(Checkpoint {
+            storage: storage.clone(),
+            resume: self.resume_manager.clone(),
+            url: self.url.clone(),
+            total_size: self.total_size,
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+        });
+        // The record that is written at this moment, on a thread for blocking work.
+        let mut saving: Option<JoinHandle<()>> = None;
 
         let mut workers: JoinSet<WorkerExit> = JoinSet::new();
+        // A worker that the wait at the end of the loop collected.
+        let mut ended: Option<Result<WorkerExit, JoinError>> = None;
         let mut active: HashSet<usize> = HashSet::new();
         let mut retry_at: HashMap<usize, Instant> = HashMap::new();
         let mut fatal: Option<String> = None;
@@ -522,10 +552,11 @@ impl DownloadEngine {
         let mut last_save = Instant::now();
         let mut speed_bytes = self.downloaded_bytes().await;
         let mut speed_time = Instant::now();
+        let mut speed_shown: Option<f64> = None;
 
         loop {
             // 1. Collect finished workers.
-            while let Some(joined) = workers.try_join_next() {
+            while let Some(joined) = ended.take().or_else(|| workers.try_join_next()) {
                 let exit = match joined {
                     Ok(exit) => exit,
                     Err(e) => {
@@ -555,8 +586,7 @@ impl DownloadEngine {
                             fatal = Some(msg);
                         } else {
                             seg.status = SegmentStatus::Pending;
-                            let backoff = Duration::from_millis(500 * 2u64.pow(seg.retries.min(6)));
-                            retry_at.insert(seg.segment_id, Instant::now() + backoff.min(Duration::from_secs(30)));
+                            retry_at.insert(seg.segment_id, Instant::now() + retry_pause(seg.retries, exit.retry_after));
                         }
                     }
                     WorkerOutcome::Fatal(msg) => {
@@ -631,23 +661,27 @@ impl DownloadEngine {
                     }
                 }
 
-                // 5. Periodic atomic state snapshot.
-                if ctx.ranged && last_save.elapsed() >= Duration::from_secs(1) {
-                    let _ = self.resume_manager.save_state(
-                        &self.url,
-                        self.total_size,
-                        self.etag.as_deref(),
-                        self.last_modified.as_deref(),
-                        &segs,
-                    );
+                // 5. Periodic atomic state snapshot. The disk work is done on a
+                // thread for blocking work, so a slow disk does not hold up
+                // this loop. One record at a time: they must not pass each other.
+                if ctx.ranged && last_save.elapsed() >= STATE_SAVE_INTERVAL && !saving.as_ref().is_some_and(|task| !task.is_finished()) {
+                    let (checkpoint, snapshot) = (checkpoint.clone(), segs.clone());
+                    saving = Some(tokio::task::spawn_blocking(move || checkpoint.save(&snapshot)));
                     last_save = Instant::now();
                 }
 
-                // 6. Aggregate speed.
+                // 6. Aggregate speed, smoothed so the speed and the time left
+                // do not jump with each half-second sample.
                 let dt = speed_time.elapsed().as_secs_f64();
                 if dt >= 0.5 {
                     let bytes: u64 = segs.iter().map(|s| s.downloaded_bytes()).sum();
-                    *self.current_speed_bps.lock().await = bytes.saturating_sub(speed_bytes) as f64 / dt;
+                    let sample = bytes.saturating_sub(speed_bytes) as f64 / dt;
+                    let shown = match speed_shown {
+                        Some(previous) => previous + SPEED_SMOOTHING * (sample - previous),
+                        None => sample,
+                    };
+                    speed_shown = Some(shown);
+                    *self.current_speed_bps.lock().await = shown;
                     speed_bytes = bytes;
                     speed_time = Instant::now();
                 }
@@ -656,12 +690,19 @@ impl DownloadEngine {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 _ = wait_for_true(&mut cancel_rx) => {}
+                // A worker that ends frees its connection: the next part (or
+                // the end of the download) follows at once, not at the next tick.
+                joined = workers.join_next(), if !workers.is_empty() => ended = joined,
             }
         }
 
         // Stop and wait for every worker so nothing writes after the file closes.
         stop_tx.send_replace(true);
         while workers.join_next().await.is_some() {}
+        // A record that is being written must end before the last record or the cleanup.
+        if let Some(task) = saving.take() {
+            let _ = task.await;
+        }
 
         let downloaded: u64 = {
             let mut segs = self.segments.write().await;
@@ -678,6 +719,7 @@ impl DownloadEngine {
             let final_len = self.total_size.unwrap_or(downloaded);
             storage.truncate_to(final_len)?;
             storage.flush()?;
+            storage.clear_sparse();
             storage.close();
             self.resume_manager.cleanup();
             if self.set_file_time {
@@ -692,13 +734,7 @@ impl DownloadEngine {
 
         if ctx.ranged {
             let segs = self.segments.read().await.clone();
-            let _ = self.resume_manager.save_state(
-                &self.url,
-                self.total_size,
-                self.etag.as_deref(),
-                self.last_modified.as_deref(),
-                &segs,
-            );
+            let _ = tokio::task::spawn_blocking(move || checkpoint.save(&segs)).await;
         }
         storage.close();
 
@@ -765,6 +801,41 @@ pub(crate) async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Pause before attempt number `attempt` of a request that failed: it grows
+/// from 1 s to 30 s. A server that asks for a longer pause (Retry-After) gets
+/// it, up to `MAX_RETRY_AFTER`.
+fn retry_pause(attempt: u32, asked: Option<Duration>) -> Duration {
+    let backoff = Duration::from_millis(500 * 2u64.pow(attempt.min(6))).min(Duration::from_secs(30));
+    asked.map_or(backoff, |wait| wait.clamp(backoff, MAX_RETRY_AFTER))
+}
+
+/// What a progress record needs apart from the parts themselves.
+struct Checkpoint {
+    storage: DirectStorage,
+    resume: ResumeManager,
+    url: String,
+    total_size: Option<u64>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl Checkpoint {
+    /// Puts the downloaded bytes on the disk, then records them. In this order
+    /// a power failure cannot leave a record of bytes that the disk never got
+    /// (the download would complete with zeros in their place). A file system
+    /// that cannot flush still gets its record, as before.
+    fn save(&self, segments: &[Segment]) {
+        let _ = self.storage.flush();
+        let _ = self.resume.save_state(
+            &self.url,
+            self.total_size,
+            self.etag.as_deref(),
+            self.last_modified.as_deref(),
+            segments,
+        );
+    }
+}
+
 struct WorkerContext {
     url: String,
     client: Client,
@@ -776,6 +847,8 @@ struct WorkerContext {
     stop_rx: watch::Receiver<bool>,
     /// Range requests are possible (resumable server and known size).
     ranged: bool,
+    /// The size that the probe found.
+    total_size: Option<u64>,
 }
 
 enum WorkerOutcome {
@@ -789,6 +862,8 @@ struct WorkerExit {
     segment_id: usize,
     outcome: WorkerOutcome,
     progressed: bool,
+    /// The pause that the server asked for with its refusal (Retry-After).
+    retry_after: Option<Duration>,
 }
 
 fn classify_status(status: StatusCode) -> WorkerOutcome {
@@ -808,11 +883,17 @@ fn classify_status(status: StatusCode) -> WorkerOutcome {
 
 async fn segment_worker(ctx: Arc<WorkerContext>, segment_id: usize) -> WorkerExit {
     let mut progressed = false;
-    let outcome = segment_worker_inner(&ctx, segment_id, &mut progressed).await;
-    WorkerExit { segment_id, outcome, progressed }
+    let mut retry_after = None;
+    let outcome = segment_worker_inner(&ctx, segment_id, &mut progressed, &mut retry_after).await;
+    WorkerExit { segment_id, outcome, progressed, retry_after }
 }
 
-async fn segment_worker_inner(ctx: &WorkerContext, segment_id: usize, progressed: &mut bool) -> WorkerOutcome {
+async fn segment_worker_inner(
+    ctx: &WorkerContext,
+    segment_id: usize,
+    progressed: &mut bool,
+    retry_after: &mut Option<Duration>,
+) -> WorkerOutcome {
     let mut stop_rx = ctx.stop_rx.clone();
 
     let (start, end) = {
@@ -841,16 +922,23 @@ async fn segment_worker_inner(ctx: &WorkerContext, segment_id: usize, progressed
     };
 
     let status = resp.status();
+    if !status.is_success() {
+        *retry_after = http::retry_after(resp.headers());
+    }
     if ctx.ranged {
         if status == StatusCode::PARTIAL_CONTENT {
-            let served_start = resp
+            let (served, total) = resp
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(http::parse_content_range)
-                .and_then(|(range, _)| range)
-                .map(|(s, _)| s);
-            if served_start.is_some_and(|s| s != start) {
+                .unwrap_or((None, None));
+            // Another size than at the start: the file on the server was
+            // replaced. Parts of two different files must not be joined.
+            if total.is_some() && total != ctx.total_size {
+                return WorkerOutcome::Fatal("The file on the server changed during the download. Start the download again.".to_string());
+            }
+            if served.is_some_and(|(s, _)| s != start) {
                 return WorkerOutcome::Retry("Server returned a different byte range".to_string());
             }
         } else if status.is_success() {
@@ -905,24 +993,36 @@ async fn segment_worker_inner(ctx: &WorkerContext, segment_id: usize, progressed
             return WorkerOutcome::Stopped;
         }
 
-        // Boundary check, write and advance happen under one lock so a split
-        // cannot move `end` between them.
+        // The bytes of the chunk that are still in this part.
+        let (offset, allowed) = {
+            let segs = ctx.segments.read().await;
+            let Some(seg) = segs.iter().find(|s| s.segment_id == segment_id) else {
+                return WorkerOutcome::Stopped;
+            };
+            if seg.is_finished() {
+                return WorkerOutcome::Finished;
+            }
+            (seg.current_offset, len.min(seg.remaining_bytes()) as usize)
+        };
+        // The disk write is done without the lock: a slow disk then holds up
+        // this connection only, not the other connections, the progress and
+        // the pause. A split can move `end` during the write. The bytes past
+        // the new end are correct bytes of the file all the same (the new part
+        // writes them again), so only the count must follow the new end. The
+        // count goes up after the write, so a progress record never includes
+        // bytes that were not written.
+        if let Err(e) = ctx.storage.write_at(offset, &chunk[..allowed]) {
+            return WorkerOutcome::Fatal(format!("Disk write error: {}", e));
+        }
         let mut segs = ctx.segments.write().await;
         let Some(seg) = segs.iter_mut().find(|s| s.segment_id == segment_id) else {
             return WorkerOutcome::Stopped;
         };
-        if seg.is_finished() {
-            seg.status = SegmentStatus::Completed;
-            return WorkerOutcome::Finished;
-        }
-        let allowed = len.min(seg.remaining_bytes()) as usize;
-        if let Err(e) = ctx.storage.write_at(seg.current_offset, &chunk[..allowed]) {
-            return WorkerOutcome::Fatal(format!("Disk write error: {}", e));
-        }
-        seg.advance(allowed as u64);
+        let counted = (allowed as u64).min(seg.remaining_bytes());
+        seg.advance(counted);
         *progressed = true;
 
-        window_bytes += allowed as u64;
+        window_bytes += counted;
         let dt = window_start.elapsed().as_secs_f64();
         if dt >= 0.5 {
             seg.speed_bps = window_bytes as f64 / dt;
@@ -934,5 +1034,31 @@ async fn segment_worker_inner(ctx: &WorkerContext, segment_id: usize, progressed
             seg.status = SegmentStatus::Completed;
             return WorkerOutcome::Finished;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_pause_grows_and_follows_the_server() {
+        let secs = Duration::from_secs;
+        assert_eq!(retry_pause(1, None), secs(1));
+        assert_eq!(retry_pause(2, None), secs(2));
+        assert_eq!(retry_pause(5, None), secs(16));
+        assert_eq!(retry_pause(6, None), secs(30));
+        assert_eq!(retry_pause(40, None), secs(30));
+        // The server can make the pause longer, not shorter, and not without limit.
+        assert_eq!(retry_pause(1, Some(secs(7))), secs(7));
+        assert_eq!(retry_pause(3, Some(secs(0))), secs(4));
+        assert_eq!(retry_pause(1, Some(secs(86_400))), MAX_RETRY_AFTER);
+    }
+
+    #[test]
+    fn realm_of_a_login_request() {
+        assert_eq!(auth_realm("Basic realm=\"Members area\", charset=\"UTF-8\"").as_deref(), Some("Members area"));
+        assert_eq!(auth_realm("Digest qop=\"auth\", Realm=files, nonce=\"x\"").as_deref(), Some("files"));
+        assert_eq!(auth_realm("Negotiate"), None);
     }
 }
