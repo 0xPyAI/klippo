@@ -12,6 +12,7 @@ pub mod speed_limiter_modal;
 pub mod file_properties_modal;
 pub mod batch_download_modal;
 pub mod about_modal;
+pub mod refresh_modal;
 pub mod dialogs;
 pub mod classic_ui;
 pub mod find_modal;

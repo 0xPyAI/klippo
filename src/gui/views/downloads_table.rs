@@ -124,6 +124,7 @@ enum TableAction {
     Resume,
     Stop,
     Redownload,
+    RefreshAddress,
     CopyLink,
     ShowProgress,
     ShowProperties,
@@ -354,6 +355,7 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
                 }
             }
             TableAction::Redownload => app.redownload(id),
+            TableAction::RefreshAddress => app.open_refresh_dialog(id),
             TableAction::CopyLink => {
                 let links: Vec<String> = targets.iter().filter_map(|t| app.item(*t)).map(|d| d.url.clone()).collect();
                 app.copy_to_clipboard(&links.join("\r\n"));
@@ -422,6 +424,8 @@ fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String, bool)]
     pick(ui, action, id, item.status.can_start(), "Resume download", TableAction::Resume);
     pick(ui, action, id, item.status.is_active(), "Stop download", TableAction::Stop);
     pick(ui, action, id, true, "Redownload", TableAction::Redownload);
+    let refreshable = item.kind == crate::gui::state::DownloadKind::Http && !completed;
+    pick(ui, action, id, refreshable, "Refresh download address...", TableAction::RefreshAddress);
     ui.separator();
     pick(ui, action, id, true, "Copy download link", TableAction::CopyLink);
     pick(ui, action, id, !completed, "Show download progress", TableAction::ShowProgress);

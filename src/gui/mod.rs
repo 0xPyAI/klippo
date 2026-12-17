@@ -11,6 +11,7 @@ pub mod tray;
 #[cfg(windows)]
 pub mod dnd;
 pub mod power;
+pub mod refresh;
 pub mod speed_rules;
 pub mod sync;
 pub mod update;
@@ -205,6 +206,7 @@ impl eframe::App for KlippoApp {
         render_file_properties_modal(self, ctx);
         render_batch_download_modal(self, ctx);
         render_about_modal(self, ctx);
+        views::refresh_modal::render_refresh_modal(self, ctx);
         views::find_modal::render_find_dialog(self, ctx);
         views::find_modal::render_columns_dialog(self, ctx);
         render_grabber_dialog(self, ctx);
@@ -254,6 +256,11 @@ impl KlippoApp {
         let (name, arg) = what.split_once(':').unwrap_or((what.as_str(), ""));
         let first = self.downloads.first().map(|d| d.id);
         match name {
+            "refresh" => {
+                if let Some(id) = first {
+                    self.open_refresh_dialog(id);
+                }
+            }
             "options" => {
                 self.open_options();
                 let tabs = [

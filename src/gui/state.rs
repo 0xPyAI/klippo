@@ -1806,6 +1806,8 @@ pub struct KlippoApp {
     pub(crate) sync_fresh: HashSet<u64>,
     /// Results of the running checks of each queue.
     pub(crate) sync_tally: HashMap<u32, crate::gui::sync::SyncTally>,
+    /// The open "Refresh download address" dialog.
+    pub refresh: Option<crate::gui::refresh::RefreshDialog>,
     dirty_since: Option<Instant>,
 }
 
@@ -1923,6 +1925,7 @@ impl KlippoApp {
             sync_checks: HashMap::new(),
             sync_fresh: HashSet::new(),
             sync_tally: HashMap::new(),
+            refresh: None,
             dirty_since: None,
         }
     }
@@ -2180,6 +2183,11 @@ impl KlippoApp {
         self.request_options_for(url, self.item(id))
     }
 
+    /// The request options of a changed copy of a file (a new address to check).
+    pub(crate) fn request_options_for_copy(&self, url: &str, item: &DownloadItem) -> RequestOptions {
+        self.request_options_for(url, Some(item))
+    }
+
     fn request_options_for(&self, url: &str, item: Option<&DownloadItem>) -> RequestOptions {
         // After an error, a download from the browser may retry through the browser's proxy.
         let proxy = match item.filter(|i| i.via_browser_proxy).and_then(|i| i.browser_proxy.clone()) {
@@ -2246,7 +2254,7 @@ impl KlippoApp {
     }
 
     fn apply_probe_result(&mut self, probe_id: u64, result: Result<Box<ProbeInfo>, String>) {
-        if self.take_sync_check(probe_id, &result) {
+        if self.take_sync_check(probe_id, &result) || self.take_refresh_probe(probe_id, &result) {
             return;
         }
         let ProbeState::Pending { probe_id: pending, ref url } = self.add.probe else { return };
@@ -3007,7 +3015,12 @@ impl KlippoApp {
         }
         let name = self.item(id).map(|i| i.filename.clone()).unwrap_or_default();
         let err = self.item(id).and_then(|i| i.error_message.clone()).unwrap_or_default();
-        self.set_status(format!("{}: {}", name, err));
+        let http = self.item(id).is_some_and(|i| i.kind == DownloadKind::Http);
+        if http && crate::gui::refresh::looks_expired(&err) {
+            self.set_status(format!("{name}: {err}. If the link expired: right-click the file > Refresh download address"));
+        } else {
+            self.set_status(format!("{}: {}", name, err));
+        }
         if self.in_tray || self.last_minimized {
             self.os_notify("Download failed", &name, true);
         }
@@ -3163,6 +3176,11 @@ impl KlippoApp {
     }
 
     pub fn handle_message(&mut self, msg: IpcMessage, ctx: Option<&egui::Context>) {
+        // "Refresh download address" waits for the link that the user clicks in the browser.
+        if self.refresh_take_message(&msg) {
+            self.set_status("New address from the browser: Klippo checks it");
+            return;
+        }
         if let Some(ref path) = msg.adopt_path {
             if let Err(e) = self.adopt_browser_file(Path::new(path), &msg) {
                 self.set_status(format!("Could not take the browser's file: {}", e));

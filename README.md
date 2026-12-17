@@ -166,6 +166,14 @@ Klippo is an independent, free project.
   hibernated (not shut down), and Windows must allow wake timers (Power
   Options > Sleep > Allow wake timers: Enable); the Scheduler shows a warning
   when the power plan does not allow them.
+- **Refresh download address** (the list's context menu, for a download
+  that is not finished): when a link expired (HTTP 403, 404 or 410), open
+  the web page of the download and click the download link again. The link
+  that the browser sends goes to the waiting download, with its cookies and
+  referer, instead of a new download. A new address can also be pasted.
+  Klippo first asks the server for the size: the same size continues where
+  the download stopped; another size (or no size) asks before the download
+  starts again. The file name stays the same.
 - **Duplicate download link**: add with a numbered name, overwrite the
   existing file, or show/resume the existing download; "remember my selection".
 - **Connecting to the site**: an HTTP 401 opens a login prompt with the
