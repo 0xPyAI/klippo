@@ -65,6 +65,10 @@ struct Cli {
     #[arg(long = "hls")]
     hls: bool,
 
+    /// Keep an MPEG-TS stream as .ts (it is saved as MP4 by default)
+    #[arg(long = "keep-ts")]
+    keep_ts: bool,
+
     /// Download in the console instead of the window
     #[arg(long = "cli")]
     cli_mode: bool,
@@ -324,6 +328,7 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
             let mut grabber = HLSGrabber::new(&url, &out, cli.connections);
             // Many stream servers refuse a request without the page address or the cookie.
             grabber.set_request_options(request_options(cli)?);
+            grabber.set_ts_to_mp4(!cli.keep_ts);
             return run_parts("HLS", grabber.progress(), grabber.control(), grabber.run()).await;
         }
 

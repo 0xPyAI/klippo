@@ -80,6 +80,13 @@ Klippo is an independent, free project.
   decrypted. Live playlists (no `#EXT-X-ENDLIST`) are refused with a message:
   Klippo does not record live streams. DRM streams (SAMPLE-AES, FairPlay,
   Widevine) are rejected with a message.
+- **TS to MP4**: an MPEG-TS stream with H.264 video and AAC audio is saved
+  as a regular MP4 file (an M4A file when it has only audio). The frames are
+  copied, not encoded again: the index goes at the start of the file, B-frame
+  times and the gap between audio and video are kept, and a time jump in the
+  stream (`#EXT-X-DISCONTINUITY`) continues without a gap. Other codecs
+  (H.265, AC-3, MP3) stay `.ts`. Off in Options > Downloads, or `--keep-ts`
+  on the command line.
 - **Site Grabber** (`core/site_grabber.rs`, the Grabber button or Tasks > Run
   site grabber): a project template (images, audio, video, documents,
   archives, all files, or your own file types) and a start page, then how far
@@ -325,6 +332,7 @@ klippo.exe /s
 # Console download with live per-connection display (Ctrl+C stops; run again to resume)
 klippo.exe --cli -d "https://example.com/large.iso" -c 16 -l 2M
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
+# (saved as video.mp4 when the stream is H.264 and AAC; add --keep-ts to keep video.ts)
 
 # Extra request headers (also in window mode)
 klippo.exe --cli -d URL --referer https://example.com/ --cookie "sid=1" --user-agent "..."

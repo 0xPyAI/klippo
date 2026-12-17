@@ -90,6 +90,7 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         youtube: None,
         audio_url: None,
         ftp: Default::default(),
+        ts_to_mp4: true,
     }
 }
 

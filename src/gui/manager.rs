@@ -45,6 +45,8 @@ pub struct DownloadRequest {
     pub audio_url: Option<String>,
     /// How `DownloadKind::Ftp` connects.
     pub ftp: crate::core::ftp::FtpOptions,
+    /// Save MPEG-TS streams (H.264 and AAC) as MP4.
+    pub ts_to_mp4: bool,
 }
 
 /// Server facts for the "Enter new address" dialog.
@@ -398,6 +400,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             let mut grabber = HLSGrabber::new(&req.url, &req.save_path, req.connections);
             grabber.set_request_options(req.request.clone());
             grabber.set_audio_url(req.audio_url.clone());
+            grabber.set_ts_to_mp4(req.ts_to_mp4);
             let control = grabber.control();
             let progress = grabber.progress();
             let job = async move { grabber.run().await };

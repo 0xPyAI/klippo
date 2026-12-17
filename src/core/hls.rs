@@ -152,10 +152,12 @@ impl Stream {
 /// Downloads an HLS stream (or a plain media file) and, when the video has a
 /// separate audio stream (`#EXT-X-MEDIA:TYPE=AUDIO`, or a DASH-style audio
 /// file), the audio too; then joins everything into one file. Fragmented MP4
-/// (CMAF) streams become one regular MP4; MPEG-TS streams are joined as `.ts`.
+/// (CMAF) streams become one regular MP4; MPEG-TS streams with H.264 and AAC
+/// become MP4 too (`ts_to_mp4`), other MPEG-TS streams are joined as `.ts`.
 pub struct HLSGrabber {
     m3u8_url: String,
     audio_url: Option<String>,
+    ts_to_mp4: bool,
     output_path: PathBuf,
     connections: usize,
     temp_dir: PathBuf,
@@ -174,6 +176,7 @@ impl HLSGrabber {
         Self {
             m3u8_url: m3u8_url.to_string(),
             audio_url: None,
+            ts_to_mp4: true,
             temp_dir: Self::temp_dir_for(&out),
             output_path: out,
             connections: connections.clamp(1, 16),
@@ -196,6 +199,11 @@ impl HLSGrabber {
     /// The separate audio stream (an HLS playlist or a plain audio file).
     pub fn set_audio_url(&mut self, url: Option<String>) {
         self.audio_url = url.filter(|u| !u.trim().is_empty());
+    }
+
+    /// Save an MPEG-TS stream (H.264 and AAC) as MP4 (on by default); off keeps `.ts`.
+    pub fn set_ts_to_mp4(&mut self, on: bool) {
+        self.ts_to_mp4 = on;
     }
 
     pub fn progress(&self) -> Arc<HlsProgress> {
@@ -473,18 +481,49 @@ impl HLSGrabber {
             .map_err(|e| format!("Cannot join the stream into one MP4 file: {}", e))?;
             out
         } else {
-            let out = free_path(&with_extension(&self.output_path, "ts"), &self.output_path);
-            if has_audio {
-                super::ts::merge(&video_file, &audio_file, &out).map_err(|e| format!("Cannot join the video and audio streams: {}", e))?;
+            // A separate audio stream first goes into the TS (on a thread for blocking work).
+            let ts_file = if has_audio {
+                let joined = self.temp_dir.join("joined.ts");
+                let (video, audio, target) = (video_file.clone(), audio_file.clone(), joined.clone());
+                tokio::task::spawn_blocking(move || super::ts::merge(&video, &audio, &target))
+                    .await
+                    .map_err(|e| format!("Internal error: {}", e))?
+                    .map_err(|e| format!("Cannot join the video and audio streams: {}", e))?;
+                joined
             } else {
-                let _ = fs::remove_file(&out);
-                fs::rename(&video_file, &out).or_else(|_| fs::copy(&video_file, &out).map(|_| ()))?;
+                video_file.clone()
+            };
+            let converted = if self.ts_to_mp4 { self.ts_as_mp4(&ts_file).await } else { None };
+            match converted {
+                Some(out) => out,
+                None => {
+                    let out = free_path(&with_extension(&self.output_path, "ts"), &self.output_path);
+                    let _ = fs::remove_file(&out);
+                    fs::rename(&ts_file, &out).or_else(|_| fs::copy(&ts_file, &out).map(|_| ()))?;
+                    out
+                }
             }
-            out
         };
 
         let _ = fs::remove_dir_all(&self.temp_dir);
         Ok(final_path)
+    }
+
+    /// Saves the TS stream as MP4 (M4A without video). None when the stream
+    /// has other codecs than H.264 and AAC, or cannot be read: it stays TS.
+    async fn ts_as_mp4(&self, ts_file: &Path) -> Option<PathBuf> {
+        let input = ts_file.to_path_buf();
+        let audio_only = super::ts2mp4::is_audio_only(&input).ok()?;
+        let out = free_path(&with_extension(&self.output_path, if audio_only { "m4a" } else { "mp4" }), &self.output_path);
+        let target = out.clone();
+        let result = tokio::task::spawn_blocking(move || super::ts2mp4::convert(&input, &target)).await;
+        match result {
+            Ok(Ok(())) => Some(out),
+            _ => {
+                let _ = fs::remove_file(&out);
+                None
+            }
+        }
     }
 
     /// Joins the parts of one stream in order.

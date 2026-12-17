@@ -828,6 +828,8 @@ pub struct AppSettings {
     pub speed_rules: Vec<crate::gui::speed_rules::SpeedRule>,
     /// Options > Downloads: Windows does not go to sleep while files download.
     pub keep_awake: bool,
+    /// Options > Downloads: save MPEG-TS video streams (H.264 and AAC) as MP4.
+    pub ts_to_mp4: bool,
 }
 
 impl Default for AppSettings {
@@ -985,6 +987,7 @@ impl Default for AppSettings {
             speed_rules_enabled: false,
             speed_rules: Vec::new(),
             keep_awake: true,
+            ts_to_mp4: true,
         }
     }
 }
@@ -1659,8 +1662,8 @@ fn early_download_waits(dialog_open: bool, started: Option<u64>, finished: u64) 
 /// "Talk.ts" (a page title such as "Part 1.5" keeps its dot).
 pub fn hls_filename(name: &str) -> String {
     let lower = name.to_lowercase();
-    // The download keeps the name; it becomes .mp4 or .ts to match the stream.
-    if lower.ends_with(".ts") || lower.ends_with(".mp4") {
+    // The download keeps the name; it becomes .mp4, .m4a or .ts to match the stream.
+    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") {
         return name.to_string();
     }
     let stem = [".m3u8", ".m3u"]
@@ -2635,6 +2638,7 @@ impl KlippoApp {
             youtube: item.youtube.clone(),
             audio_url: item.audio_url.clone(),
             ftp,
+            ts_to_mp4: self.settings.ts_to_mp4,
         }
     }
 
@@ -3579,6 +3583,7 @@ mod tests {
         assert_eq!(hls_filename("Part 1.5 (720p)"), "Part 1.5 (720p).ts");
         assert_eq!(hls_filename("clip.TS"), "clip.TS");
         assert_eq!(hls_filename("Clip.mp4"), "Clip.mp4");
+        assert_eq!(hls_filename("Song.m4a"), "Song.m4a");
         assert_eq!(hls_filename(".m3u8"), "video.ts");
     }
 

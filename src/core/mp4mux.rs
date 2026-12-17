@@ -110,7 +110,7 @@ fn whole(data: &[u8], from: usize, path: &[&[u8; 4]]) -> Option<Vec<u8>> {
     children(&data[..end], start).into_iter().find(|(k, ..)| &k == last).map(|(_, s, _, e)| data[s..e].to_vec())
 }
 
-fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 8);
     out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -118,7 +118,7 @@ fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+pub(crate) fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let mut p = ((u32::from(version) << 24) | (flags & 0x00FF_FFFF)).to_be_bytes().to_vec();
     p.extend_from_slice(body);
     make_box(kind, &p)
@@ -385,7 +385,7 @@ fn open_input(path: &Path, input: usize) -> io::Result<(File, Vec<Track>)> {
 }
 
 /// Run-length table of (count, value) pairs.
-fn runs<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
+pub(crate) fn runs<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
     let mut out: Vec<(u32, T)> = Vec::new();
     for v in values {
         match out.last_mut() {

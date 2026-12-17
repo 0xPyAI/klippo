@@ -359,6 +359,8 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
         ui.checkbox(&mut s.ignore_time_changes, "Ignore file modification time changes when resuming a download");
         ui.checkbox(&mut s.keep_awake, "Keep the computer awake while files download")
             .on_hover_text("Windows does not go to sleep while a download runs. The screen can still turn off.");
+        ui.checkbox(&mut s.ts_to_mp4, "Save TS video streams as MP4")
+            .on_hover_text("HLS streams in MPEG-TS with H.264 video and AAC audio become MP4 files (no re-encoding). Other streams stay .ts.");
         ui.separator();
         ui.label("If a duplicate download link is added:");
         let combo = egui::ComboBox::from_id_salt("dup_action").width(ui.available_width() - 8.0).selected_text(s.duplicate_action.label()).show_ui(ui, |ui| {
