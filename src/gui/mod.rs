@@ -13,6 +13,7 @@ pub mod dnd;
 pub mod power;
 pub mod refresh;
 pub mod streams;
+pub mod torrents;
 pub mod speed_rules;
 pub mod sync;
 pub mod update;
@@ -101,6 +102,7 @@ impl eframe::App for KlippoApp {
         self.next_pending_add();
         self.tick_add_probe();
         self.tick_add_tracks();
+        self.tick_add_torrent();
         self.queue_tick();
         self.scheduler_tick();
         self.limits_tick();
@@ -251,7 +253,7 @@ impl eframe::App for KlippoApp {
 impl KlippoApp {
     /// KLIPPO_SHOW=<dialog>[:n] opens one window at start (for screenshots and checks):
     /// options:<tab 0-8>, scheduler, speed, add, dfi, batch, find, about, columns, progress, complete, properties,
-    /// sitegrabber[:<start page>], newcategory, streams (Options > Downloads > Video streams).
+    /// sitegrabber[:<start page>], newcategory, streams (Options > Downloads > Video streams), torrent (... > BitTorrent).
     fn open_requested_dialog(&mut self) {
         use views::options_modal::OptionsTab;
         let Ok(what) = std::env::var("KLIPPO_SHOW") else { return };
@@ -282,6 +284,11 @@ impl KlippoApp {
                 self.open_options();
                 self.options_active_tab = OptionsTab::Downloads;
                 self.options_sub = Some(views::options_modal::OptionsSub::Streams);
+            }
+            "torrent" => {
+                self.open_options();
+                self.options_active_tab = OptionsTab::Downloads;
+                self.options_sub = Some(views::options_modal::OptionsSub::Torrent);
             }
             "panels" => {
                 // Options > General > "Customize download panels in browsers" (panels:1 = selected links).

@@ -70,6 +70,12 @@ form's fields.
   shows how many) and the switch that turns download capture on or off.
 - Right-click a link, video, audio or image and pick **Download with Klippo**
   to send it in all cases.
+- **Magnet links:** a click on a magnet link goes to Klippo when Options >
+  Downloads > BitTorrent > "Take over magnet links in the browser" is on
+  (Klippo shows the torrent's files in "Download File Info"). An older Klippo
+  does not ask for magnet links: they stay with the browser. When Klippo
+  does not answer, the browser opens the link as before. A .torrent download
+  goes to Klippo like any other download.
 - When Klippo cannot be reached, the browser keeps the download.
 
 ## What the video button finds

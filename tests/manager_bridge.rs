@@ -95,6 +95,9 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         subtitle_langs: None,
         subtitles: None,
         master_url: None,
+        torrent_hash: None,
+        torrent_files: None,
+        torrent: Default::default(),
     }
 }
 

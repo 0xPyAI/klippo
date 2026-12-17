@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use klippo::core::ftp::{is_ftp_url, FtpGrabber};
+use klippo::core::torrent::{self, TorrentGrabber};
 use klippo::core::{DownloadEngine, DownloadStopped, HLSGrabber, HlsControl, HlsProgress, RequestOptions};
 use klippo::gui::ipc::IpcMessage;
 use klippo::gui::system::attach_console;
@@ -137,7 +138,17 @@ fn normalize_idm_args(args: Vec<String>) -> Vec<String> {
 
 fn looks_like_url(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://") || l.starts_with("ftp://")
+    l.starts_with("http://") || l.starts_with("https://") || l.starts_with("ftp://") || torrent::is_torrent_source(s)
+}
+
+/// A .torrent file named on the command line, as a full path: the window
+/// that gets it can run in another folder.
+fn full_source(url: String) -> String {
+    let local = torrent::is_torrent_source(&url) && !torrent::is_magnet(&url) && !url.contains("://");
+    match std::path::absolute(&url) {
+        Ok(p) if local => p.to_string_lossy().into_owned(),
+        _ => url,
+    }
 }
 
 /// "2M" -> 2 MB/s, "500K" -> 500 KB/s, "300" -> 300 KB/s (bytes per second).
@@ -290,6 +301,7 @@ fn run_gui(cli: &Cli) -> Result<(), BoxError> {
         .url
         .clone()
         .or_else(|| cli.command.clone().filter(|c| looks_like_url(c)))
+        .map(full_source)
         .unwrap_or_default();
     let msg = IpcMessage {
         url,
@@ -312,6 +324,7 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
         .url
         .clone()
         .or_else(|| cli.command.clone().filter(|c| looks_like_url(c)))
+        .map(full_source)
         .ok_or("a download URL is required (-d URL)")?;
     let limit = match cli.limit {
         Some(ref l) => parse_limit(l)?,
@@ -322,6 +335,25 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        if torrent::is_torrent_source(&url) {
+            // The torrent names the file or folder; until its metadata comes, the
+            // magnet link's name (or hash) keeps the work folder apart from others.
+            let name = cli
+                .filename
+                .clone()
+                .or_else(|| torrent::display_name(&url).map(|n| klippo::core::http::sanitize_filename(&n)).filter(|n| !n.is_empty()))
+                .or_else(|| torrent::magnet_info_hash(&url))
+                .unwrap_or_else(|| "torrent".to_string());
+            let out = dir.unwrap_or_else(|| PathBuf::from(".")).join(name);
+            // The window's settings: DHT, upload limit, data and temporary folders.
+            let settings = klippo::gui::state::load_settings().torrent_settings();
+            let mut grabber = TorrentGrabber::new(&url, &out, settings);
+            grabber.set_auto_name(cli.filename.is_none());
+            grabber.set_request_options(request_options(cli)?);
+            grabber.set_speed_limit(limit);
+            return run_parts("BitTorrent", grabber.progress(), grabber.control(), grabber.run()).await;
+        }
+
         // The engine speaks HTTP only: before, an ftp:// address failed here.
         if is_ftp_url(&url) {
             let name = cli.filename.clone().or_else(|| klippo::core::http::filename_from_url(&url)).unwrap_or_else(|| "download".to_string());
@@ -462,6 +494,21 @@ mod tests {
         // An ftp:// address alone is the download, not an unknown command.
         let cli = Cli::parse_from(normalize_idm_args(s(&["klippo", "ftp://ftp.example.org/pub/file.iso"])));
         assert!(cli.command.as_deref().is_some_and(looks_like_url));
+    }
+
+    #[test]
+    fn magnet_links_and_torrent_files_are_downloads() {
+        assert!(looks_like_url("magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"));
+        assert!(looks_like_url("C:\\Users\\a\\Downloads\\linux.torrent"));
+        assert!(looks_like_url("linux.torrent"));
+        assert!(!looks_like_url("install-host"));
+        // A .torrent file in this folder goes to the window as a full path.
+        let full = full_source("linux.torrent".to_string());
+        assert!(std::path::Path::new(&full).is_absolute(), "{}", full);
+        assert!(full.ends_with("linux.torrent"));
+        let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a".to_string();
+        assert_eq!(full_source(magnet.clone()), magnet);
+        assert_eq!(full_source("https://x.org/a.torrent".to_string()), "https://x.org/a.torrent");
     }
 
     #[test]

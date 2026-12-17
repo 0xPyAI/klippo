@@ -254,6 +254,8 @@ pub enum DownloadKind {
     Youtube,
     /// `ftp://` file over one FTP connection.
     Ftp,
+    /// BitTorrent: a magnet link, or a .torrent address or file.
+    Torrent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +377,12 @@ pub struct DownloadItem {
     /// The master playlist of an HLS quality from the browser (its languages and subtitles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_url: Option<String>,
+    /// A torrent's name and files, when they are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<crate::core::torrent::TorrentInfo>,
+    /// The torrent's files to download (None: all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent_files: Option<Vec<usize>>,
 }
 
 impl DownloadItem {
@@ -443,6 +451,12 @@ impl DownloadItem {
             DownloadKind::Hls => vec![HLSGrabber::temp_dir_for(&self.save_path)],
             DownloadKind::Youtube => vec![YoutubeGrabber::parts_dir_for(&self.save_path)],
             DownloadKind::Ftp => vec![self.save_path.clone()],
+            DownloadKind::Torrent => {
+                let mut paths = vec![crate::core::torrent::TorrentGrabber::work_dir_for(&self.save_path)];
+                let settings = crate::core::torrent::TorrentSettings { data_dir: app_data_dir(), ..Default::default() };
+                paths.extend(self.torrent.as_ref().and_then(|t| settings.metadata_file(&t.info_hash)));
+                paths
+            }
         }
     }
 }
@@ -842,6 +856,15 @@ pub struct AppSettings {
     pub subtitles_enabled: bool,
     /// Options > Downloads: the subtitle languages (empty: all).
     pub subtitle_languages: String,
+    /// Options > Downloads > BitTorrent: .torrent addresses become torrent
+    /// downloads (off: Klippo saves the .torrent file itself).
+    pub torrent_open_links: bool,
+    /// Options > Downloads > BitTorrent: the browser extension sends clicked magnet links to Klippo.
+    pub torrent_capture_magnets: bool,
+    /// Options > Downloads > BitTorrent: find peers through the DHT.
+    pub torrent_dht: bool,
+    /// Options > Downloads > BitTorrent: upload limit for each torrent in KB/s (0: no limit).
+    pub torrent_upload_kbps: u64,
 }
 
 impl Default for AppSettings {
@@ -883,7 +906,7 @@ impl Default for AppSettings {
             use_ctrl_force: true,
             extension_ids: vec![crate::native_host::BUNDLED_EXTENSION_ID.to_string()],
 
-            file_types_extensions: "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP".to_string(),
+            file_types_extensions: "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TORRENT WAV WMA WMV Z ZIP".to_string(),
             capture_all_types: true,
             capture_fetched_files: false,
             exceptions_servers: "*.update.microsoft.com download.windowsupdate.com *.download.windowsupdate.com siteseal.thawte.com ecom.cimetz.com *.voice2page.com".to_string(),
@@ -1003,6 +1026,10 @@ impl Default for AppSettings {
             audio_languages: String::new(),
             subtitles_enabled: false,
             subtitle_languages: String::new(),
+            torrent_open_links: true,
+            torrent_capture_magnets: true,
+            torrent_dht: true,
+            torrent_upload_kbps: 0,
         }
     }
 }
@@ -1441,6 +1468,10 @@ pub struct AddDialog {
     pub audio_choice: usize,
     /// The chosen subtitles (one flag for each subtitle track).
     pub subtitle_choice: Vec<bool>,
+    /// A torrent's name and files.
+    pub torrent: crate::gui::torrents::TorrentProbe,
+    /// The chosen files of the torrent (one flag for each file in its list).
+    pub torrent_choice: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1653,6 +1684,10 @@ pub struct NewDownload {
     pub subtitles: Option<Vec<crate::core::tracks::Track>>,
     /// The master playlist of an HLS quality from the browser.
     pub master_url: Option<String>,
+    /// A torrent's name and files, when they are known.
+    pub torrent: Option<crate::core::torrent::TorrentInfo>,
+    /// The torrent's files to download (None: all).
+    pub torrent_files: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2108,6 +2143,13 @@ impl KlippoApp {
                 self.update_add_dir_for_category();
             }
         }
+        let torrent_file = self.add.kind == DownloadKind::Http && msg.youtube.is_none() && !msg.hls && msg.audio_url.is_none() && self.settings.is_torrent_link(&self.add.url, msg.filename.as_deref());
+        if torrent_file || self.add.kind == DownloadKind::Torrent {
+            // The browser names the .torrent file; the torrent names the download.
+            self.add.kind = DownloadKind::Torrent;
+            self.add.filename_edited = false;
+            self.name_add_torrent(crate::gui::torrents::torrent_label(&self.add.url, msg.filename.as_deref()));
+        }
         // A page title from the video button names the stream; it still becomes a .ts file.
         if msg.hls || self.add.kind == DownloadKind::Hls {
             self.add.kind = DownloadKind::Hls;
@@ -2156,7 +2198,9 @@ impl KlippoApp {
             self.add.category = Category::from_filename(&self.add.filename);
             self.update_add_dir_for_category();
         }
-        self.add.kind = if crate::core::ftp::is_ftp_url(&url) {
+        self.add.kind = if self.settings.is_torrent_link(&url, None) {
+            DownloadKind::Torrent
+        } else if crate::core::ftp::is_ftp_url(&url) {
             DownloadKind::Ftp
         } else if is_hls_url(&url) {
             DownloadKind::Hls
@@ -2176,6 +2220,11 @@ impl KlippoApp {
         self.add.post_type = None;
         self.add.master_url = None;
         self.add.tracks = crate::gui::streams::TracksState::Idle;
+        self.add.torrent = crate::gui::torrents::TorrentProbe::Idle;
+        self.add.torrent_choice.clear();
+        if self.add.kind == DownloadKind::Torrent && !self.add.filename_edited {
+            self.name_add_torrent(crate::core::torrent::display_name(&url));
+        }
         self.add.probe = ProbeState::Idle;
         self.add.url_changed_at = Some(Instant::now());
     }
@@ -2375,9 +2424,13 @@ impl KlippoApp {
             post_type: self.add.post_type.clone(),
             subtitles: None,
             master_url: self.add.master_url.clone(),
+            torrent: None,
+            torrent_files: None,
         };
         // The audio language and subtitles chosen in the dialog.
         self.apply_track_choices(&mut new);
+        // The torrent's files chosen in the dialog.
+        self.apply_torrent_choice(&mut new);
         new
     }
 
@@ -2426,6 +2479,13 @@ impl KlippoApp {
         // Cancel also drops a download that started early, with its partial file.
         if let Some(id) = self.add.started_id.take() {
             self.delete_downloads(&[id], false);
+        }
+        // The metadata that the dialog kept for a torrent nobody downloads.
+        if let crate::gui::torrents::TorrentProbe::Done(ref info) = self.add.torrent {
+            let listed = self.downloads.iter().any(|d| d.torrent.as_ref().is_some_and(|t| t.info_hash.eq_ignore_ascii_case(&info.info_hash)));
+            if let Some(path) = self.settings.torrent_settings().metadata_file(&info.info_hash).filter(|_| !listed) {
+                let _ = fs::remove_file(path);
+            }
         }
         self.add.open = false;
     }
@@ -2525,6 +2585,8 @@ impl KlippoApp {
             server_version: None,
             subtitles: new.subtitles,
             master_url: new.master_url,
+            torrent: new.torrent,
+            torrent_files: new.torrent_files,
         };
 
         self.downloads.push(item);
@@ -2603,6 +2665,8 @@ impl KlippoApp {
             .unwrap_or_else(|| "download".to_string());
         let kind = if msg.youtube.is_some() {
             DownloadKind::Youtube
+        } else if !msg.hls && msg.audio_url.is_none() && self.settings.is_torrent_link(&url, msg.filename.as_deref()) {
+            DownloadKind::Torrent
         } else if crate::core::ftp::is_ftp_url(&url) {
             DownloadKind::Ftp
         } else if msg.hls || msg.audio_url.is_some() || is_hls_url(&url) {
@@ -2610,12 +2674,20 @@ impl KlippoApp {
         } else {
             DownloadKind::Http
         };
+        let filename = match kind {
+            DownloadKind::Hls => hls_filename(&filename),
+            // The torrent names the file or folder when its metadata comes.
+            DownloadKind::Torrent => crate::gui::torrents::torrent_label(&url, msg.filename.as_deref())
+                .map(|n| http::sanitize_filename(&n))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "torrent".to_string()),
+            _ => filename,
+        };
         let category = match (&msg.youtube, kind) {
             (Some(spec), _) if spec.video.is_none() => Category::Music,
             (_, DownloadKind::Hls | DownloadKind::Youtube) => Category::Video,
             _ => Category::from_filename(&filename),
         };
-        let filename = if kind == DownloadKind::Hls { hls_filename(&filename) } else { filename };
         let youtube = msg.youtube.clone().map(|mut spec| {
             self.settings.prefer_youtube_audio(&mut spec);
             spec
@@ -2629,7 +2701,7 @@ impl KlippoApp {
             post_data: msg.post_data.clone(),
             post_type: msg.post_type.clone(),
             master_url: msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://")),
-            filename_auto: msg.filename.is_none(),
+            filename_auto: msg.filename.is_none() || kind == DownloadKind::Torrent,
             dir: msg.dir.clone().map(PathBuf::from).unwrap_or_else(|| self.settings.category_dir(category)),
             url,
             filename,
@@ -2688,6 +2760,9 @@ impl KlippoApp {
             subtitle_langs: self.settings.subtitle_langs(),
             subtitles: item.subtitles.clone(),
             master_url: item.master_url.clone(),
+            torrent_hash: item.torrent.as_ref().map(|t| t.info_hash.clone()),
+            torrent_files: item.torrent_files.clone(),
+            torrent: self.settings.torrent_settings(),
         }
     }
 
@@ -3004,6 +3079,8 @@ impl KlippoApp {
                 }
                 GuiEvent::ProbeResult { probe_id, result } => self.apply_probe_result(probe_id, result),
                 GuiEvent::Tracks { probe_id, result } => self.apply_tracks_result(probe_id, result),
+                GuiEvent::TorrentProbe { probe_id, result } => self.apply_torrent_probe(probe_id, result),
+                GuiEvent::TorrentInfo { id, info } => self.apply_torrent_info(id, info),
                 GuiEvent::Note { id, text } => {
                     // A problem that did not stop the download (a subtitle file): shown with the finished file.
                     if let Some(item) = self.item_mut(id) {

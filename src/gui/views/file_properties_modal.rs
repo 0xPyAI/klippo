@@ -82,6 +82,7 @@ impl KlippoApp {
             DownloadKind::Youtube => Some(crate::core::youtube::YoutubeGrabber::parts_dir_for(p)),
             DownloadKind::Hls => Some(crate::core::hls::HLSGrabber::temp_dir_for(p)),
             DownloadKind::Ftp => None,
+            DownloadKind::Torrent => Some(crate::core::torrent::TorrentGrabber::work_dir_for(p)),
         };
         if old_path.exists() {
             move_path(&old_path, &new_path).map_err(|e| e.to_string())?;
@@ -98,6 +99,10 @@ impl KlippoApp {
         if let Some(item) = self.item_mut(id) {
             item.filename = new_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             item.save_path = new_path;
+            // The user named the torrent: its own name no longer replaces this one.
+            if kind == DownloadKind::Torrent {
+                item.filename_auto = false;
+            }
         }
         Ok(())
     }

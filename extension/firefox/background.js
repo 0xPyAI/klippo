@@ -72,7 +72,7 @@ function sendToHost(message) {
 }
 
 /** Options > General of Klippo: special keys and context menu items. */
-const hostConfig = { keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, at: 0 };
+const hostConfig = { keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, magnet: false, at: 0 };
 
 let configLoading = null;
 /** Reads the settings from Klippo (at most once a minute). A caller during a read gets that read's answer. */
@@ -87,6 +87,8 @@ function loadConfig(force) {
       hostConfig.keys = r.keys || null;
       hostConfig.panel = r.panel || null;
       hostConfig.captureFetched = r.capture_fetched === true;
+      // An older Klippo sends no "magnet": magnet links then stay with the browser.
+      hostConfig.magnet = r.magnet === true;
       if (r.menu && JSON.stringify(r.menu) !== JSON.stringify(hostConfig.menu)) {
         hostConfig.menu = r.menu;
         buildMenus();
@@ -1646,7 +1648,17 @@ async function handleMessage(msg, sender) {
       return { items: visibleItems(tabId) };
     case "get-panel-config":
       await loadConfig(false);
-      return { panel: hostConfig.panel };
+      return { panel: hostConfig.panel, magnet: hostConfig.magnet };
+    case "magnet": {
+      // A clicked magnet link: Klippo downloads the torrent.
+      if (!/^magnet:\?/i.test(msg.url || "")) return { ok: false };
+      try {
+        const r = await sendToHost({ action: "download", url: msg.url, referer: (sender.tab && sender.tab.url) || "" });
+        return { ok: !!r && r.status === "ok" };
+      } catch (e) {
+        return { ok: false };
+      }
+    }
     case "download-links": {
       // The panel for selected links: the links go to Klippo's batch download list.
       const urls = (Array.isArray(msg.urls) ? msg.urls : []).filter((u) => /^(https?|ftp):/i.test(u));
@@ -1853,7 +1865,7 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   const url = info.linkUrl || info.srcUrl;
-  if (!url || !/^https?:/i.test(url)) return;
+  if (!url || !/^(https?:|magnet:\?)/i.test(url)) return;
   try {
     await sendToHost({
       action: "download",

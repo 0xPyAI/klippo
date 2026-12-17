@@ -14,6 +14,7 @@ pub mod protobuf;
 pub mod site_grabber;
 pub mod ts;
 pub mod ts2mp4;
+pub mod torrent;
 pub mod tracks;
 pub mod youtube;
 

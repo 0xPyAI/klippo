@@ -12,6 +12,7 @@
   const LINGER_MS = 1500; // after the pointer leaves the video
 
   let items = [];
+  let magnetCapture = false; // Klippo takes clicked magnet links
   let target = null; // the <video> the button belongs to
   let shownUntil = 0;
   let lastHover = 0;
@@ -230,6 +231,7 @@
 
   function loadPanelConfig() {
     send({ type: "get-panel-config" }).then((resp) => {
+      magnetCapture = !!(resp && resp.magnet);
       if (resp && resp.panel) {
         panelCfg = resp.panel;
         wrap.classList.toggle("mini", !!panelCfg.mini);
@@ -665,6 +667,24 @@
   };
   document.addEventListener("keydown", keyWatch, true);
   document.addEventListener("keyup", keyWatch, true);
+
+  // Magnet links go to Klippo when it takes them (Options > Downloads > BitTorrent).
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (!magnetCapture || e.button !== 0 || e.defaultPrevented) return;
+      const a = e.target && e.target.closest && e.target.closest("a[href]");
+      if (!a || !/^magnet:\?/i.test(a.href)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const href = a.href;
+      send({ type: "magnet", url: href }).then((r) => {
+        // Klippo did not take it: the browser opens the link as before.
+        if (!r || !r.ok) location.href = href;
+      });
+    },
+    true
+  );
   // Media that loaded before this script ran (a restored tab, or a script added to an open page).
   for (const media of document.querySelectorAll("video, audio")) {
     if (media.readyState >= 1) report(media);

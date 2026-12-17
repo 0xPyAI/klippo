@@ -10,6 +10,7 @@ use super::{dialog_window, fixed_width};
 use crate::gui::icons::{self, SmallIcon};
 use crate::gui::state::{format_bytes, AddStep, Category, DownloadKind, DuplicateAction, KlippoApp, ProbeState, StartMode};
 use crate::gui::streams::TracksState;
+use crate::gui::torrents::TorrentProbe;
 
 pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
     if !app.add.open {
@@ -22,7 +23,7 @@ pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
 }
 
 fn url_ok(url: &str) -> bool {
-    url::Url::parse(url.trim()).map(|u| matches!(u.scheme(), "http" | "https" | "ftp")).unwrap_or(false)
+    url::Url::parse(url.trim()).map(|u| matches!(u.scheme(), "http" | "https" | "ftp")).unwrap_or(false) || crate::core::torrent::is_torrent_source(url)
 }
 
 /// "Enter new address to download": the address with OK / Cancel, and an optional login.
@@ -151,6 +152,11 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                     icons::small(ui.painter(), rect, SmallIcon::Category(app.add.category));
                     let size = match (&app.add.youtube, &app.add.probe) {
+                        _ if app.add.kind == DownloadKind::Torrent => match &app.add.torrent {
+                            TorrentProbe::Done(info) => Some(format_bytes(chosen_torrent_size(info, &app.add.torrent_choice))),
+                            TorrentProbe::Pending { .. } => Some("...".to_string()),
+                            _ => None,
+                        },
                         (Some(yt), _) => yt.total_size().map(format_bytes),
                         (None, ProbeState::Done(info)) => info.total_size.map(format_bytes),
                         (None, ProbeState::Pending { .. }) => Some("...".to_string()),
@@ -164,11 +170,13 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.add.description).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
             });
             tracks_rows(app, ui, label_w);
+            torrent_rows(app, ui, label_w);
 
             notes(app, ui);
 
             ui.add_space(8.0);
-            let valid = url_ok(&app.add.url) && !app.add.filename.trim().is_empty();
+            let no_files = app.add.kind == DownloadKind::Torrent && matches!(app.add.torrent, TorrentProbe::Done(ref i) if i.files.len() > 1) && !app.add.torrent_choice.contains(&true);
+            let valid = url_ok(&app.add.url) && !app.add.filename.trim().is_empty() && !no_files;
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
                     if button(ui, true, "Cancel").clicked() {
@@ -270,10 +278,63 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
     }
 }
 
+fn chosen_torrent_size(info: &crate::core::torrent::TorrentInfo, choice: &[bool]) -> u64 {
+    info.files.iter().zip(choice).filter(|(_, on)| **on).map(|(f, _)| f.size).sum()
+}
+
+/// The files of a torrent: the user chooses which to download.
+fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
+    if app.add.kind != DownloadKind::Torrent {
+        return;
+    }
+    let info = match &app.add.torrent {
+        TorrentProbe::Done(info) => info.clone(),
+        TorrentProbe::Pending { .. } if crate::core::torrent::is_magnet(&app.add.url) => {
+            note(ui, "Asking peers for the torrent's file list. You can start the download now: it gets all files.");
+            return;
+        }
+        TorrentProbe::Pending { .. } => {
+            note(ui, "Reading the torrent's file list...");
+            return;
+        }
+        TorrentProbe::Failed(e) => {
+            ui.label(RichText::new(format!("The file list could not be read: {}", e)).size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(200, 40, 40)));
+            return;
+        }
+        TorrentProbe::Idle => return,
+    };
+    if info.files.len() < 2 {
+        return;
+    }
+    app.add.torrent_choice.resize(info.files.len(), true);
+    let chosen = app.add.torrent_choice.iter().filter(|on| **on).count();
+    ui.horizontal(|ui| {
+        ui.add_sized([label_w, 20.0], egui::Label::new("Files"));
+        ui.label(format!("{} of {} files, {}", chosen, info.files.len(), format_bytes(chosen_torrent_size(&info, &app.add.torrent_choice))));
+        if ui.small_button("All").on_hover_text("Choose all files").clicked() {
+            app.add.torrent_choice.iter_mut().for_each(|on| *on = true);
+        }
+        if ui.small_button("None").on_hover_text("Clear the choice").clicked() {
+            app.add.torrent_choice.iter_mut().for_each(|on| *on = false);
+        }
+    });
+    egui::ScrollArea::vertical().id_salt("dfi_torrent_files").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
+        for (f, on) in info.files.iter().zip(app.add.torrent_choice.iter_mut()) {
+            ui.checkbox(on, format!("{}  ({})", f.path, format_bytes(f.size)));
+        }
+    });
+    if chosen == 0 {
+        ui.label(RichText::new("Choose one file or more.").size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(200, 40, 40)));
+    }
+}
+
 /// Server problems, stream kinds and duplicates, under the fields.
 fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
     if let ProbeState::Failed { error, .. } = &app.add.probe {
         ui.label(RichText::new(error).size(crate::gui::theme::LIST_FONT).color(Color32::from_rgb(200, 40, 40)));
+    }
+    if app.add.kind == DownloadKind::Torrent {
+        note(ui, "BitTorrent: the pieces come from other computers (peers). Klippo shares pieces only while it downloads.");
     }
     if app.add.audio_url.is_some() {
         note(ui, "Video with a separate audio stream: both are downloaded and joined into one file.");

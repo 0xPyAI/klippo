@@ -38,6 +38,8 @@ pub enum OptionsSub {
     Panels(Box<PanelEdit>),
     /// Video streams: TS to MP4, audio languages, subtitles.
     Streams,
+    /// BitTorrent: .torrent links, DHT, upload limit.
+    Torrent,
 }
 
 /// "Customize download panels in browsers": a copy of the settings until OK.
@@ -343,6 +345,7 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
     }
     let mut virus = false;
     let mut streams = false;
+    let mut torrent = false;
     {
         let s = &mut app.settings;
         ui.checkbox(&mut s.show_start_dialog, "Show start download dialog");
@@ -364,6 +367,9 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
             .on_hover_text("Windows does not go to sleep while a download runs. The screen can still turn off.");
         if label_button(ui, "Video streams: MP4, audio language, subtitles", "Edit...", true, None) {
             streams = true;
+        }
+        if label_button(ui, "BitTorrent: magnet links and .torrent files", "Edit...", true, None) {
+            torrent = true;
         }
         ui.separator();
         ui.label("If a duplicate download link is added:");
@@ -388,6 +394,9 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
     }
     if streams {
         app.options_sub = Some(OptionsSub::Streams);
+    }
+    if torrent {
+        app.options_sub = Some(OptionsSub::Torrent);
     }
 }
 
@@ -750,6 +759,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
         OptionsSub::BrowserMenu => "Context menu of browsers",
         OptionsSub::Panels(_) => "Customize download panels",
         OptionsSub::Streams => "Video streams",
+        OptionsSub::Torrent => "BitTorrent",
     };
     let width = match sub {
         OptionsSub::Panels(_) => 515.0,
@@ -860,6 +870,22 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                     ui.add_space(4.0);
                     note(ui, "\"Download File Info\" shows the audio languages and subtitles of each stream. Change them there for one download.");
                 }
+                OptionsSub::Torrent => {
+                    ui.checkbox(&mut s.torrent_open_links, "Download the files of .torrent links")
+                        .on_hover_text("Clear: Klippo saves the .torrent file itself. Magnet links are always torrent downloads.");
+                    ui.checkbox(&mut s.torrent_capture_magnets, "Take over magnet links in the browser")
+                        .on_hover_text("A click on a magnet link opens \"Download File Info\" in Klippo (the Klippo browser extension sends it).");
+                    ui.checkbox(&mut s.torrent_dht, "Find peers through the DHT network")
+                        .on_hover_text("Magnet links without trackers need it. A change takes effect when Klippo starts again.");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Upload limit for each torrent:");
+                        ui.add(egui::DragValue::new(&mut s.torrent_upload_kbps).range(0..=1_000_000).suffix(" KB/s"));
+                    });
+                    note(ui, "0 is no limit. Peers send more to a computer that also sends pieces.");
+                    ui.add_space(4.0);
+                    note(ui, "Klippo shares pieces only while a torrent downloads, and it accepts no incoming peer connections. \"Download File Info\" shows the files of a torrent: choose the files to download there.");
+                }
                 OptionsSub::BrowserMenu => {
                     ui.label("Selected menu items will appear in browser context menu:");
                     let names = [
@@ -940,7 +966,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                 s.category_types.insert(cat, text.split_whitespace().map(|t| t.to_uppercase()).collect::<Vec<_>>().join(" "));
             }
             OptionsSub::Panels(edit) => s.panel = edit.value,
-            OptionsSub::ProgressDialog | OptionsSub::Virus | OptionsSub::ProxyAdvanced | OptionsSub::Keys | OptionsSub::BrowserMenu | OptionsSub::Streams => {}
+            OptionsSub::ProgressDialog | OptionsSub::Virus | OptionsSub::ProxyAdvanced | OptionsSub::Keys | OptionsSub::BrowserMenu | OptionsSub::Streams | OptionsSub::Torrent => {}
         }
     } else if open && !cancel {
         if let OptionsSub::Panels(edit) = &mut sub {

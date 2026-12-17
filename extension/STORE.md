@@ -35,9 +35,9 @@ scripts. Increase `version` in both manifests before each new upload.
    - Permission justifications: see the table below.
    - Remote code: "No, I am not using remote code."
    - Data usage: Authentication information (site cookies), Web history (page
-     and download addresses), User activity (it reads network responses and
-     link clicks with special keys), Website content (links, video addresses,
-     page titles, form fields). Then confirm the three statements (no sale,
+     and download addresses), User activity (it reads network responses,
+     link clicks with special keys, and clicks on magnet links), Website
+     content (links, video addresses, page titles, form fields). Then confirm the three statements (no sale,
      no use for other purposes, no credit decisions).
    - Privacy policy: https://github.com/0xPyAI/klippo/blob/master/PRIVACY.md
 4. Choose the visibility (public, or unlisted for people with the link) and

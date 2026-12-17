@@ -55,6 +55,12 @@ pub struct DownloadRequest {
     pub subtitles: Option<Vec<crate::core::tracks::Track>>,
     /// The master playlist of an HLS quality from the browser.
     pub master_url: Option<String>,
+    /// `DownloadKind::Torrent`: the info hash from an earlier start (its metadata is kept).
+    pub torrent_hash: Option<String>,
+    /// The torrent's files to download (None: all).
+    pub torrent_files: Option<Vec<usize>>,
+    /// DHT, upload limit and data folder for torrents.
+    pub torrent: crate::core::torrent::TorrentSettings,
 }
 
 /// Server facts for the "Enter new address" dialog.
@@ -110,6 +116,16 @@ pub enum GuiEvent {
         probe_id: u64,
         result: Result<crate::core::tracks::StreamTracks, String>,
     },
+    /// A torrent's name and files, for the dialog.
+    TorrentProbe {
+        probe_id: u64,
+        result: Result<crate::core::torrent::TorrentInfo, String>,
+    },
+    /// A running torrent's name and files are known.
+    TorrentInfo {
+        id: u64,
+        info: crate::core::torrent::TorrentInfo,
+    },
     /// A problem that did not stop the download (a subtitle file that failed).
     Note {
         id: u64,
@@ -130,6 +146,7 @@ enum Command {
     SetGlobalLimit { bps: u64 },
     Probe { probe_id: u64, url: String, dir: PathBuf, request: Box<RequestOptions> },
     Tracks { probe_id: u64, url: String, master_url: Option<String>, request: Box<RequestOptions> },
+    TorrentProbe { probe_id: u64, url: String, request: Box<RequestOptions>, settings: crate::core::torrent::TorrentSettings },
     Hash { id: u64, path: PathBuf, algo: HashAlgo },
     Shutdown { done: Sender<()> },
 }
@@ -239,6 +256,12 @@ impl DownloadManagerBridge {
         let _ = self.cmd_tx.send(Command::Tracks { probe_id, url, master_url, request: Box::new(request) });
     }
 
+    /// Reads a torrent's name and files (`GuiEvent::TorrentProbe`). A magnet
+    /// link asks peers for them; after 2 minutes without an answer it gives up.
+    pub fn probe_torrent(&self, probe_id: u64, url: String, request: RequestOptions, settings: crate::core::torrent::TorrentSettings) {
+        let _ = self.cmd_tx.send(Command::TorrentProbe { probe_id, url, request: Box::new(request), settings });
+    }
+
     pub fn compute_hash(&self, id: u64, path: PathBuf, algo: HashAlgo) {
         let _ = self.cmd_tx.send(Command::Hash { id, path, algo });
     }
@@ -324,6 +347,17 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
                         Ok(r) => r.map_err(|e| e.to_string()),
                     };
                     sink.send(GuiEvent::Tracks { probe_id, result });
+                });
+            }
+            Command::TorrentProbe { probe_id, url, request, settings } => {
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let found = crate::core::torrent::read_info(&url, &request, &settings);
+                    let result = match tokio::time::timeout(Duration::from_secs(120), found).await {
+                        Err(_) => Err("No peer sent the torrent's file list in 2 minutes".to_string()),
+                        Ok(r) => r.map(|(info, _, _)| info).map_err(|e| e.to_string()),
+                    };
+                    sink.send(GuiEvent::TorrentProbe { probe_id, result });
                 });
             }
             Command::Hash { id, path, algo } => {
@@ -482,6 +516,25 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             }
             let mut grabber = crate::core::ftp::FtpGrabber::new(&req.url, &req.save_path);
             grabber.set_options(req.ftp.clone());
+            let control = grabber.control();
+            let progress = grabber.progress();
+            let job = async move { grabber.run().await };
+            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
+        }
+        DownloadKind::Torrent => {
+            use crate::core::torrent::TorrentGrabber;
+            if req.fresh {
+                let _ = std::fs::remove_dir_all(TorrentGrabber::work_dir_for(&req.save_path));
+            }
+            let mut grabber = TorrentGrabber::new(&req.url, &req.save_path, req.torrent.clone());
+            grabber.set_auto_name(req.filename_auto);
+            grabber.set_request_options(req.request.clone());
+            grabber.set_info_hash(req.torrent_hash.clone());
+            grabber.set_only_files(req.torrent_files.clone());
+            grabber.set_speed_limit(req.speed_limit_bps);
+            grabber.set_global_limiter(Some(global_limiter));
+            let (id, info_sink) = (req.id, sink.clone());
+            grabber.on_info(move |info| info_sink.send(GuiEvent::TorrentInfo { id, info: info.clone() }));
             let control = grabber.control();
             let progress = grabber.progress();
             let job = async move { grabber.run().await };
@@ -654,7 +707,8 @@ where
     let bytes = progress.bytes.load(Ordering::Relaxed);
     match result {
         Ok(output) => {
-            let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(bytes);
+            // A torrent of many files ends as a folder: its size is the bytes downloaded.
+            let size = std::fs::metadata(&output).ok().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(bytes);
             sink.send(GuiEvent::Progress { id, downloaded: size, total: Some(size), speed_bps: 0.0, eta_seconds: None, segments: Vec::new() });
             sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Completed, error: None });
             sink.send(GuiEvent::Completed { id, save_path: output });

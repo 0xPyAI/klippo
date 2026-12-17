@@ -68,6 +68,19 @@ Klippo is an independent, free project.
   authorization" or Site Logins, resume with `REST`, and SOCKS5 for the
   control and data connections. Every address of the server is tried in
   turn (an IPv6 address that the network does not route falls back to IPv4).
+- **BitTorrent** (`core/torrent.rs`, with librqbit, Apache-2.0): magnet
+  links, .torrent addresses and .torrent files. "Download File Info" shows
+  the files of the torrent (a magnet link gets them from the peers first);
+  clear the files that you do not want. The pieces go into a work folder
+  (`<name>.torrent_parts`, or the temporary directory), never on top of a
+  file that is already there; when all pieces are in, the file or folder
+  moves to its place with a free name. Stop and start again: the pieces on
+  disk are checked and kept, and the metadata of a magnet link is kept, so
+  the peers are not asked for it again. Trackers and the DHT find the peers.
+  Klippo accepts no incoming peer connections and stops sharing a torrent
+  when it is complete. Options > Downloads > BitTorrent: take .torrent links
+  or save the .torrent file, take magnet links in the browser, DHT, and an
+  upload limit. The speed limit for all downloads applies to torrents too.
 - **Temporary directory** (Options > Save to): the parts of video streams
   are kept there until they are joined (`core/parts.rs`).
 - **Dial Up / VPN**: connects the chosen Windows dial-up or VPN entry before
@@ -281,6 +294,11 @@ Klippo is an independent, free project.
   links of the page, or the selected ones, go to the batch dialog).
 - Captured downloads carry the browser's proxy, so Klippo can retry through
   it after an error (Options > Proxy / Socks).
+- **Magnet links and .torrent files**: a click on a magnet link goes to
+  Klippo ("Take over magnet links in the browser" in Options > Downloads >
+  BitTorrent), and a .torrent download becomes a torrent download (TORRENT
+  is in the default file types). Download with Klippo works on a magnet
+  link too. With an older Klippo, magnet links stay with the browser.
 - **Download this video** button over playing videos: it lists the
   direct files and HLS qualities the page loads (size, height, length) and
   sends the chosen one to the "Download File Info" dialog. The toolbar popup
@@ -349,6 +367,10 @@ klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls --audio-lang "es,en" --sub-lang all
 # (Spanish audio when the stream has it; every subtitle language as video.<language>.srt)
 
+# A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
+klippo.exe --cli -d "magnet:?xt=urn:btih:..." -p "D:\Downloads"
+klippo.exe "D:\Downloads\linux.torrent"
+
 # Extra request headers (also in window mode)
 klippo.exe --cli -d URL --referer https://example.com/ --cookie "sid=1" --user-agent "..."
 
@@ -383,6 +405,10 @@ instead of doing them.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS.
+- `tests/torrent_e2e.rs`: BitTorrent against a local tracker and a local
+  seeder (127.0.0.1 only): a .torrent file with a file of the same name in
+  the way, a magnet link (metadata from the peer), one file of three, and a
+  stop and resume that keeps the pieces and the metadata.
 - `tests/net_options.rs` (ignored by default; they need real servers): a
   download through a SOCKS5 proxy, a PAC script lookup, and an FTP download
   (optionally through SOCKS5). The file header shows the environment
@@ -405,6 +431,7 @@ src/
     rate_limiter.rs       token bucket (per file and shared)
     hls.rs                M3U8 grabber
     ftp.rs                FTP download (passive/active, REST resume, SOCKS5)
+    torrent.rs            BitTorrent (librqbit): magnet links, .torrent files, work folder, resume
     parts.rs              temporary directory for stream parts
     dash.rs               DASH manifest (.mpd) reader: representations and segments
     ts.rs                 joins TS video with separate TS or packed AAC/AC-3/E-AC-3 audio
@@ -422,6 +449,7 @@ src/
     system.rs             sounds, Explorer, autostart, virus scan,
                           Windows theme, PAC lookup, dial-up
     clipboard.rs          clipboard monitor
+    torrents.rs           torrent files in "Download File Info", torrent settings
     dnd.rs                accepts a link dragged onto the window
     views/                menu bar, toolbar, sidebar, table and all dialogs
   native_host/host.rs     browser native messaging host and registration
@@ -443,6 +471,14 @@ tests/                    integration tests
   the video page.
 - FTP downloads use one connection, and FTPS (FTP over TLS) is not
   supported.
+- BitTorrent: Klippo does not seed a complete torrent and accepts no
+  incoming peer connections, so some peers cannot reach it. A change of the
+  DHT setting takes effect when Klippo starts again, and a speed limit for
+  one torrent applies from its next start. With DHT on, Windows can ask once
+  about network access for Klippo (the DHT uses a UDP port); the downloads
+  work with either answer. A magnet link without trackers needs the DHT.
+  After a restart, a stopped torrent checks its pieces on disk again before
+  it continues.
 - The Firefox extension is unsigned: load it as a temporary add-on.
 - The Site Grabber reads pages one after the other, does not run their
   scripts (links that only a script makes are not found) and does not save

@@ -18,6 +18,8 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   file downloads to offer;
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
+- clicks on magnet links, when you let Klippo take them (Options >
+  Downloads > BitTorrent);
 - on YouTube (not in the Chrome Web Store version): the player's list of
   streams, its stream request and its subtitle token, to download the
   quality, audio language and subtitles that you choose.
@@ -38,6 +40,12 @@ computer (`%APPDATA%\Klippo`). Nothing is sold or given to anyone.
   to the Site Grabber).
 - `api.github.com`, only when you click "Check for updates" or turn on the
   weekly check. GitHub sees your IP address.
+- For a torrent (a magnet link or a .torrent file that you download): its
+  trackers, the other computers that share it (peers), and, when DHT is on
+  in Options > Downloads > BitTorrent, the nodes of the DHT network. They
+  see your IP address and the torrent's info hash, as with every BitTorrent
+  program. While a torrent downloads, Klippo sends pieces of it to peers;
+  it stops when the download is complete.
 
 ## Contact
 

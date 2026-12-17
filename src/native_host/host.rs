@@ -90,11 +90,14 @@ pub struct ExtensionResponse {
     /// app such as webmail also fetches files it does not mean to download).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_fetched: Option<bool>,
+    /// Whether the extension sends clicked magnet links to Klippo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<bool>,
 }
 
 impl ExtensionResponse {
     fn new(status: &str, message: impl Into<String>) -> Self {
-        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None }
+        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None }
     }
 }
 
@@ -154,6 +157,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             })),
             panel: Some(settings.panel.to_json()),
             capture_fetched: Some(settings.capture_fetched_files),
+            magnet: Some(settings.torrent_capture_magnets),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -176,10 +180,17 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                     url = y.watch_url();
                 }
             }
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            let magnet = crate::core::torrent::is_magnet(&url);
+            if !(url.starts_with("http://") || url.starts_with("https://") || magnet) {
                 return ExtensionResponse::new("ignored", "unsupported address");
             }
-            if !req.force && !settings.should_capture(&url, req.suggested_filename.as_deref(), req.mime.as_deref()) {
+            // A magnet link has no file type: only the exceptions for its page count.
+            let captured = if magnet {
+                settings.torrent_capture_magnets && !req.referer.as_deref().is_some_and(|r| settings.is_exception(r))
+            } else {
+                settings.should_capture(&url, req.suggested_filename.as_deref(), req.mime.as_deref())
+            };
+            if !req.force && !captured {
                 return ExtensionResponse::new("ignored", "file type or site is not captured");
             }
             let msg = IpcMessage {
