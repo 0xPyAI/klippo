@@ -59,6 +59,13 @@ function loadBackground(options = {}) {
     navigator: { userAgent: "klippo-test" },
   });
   const file = options.file || path.join(EXTENSION, "chromium", "background.js");
+  // The service worker loads media_head.js with importScripts.
+  context.importScripts = (...names) => {
+    for (const name of names) {
+      const script = path.join(path.dirname(file), name);
+      vm.runInContext(fs.readFileSync(script, "utf8"), context, { filename: script });
+    }
+  };
   vm.runInContext(fs.readFileSync(file, "utf8"), context, { filename: file });
   return {
     context,

@@ -25,6 +25,7 @@
   ],
   "background": {
     "scripts": [
+      "media_head.js",
       "background.js"
     ]
   },

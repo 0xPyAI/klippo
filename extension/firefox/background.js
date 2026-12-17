@@ -7,6 +7,9 @@
 //   this video" panel. content.js shows them over the video, popup.js in the
 //   toolbar. Both send the chosen stream to Klippo.
 
+// media_head.js reads the details of video files (Firefox loads it from the manifest).
+if (typeof importScripts === "function") importScripts("media_head.js");
+
 const HOST = "org.klippo.downloader";
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
@@ -342,8 +345,8 @@ if (api.downloads.onDeterminingFilename) {
 
 /** tabId -> media items, oldest first. */
 const media = new Map();
-/** Playlists already fetched, so each one is read once. */
-const inspected = new Set();
+/** tabId -> playlists already fetched, so each one is read once in a page. */
+const inspected = new Map();
 
 /** tabId -> { info, templates, ad } for YouTube pages (see the YouTube section). */
 const youtube = new Map();
@@ -394,18 +397,82 @@ function extOf(url) {
   }
 }
 
-/** Same stream, other byte range: one entry. */
+/** Query names that pick a part of a file: Facebook's and Instagram's bytestart/byteend, "range=0-1048575". */
+function isRangeParam(name, value) {
+  return name === "bytestart" || name === "byteend" || (name === "range" && /^(bytes(=|%3d))?\d+-\d*$/i.test(value));
+}
+
+/** The query as written: [name (lower case), value, "name=value"] for each parameter. */
+function rawParams(search) {
+  return (search || "")
+    .replace(/^\?/, "")
+    .split("&")
+    .filter(Boolean)
+    .map((pair) => {
+      const i = pair.indexOf("=");
+      return [(i < 0 ? pair : pair.slice(0, i)).toLowerCase(), i < 0 ? "" : pair.slice(i + 1), pair];
+    });
+}
+
+/** True when the address asks for a part of the file. */
+function hasRangeParams(url) {
+  try {
+    return rawParams(new URL(url).search).some(([name, value]) => isRangeParam(name, value));
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Same stream, other byte range: one entry, with the address of the whole file.
+ * The other parameters stay as written: a signed address must not change.
+ */
 function mediaKey(url) {
   try {
     const u = new URL(url);
     u.hash = "";
-    if (u.hostname.endsWith(".googlevideo.com")) {
-      for (const p of ["range", "rn", "rbuf"]) u.searchParams.delete(p);
-    }
+    const google = u.hostname.endsWith(".googlevideo.com");
+    const params = rawParams(u.search);
+    const kept = params.filter(([name, value]) => !isRangeParam(name, value) && !(google && ["range", "rn", "rbuf"].includes(name)));
+    if (kept.length !== params.length) u.search = kept.length ? "?" + kept.map((p) => p[2]).join("&") : "";
     return u.toString();
   } catch (e) {
     return url;
   }
+}
+
+const HEIGHTS = new Set([144, 180, 240, 270, 288, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320]);
+
+/**
+ * The picture height that an address names ("720p", "1280x720", "DASH_720", or
+ * the "vencode_tag" in Facebook's "efg" parameter); 0 when it names none. The
+ * file's own details (fileDetails) replace this guess.
+ */
+function qualityFromUrl(url) {
+  let text = "";
+  try {
+    const u = new URL(url);
+    text = decodeURIComponent(u.pathname);
+    const efg = u.searchParams.get("efg");
+    if (efg) {
+      try {
+        const info = JSON.parse(atob(efg.replace(/-/g, "+").replace(/_/g, "/")));
+        if (info && typeof info.vencode_tag === "string") text += " " + info.vencode_tag;
+      } catch (e) {}
+    }
+  } catch (e) {
+    return 0;
+  }
+  const size = /(?:^|[^\da-z])(\d{3,4})x(\d{3,4})(?![\da-z])/i.exec(text);
+  if (size) {
+    const short = Math.min(Number(size[1]), Number(size[2]));
+    if (short >= 120 && Math.max(Number(size[1]), Number(size[2])) / short <= 3) return short;
+  }
+  for (const re of [/(?:^|[^\da-z])(\d{3,4})p(?:\d\d)?(?![\da-z])/i, /dash_(\d{3,4})(?!\d)/i]) {
+    const m = re.exec(text);
+    if (m && HEIGHTS.has(Number(m[1]))) return Number(m[1]);
+  }
+  return 0;
 }
 
 function dispositionName(value) {
@@ -469,12 +536,16 @@ function classify(details) {
 
   const range = /\/(\d+)\s*$/.exec(h["content-range"] || "");
   let size = range ? Number(range[1]) : null;
-  if (size === null && details.statusCode === 200 && h["content-length"]) size = Number(h["content-length"]) || null;
+  // A part that the address asks for (bytestart/byteend) has the length of the
+  // part, not of the file. The file size comes from the file's details.
+  const part = hasRangeParams(details.url);
+  if (size === null && !part && details.statusCode === 200 && h["content-length"]) size = Number(h["content-length"]) || null;
   if (size === null && params && params.get("clen")) size = Number(params.get("clen")) || null;
   // Separate audio of a short video can be small.
   const minimum = type.startsWith("audio/") || AUDIO_NAME.test(fileName(details.url)) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE;
   if (size !== null && size < minimum) return null;
-  return { ...base, kind: "file", mime: type, size };
+  const height = qualityFromUrl(details.url);
+  return { ...base, kind: "file", mime: type, size, qualityHint: height ? `${height}p` : "" };
 }
 
 function attr(attrs, key) {
@@ -520,8 +591,9 @@ function codecName(codecs) {
 
 /** Reads an HLS playlist: a master gives one entry per quality, each with its audio. */
 async function inspectPlaylist(tabId, key) {
-  if (inspected.has(key)) return;
-  inspected.add(key);
+  const done = tabSet(inspected, tabId);
+  if (done.has(key)) return;
+  done.add(key);
   let text;
   try {
     const resp = await fetch(key, { credentials: "include" });
@@ -677,8 +749,9 @@ function isoSeconds(text) {
 
 /** Reads a DASH manifest: one entry per video height, each joined with the audio. */
 async function inspectManifest(tabId, key) {
-  if (inspected.has(key)) return;
-  inspected.add(key);
+  const done = tabSet(inspected, tabId);
+  if (done.has(key)) return;
+  done.add(key);
   let text;
   try {
     const resp = await fetch(key, { credentials: "include" });
@@ -768,9 +841,127 @@ async function addMedia(tabId, item) {
   }
   media.set(tabId, list);
   if (fresh) changed(tabId);
+  // The picture size, the codecs and the length of a new file.
+  if (!existing && item.kind === "file") learnDetails(tabId, item.key);
   // Qualities from a master playlist are read only when the player loads them.
   if (item.kind === "hls" && !item.parent) inspectPlaylist(tabId, item.key);
   if (item.kind === "dash" && !item.parent) inspectManifest(tabId, item.key);
+}
+
+// ---------------------------------------------------------------------------
+// Details of media files: media_head.js reads the picture size, the codecs and
+// the length from the first bytes of the file (one to five small requests).
+// ---------------------------------------------------------------------------
+
+/** Address (with "private|" for a private window) -> promise of its details, or of null. */
+const fileDetails = new Map();
+const MAX_FILE_DETAILS = 200;
+const DETAILS_PARALLEL = 3;
+const DETAILS_TIMEOUT_MS = 15000;
+const detailsQueue = [];
+let detailsRunning = 0;
+
+/** `length` bytes of `url` from `offset`, and the size of the file; null when the server refuses. */
+async function readRange(url, offset, length, incognito) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DETAILS_TIMEOUT_MS);
+  try {
+    const resp = await fetch(url, {
+      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+      // A file of a private window must not get the cookies of the normal windows.
+      credentials: incognito ? "omit" : "include",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const whole = resp.status === 200; // the server ignores the range and sends the whole file
+    if (!resp.body || !(resp.status === 206 || (whole && offset === 0))) return null;
+    const total = /\/(\d+)\s*$/.exec(resp.headers.get("content-range") || "");
+    const size = total ? Number(total[1]) : whole ? Number(resp.headers.get("content-length")) || null : null;
+    // Take `length` bytes and stop, also when the server sends the whole file.
+    const bytes = new Uint8Array(length);
+    let got = 0;
+    const reader = resp.body.getReader();
+    while (got < length) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.length, length - got);
+      bytes.set(value.subarray(0, take), got);
+      got += take;
+    }
+    reader.cancel().catch(() => {});
+    return { bytes: bytes.subarray(0, got), size };
+  } catch (e) {
+    return null; // the server wants the page's referrer or cookies, or the network failed
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The details of the file at `url` (read once; later calls get the same promise). */
+function detailsOf(url, incognito) {
+  const id = (incognito ? "private|" : "") + url;
+  if (!fileDetails.has(id)) {
+    const head = globalThis.KlippoMediaHead;
+    const job = (async () => {
+      if (!head) return null;
+      const start = await readRange(url, 0, head.HEAD_BYTES, incognito);
+      if (!start) return null;
+      const read = async (offset) => {
+        const more = await readRange(url, offset, head.HEAD_BYTES, incognito);
+        return more && more.bytes;
+      };
+      const details = await head.mediaHeadDetails(start.bytes, read, start.size);
+      return { ...(details || {}), size: start.size };
+    })().catch(() => null);
+    fileDetails.set(id, job);
+    while (fileDetails.size > MAX_FILE_DETAILS) fileDetails.delete(fileDetails.keys().next().value);
+  }
+  return fileDetails.get(id);
+}
+
+function learnDetails(tabId, key) {
+  detailsQueue.push({ tabId, key });
+  pumpDetails();
+}
+
+function pumpDetails() {
+  while (detailsRunning < DETAILS_PARALLEL && detailsQueue.length) {
+    const { tabId, key } = detailsQueue.shift();
+    detailsRunning++;
+    applyDetails(tabId, key)
+      .catch(() => {})
+      .finally(() => {
+        detailsRunning--;
+        pumpDetails();
+      });
+  }
+}
+
+/** Reads a file's details and puts them into its entry. */
+async function applyDetails(tabId, key) {
+  const find = () => (media.get(tabId) || []).find((m) => m.key === key);
+  const item = find();
+  if (!item || item.kind !== "file") return;
+  const d = await detailsOf(item.url, await isIncognitoTab(tabId));
+  const m = find(); // the list can change while the file is read
+  if (!d || !m) return;
+  if (d.segment) m.hidden = true; // a part of an HLS or DASH stream, not a whole file
+  if (d.size && !m.size) m.size = d.size;
+  const short = d.width && d.height ? Math.min(d.width, d.height) : 0;
+  if (short) {
+    m.quality = `${short}p`; // the short side: a portrait 720x1280 video is "720p"
+    m.resolution = `${d.width}x${d.height}`;
+  }
+  const codec = d.hasVideo ? d.videoCodec : d.audioCodec;
+  if (codec) m.codec = codec;
+  if (d.duration) m.duration = d.duration;
+  if (typeof d.hasVideo === "boolean") m.hasVideo = d.hasVideo;
+  if (typeof d.hasAudio === "boolean") m.hasAudio = d.hasAudio;
+  if (d.hasVideo === false && d.hasAudio) m.audioFile = true;
+  if (d.encrypted) m.encrypted = true;
+  // A short clip (a preview), now that the real size is known.
+  if (m.size && m.size < (isAudioFile(m) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE)) m.hidden = true;
+  changed(tabId);
 }
 
 function formatBytes(n) {
@@ -817,15 +1008,17 @@ function fileName(url) {
 }
 
 function isAudioFile(m) {
-  return m.kind === "file" && ((m.mime || "").startsWith("audio/") || AUDIO_NAME.test(fileName(m.url)));
+  if (m.kind !== "file" || m.hasVideo === true) return false;
+  return !!m.audioFile || (m.mime || "").startsWith("audio/") || AUDIO_NAME.test(fileName(m.url));
 }
 
 /** An audio-only file from the same folder as a video file (DASH-style split streams). */
 function pairedAudio(tabId, item) {
   if (item.kind !== "file" || !(item.mime || "").startsWith("video/") || isAudioFile(item)) return null;
+  if (item.hasAudio === true) return null; // the file has its own sound
   const folder = (u) => withoutQuery(u).replace(/[^/]*$/, "");
   const dir = folder(item.url);
-  const audios = (media.get(tabId) || []).filter((m) => isAudioFile(m) && folder(m.url) === dir);
+  const audios = (media.get(tabId) || []).filter((m) => !m.hidden && isAudioFile(m) && folder(m.url) === dir);
   return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
 }
 
@@ -834,14 +1027,14 @@ function describe(item, tabId) {
   const parts = [];
   const paired = pairedAudio(tabId, item);
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
-  if (item.quality) parts.push(item.quality);
+  if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
   parts.push(formatName(item));
   if (item.size) parts.push(formatBytes(item.size));
   else if (item.bandwidth && item.duration) parts.push("~" + formatBytes((item.bandwidth * item.duration) / 8));
   if (item.duration) parts.push(formatDuration(item.duration));
   if (item.audioUrl || item.withAudio || paired) parts.push("with audio");
-  else if (item.noAudio) parts.push("no sound in this video");
+  else if (item.noAudio || (item.hasVideo && item.hasAudio === false)) parts.push("no sound in this video");
 
   return {
     key: item.key,
@@ -901,6 +1094,7 @@ function changed(tabId) {
 }
 
 function clearTab(tabId) {
+  inspected.delete(tabId); // a new page reads its playlists again
   const yt = youtube.get(tabId);
   if (yt) {
     // content.js sends the new video's stream list after the page changes.
@@ -1014,6 +1208,7 @@ api.tabs.onUpdated.addListener((tabId, info) => {
 api.tabs.onRemoved.addListener((tabId) => {
   tabUrls.delete(tabId);
   lastNotify.delete(tabId);
+  inspected.delete(tabId);
   segmentFiles.delete(tabId);
   audioPlaylists.delete(tabId);
   audioDetails.delete(tabId);
@@ -1232,7 +1427,9 @@ async function addElementMedia(tabId, msg) {
   const url = mediaKey(msg.url);
   const ext = extOf(url);
   const known = (media.get(tabId) || []).find((m) => m.key === url);
-  const quality = msg.height ? `${msg.height}p` : "";
+  // The short side: a portrait 720x1280 video is "720p".
+  const short = msg.width && msg.height ? Math.min(msg.width, msg.height) : msg.height || 0;
+  const quality = short ? `${short}p` : "";
   if (known) {
     if (quality && !known.quality && known.kind === "file") {
       known.quality = quality;
