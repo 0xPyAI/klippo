@@ -1,210 +1,301 @@
-use eframe::egui::{self, pos2, Align2, FontId, PopupCloseBehavior, Rect, Sense, Stroke, Ui, Vec2};
+//! Library navigation, category and queue management, and app shortcuts.
+use std::collections::HashMap;
 
-use crate::gui::icons::{self, SmallIcon};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, PopupCloseBehavior, Rect, Sense, Stroke, Ui, Vec2};
+
+use super::category_dialog::CategoryFrom;
+use super::controls::{focus_ring, icon_button_at, text_line};
+use super::options_modal::OptionsTab;
+use crate::gui::icons::{self, Icon};
 use crate::gui::state::{Category, CategoryFilter, KlippoApp};
-use crate::gui::theme;
-use crate::gui::views::category_dialog::CategoryFrom;
-use crate::gui::views::options_modal::OptionsTab;
+use crate::gui::theme::{self, Theme};
 
-/// The right-click menu of All Downloads and the categories.
-enum TreeAction {
+enum Action {
+    Select(CategoryFilter),
+    Toggle(&'static str),
     Add,
     Delete(Category),
     Properties(Category),
+    NewQueue,
+    RunQueue(u32, bool),
 }
 
-const ROW: f32 = 15.2;
-const INDENT: f32 = 15.2;
-
-/// One line of the tree.
-struct Node {
-    level: usize,
-    /// Key of a node with children (for folding), None for a leaf.
-    fold: Option<&'static str>,
-    icon: SmallIcon,
-    label: String,
-    filter: CategoryFilter,
-    /// Last child of its parent (the guide line stops here).
-    last: bool,
+struct Sidebar<'a> {
+    app: &'a KlippoApp,
+    look: Theme,
+    counts: HashMap<CategoryFilter, usize>,
+    action: Option<Action>,
 }
 
-/// The "Categories" tree: All Downloads with its categories, Unfinished and
-/// Finished with theirs, and the queues.
-pub fn render_category_sidebar(app: &mut KlippoApp, ui: &mut Ui) {
-    let theme = theme::current(ui.ctx());
-
-    // Title strip with the close box.
-    let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 15.0), Sense::hover());
-    ui.painter().rect_filled(strip, 0.0, theme.tree_header_bg);
-    ui.painter().text(strip.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Categories", FontId::proportional(theme::LIST_FONT), theme.text_primary);
-    let close = Rect::from_center_size(strip.right_center() - Vec2::new(9.0, 0.0), Vec2::splat(13.0));
-    let close_resp = ui.interact(close, ui.id().with("categories_close"), Sense::click()).on_hover_text("Hide categories");
-    if close_resp.hovered() {
-        ui.painter().rect_filled(close, 2.0, ui.visuals().widgets.hovered.bg_fill);
+impl Sidebar<'_> {
+    fn group(&mut self, ui: &mut Ui, label: &str, key: &'static str) -> bool {
+        let open = !self.app.tree_closed.contains(key);
+        ui.add_space(14.);
+        let (_, row) = ui.allocate_space(vec2(ui.available_width(), 30.));
+        let mut toggle = row;
+        toggle.max.x -= 30.;
+        let response = ui.interact(toggle, ui.id().with(("group", key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, open, label));
+        let color = if response.hovered() { self.look.accent } else { self.look.text_secondary };
+        let title = ui.painter().text(row.left_center() + vec2(12., 0.), Align2::LEFT_CENTER, label, theme::semibold(11.), color);
+        icons::chevron(ui.painter(), title.right_center() + vec2(12., 0.), open, color);
+        focus_ring(ui, &response, toggle, self.look.accent);
+        if response.clicked() {
+            self.action = Some(Action::Toggle(key));
+        }
+        let add = Rect::from_center_size(row.right_center() - vec2(16., 0.), Vec2::splat(26.));
+        let queue = key == "queues";
+        if icon_button_at(
+            ui,
+            ui.id().with(("add", key)),
+            add,
+            Icon::Add,
+            if queue { "New queue" } else { "Add category" },
+            self.look.text_secondary,
+        )
+        .clicked()
+        {
+            self.action = Some(if queue { Action::NewQueue } else { Action::Add });
+        }
+        open
     }
-    let x = Stroke::new(1.2_f32, theme.text_primary);
-    ui.painter().line_segment([close.center() + Vec2::new(-3.2, -3.2), close.center() + Vec2::new(3.2, 3.2)], x);
-    ui.painter().line_segment([close.center() + Vec2::new(3.2, -3.2), close.center() + Vec2::new(-3.2, 3.2)], x);
-    if close_resp.clicked() {
-        app.show_sidebar = false;
-    }
-    ui.add_space(2.0);
 
-    // General is "All Downloads"; the user's categories come after the fixed ones.
-    let categories: Vec<Category> = Category::all().into_iter().skip(1).collect();
-    let mut nodes = Vec::new();
-    let branch = |nodes: &mut Vec<Node>, key: &'static str, icon: SmallIcon, label: &str, filter: CategoryFilter, children: Vec<(SmallIcon, String, CategoryFilter)>, open: bool| {
-        nodes.push(Node { level: 0, fold: Some(key), icon, label: label.to_string(), filter, last: false });
-        if open {
-            let n = children.len();
-            for (i, (icon, label, filter)) in children.into_iter().enumerate() {
-                nodes.push(Node { level: 1, fold: None, icon, label, filter, last: i + 1 == n });
+    fn row(&mut self, ui: &mut Ui, filter: CategoryFilter, icon: Icon, label: &str, fold: Option<&'static str>) {
+        let look = self.look;
+        let nested = matches!(filter, CategoryFilter::UnfinishedIn(_) | CategoryFilter::FinishedIn(_));
+        let (_, row) = ui.allocate_space(vec2(ui.available_width(), if nested { 32. } else { 37. }));
+        let row = row.shrink2(vec2(0., 1.));
+        let selected = self.app.selected_category == filter;
+        let id = ui.id().with(("nav", filter));
+        let mut body = row;
+        let end = Rect::from_center_size(row.right_center() - vec2(15., 0.), Vec2::splat(26.));
+        let mut trailing = false;
+        if let Some(key) = fold {
+            body.max.x = end.left();
+            let open = !self.app.tree_closed.contains(key);
+            let toggle = ui
+                .interact(end, id.with("expand"), Sense::click())
+                .on_hover_text("Filter by category")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Toggle {label} categories")));
+            icons::chevron(ui.painter(), end.center(), open, if toggle.hovered() { look.accent } else { look.text_secondary });
+            focus_ring(ui, &toggle, end, look.accent);
+            if toggle.clicked() {
+                self.action = Some(Action::Toggle(key));
+            }
+            trailing = true;
+        } else if let CategoryFilter::Queue(q) = filter {
+            let running = self.app.is_queue_running(q);
+            let ready = self.app.downloads.iter().any(|d| d.queue == Some(q) && d.status != crate::gui::state::DownloadStatus::Completed);
+            if running || ready {
+                let (icon, tip) = if running { (Icon::Stop, "Stop queue") } else { (Icon::Play, "Start queue") };
+                body.max.x = end.left();
+                if icon_button_at(ui, id.with("queue"), end, icon, tip, look.accent).clicked() {
+                    self.action = Some(Action::RunQueue(q, !running));
+                }
+                trailing = true;
             }
         }
-    };
-    let open = |key: &str| !app.tree_closed.contains(key);
-    let all_open = open("all");
-    branch(
-        &mut nodes,
-        "all",
-        if all_open { SmallIcon::FolderOpen } else { SmallIcon::Folder },
-        "All Downloads",
-        CategoryFilter::All,
-        categories.iter().map(|c| (SmallIcon::Category(*c), c.name().to_string(), CategoryFilter::Category(*c))).collect(),
-        all_open,
-    );
-    branch(
-        &mut nodes,
-        "unfinished",
-        SmallIcon::Unfinished,
-        "Unfinished",
-        CategoryFilter::Unfinished,
-        categories.iter().map(|c| (SmallIcon::Category(*c), c.name().to_string(), CategoryFilter::UnfinishedIn(*c))).collect(),
-        open("unfinished"),
-    );
-    branch(
-        &mut nodes,
-        "finished",
-        SmallIcon::Finished,
-        "Finished",
-        CategoryFilter::Finished,
-        categories.iter().map(|c| (SmallIcon::Category(*c), c.name().to_string(), CategoryFilter::FinishedIn(*c))).collect(),
-        open("finished"),
-    );
-    let queues: Vec<(SmallIcon, String, CategoryFilter)> =
-        app.settings.queues.iter().map(|q| (SmallIcon::Queue, q.name.clone(), CategoryFilter::Queue(q.id))).collect();
-    let first_queue = queues.first().map(|q| q.2).unwrap_or(CategoryFilter::All);
-    branch(&mut nodes, "queues", SmallIcon::Queues, "Queues", first_queue, queues, open("queues"));
-
-    let mut toggle: Option<&'static str> = None;
-    let mut pick: Option<CategoryFilter> = None;
-    let mut action: Option<TreeAction> = None;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let left = ui.max_rect().left() + 2.0;
-        let mut parent_y = 0.0;
-        for (i, node) in nodes.iter().enumerate() {
-            let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
-            let p = ui.painter();
-            let cy = row.center().y;
-            let icon_x = left + 13.0 + node.level as f32 * INDENT;
-            if node.level == 0 {
-                parent_y = cy;
-                if let Some(key) = node.fold {
-                    let hit = Rect::from_center_size(pos2(left + 5.0, cy), Vec2::splat(12.0));
-                    let resp = ui.interact(hit, ui.id().with(("tree_fold", key)), Sense::click());
-                    let border = if resp.hovered() { ui.visuals().widgets.hovered.bg_stroke.color } else { theme.tree_lines };
-                    icons::plus_box(p, hit.center(), open(key), border, theme.text_primary);
-                    if resp.clicked() {
-                        toggle = Some(key);
-                    }
+        let resp = ui.interact(body, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
+        let p = ui.painter();
+        if selected || resp.hovered() {
+            p.rect_filled(body, 8., if selected { look.selection_bg } else { look.hover });
+        }
+        focus_ring(ui, &resp, body, look.accent);
+        let color = if selected { look.accent } else { look.text_secondary };
+        let center = row.left_center() + vec2(if nested { 41. } else { 21. }, 0.);
+        icon.paint(p, Rect::from_center_size(center, Vec2::splat(if nested { 16. } else { 18. })), color);
+        let count = self.counts.get(&filter).copied().unwrap_or(0);
+        let right = body.right() - if trailing { 5. } else { 13. };
+        let max_x = if count > 0 {
+            let r = p.text(pos2(right, row.center().y), Align2::RIGHT_CENTER, count, theme::semibold(12.), color);
+            r.left() - 6.
+        } else {
+            right
+        };
+        let text = Rect::from_min_max(pos2(center.x + 19., row.top()), pos2(max_x, row.bottom()));
+        let font = if selected { theme::semibold(13.5) } else { FontId::proportional(13.5) };
+        if resp.hovered() && p.layout_no_wrap(label.to_owned(), font.clone(), color).size().x > text.width() {
+            resp.clone().on_hover_text(label);
+        }
+        text_line(p, text, label, font, if selected { look.accent } else { look.text_primary });
+        if resp.clicked() {
+            self.action = Some(Action::Select(filter));
+        }
+        if resp.double_clicked() {
+            if let Some(key) = fold {
+                self.action = Some(Action::Toggle(key));
+            }
+        }
+        let category = match filter {
+            CategoryFilter::Category(c) | CategoryFilter::UnfinishedIn(c) | CategoryFilter::FinishedIn(c) => Some(c),
+            CategoryFilter::All => None,
+            _ => return,
+        };
+        let popup = id.with("context");
+        if resp.secondary_clicked() || (resp.has_focus() && ui.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::F10))) {
+            ui.memory_mut(|m| m.open_popup(popup));
+        }
+        egui::popup_below_widget(ui, popup, &resp, PopupCloseBehavior::CloseOnClick, |ui| {
+            theme::menu_style(ui);
+            ui.set_min_width(150.);
+            if ui.button("Add category...").clicked() {
+                self.action = Some(Action::Add);
+            }
+            if let Some(c) = category {
+                if ui.add_enabled(c.is_user(), egui::Button::new("Delete category")).clicked() {
+                    self.action = Some(Action::Delete(c));
                 }
-            } else {
-                // Guide lines from the parent's icon down to this child.
-                let gx = left + 13.0 + 6.4;
-                icons::dotted_vline(p, gx.round(), parent_y + 7.0, if node.last { cy } else { row.bottom() }, theme.tree_lines);
-                icons::dotted_hline(p, gx.round() + 2.0, icon_x - 1.0, cy.round(), theme.tree_lines);
-                parent_y = row.bottom() - 7.6;
+                if ui.button("Properties...").clicked() {
+                    self.action = Some(Action::Properties(c));
+                }
             }
-            let icon_rect = Rect::from_min_size(pos2(icon_x, cy - 6.4), Vec2::splat(12.8));
-            let font = FontId::proportional(theme::LIST_FONT);
-            let text_w = ui.fonts(|f| f.layout_no_wrap(node.label.clone(), font.clone(), theme.text_primary).size().x);
-            let label_rect = Rect::from_min_max(pos2(icon_rect.left() - 2.0, row.top() + 1.0), pos2(icon_rect.right() + 6.0 + text_w + 4.0, row.bottom() - 1.0));
-            let resp = ui.interact(label_rect, ui.id().with(("tree_node", i)), Sense::click()).on_hover_text(&node.label);
-            let selected = app.selected_category == node.filter && !(node.fold == Some("queues"));
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &node.label));
-            if selected {
-                p.rect_filled(label_rect, 0.0, theme.tree_selection);
-                p.rect_stroke(label_rect, 0.0, Stroke::new(1.0_f32, theme.tree_selection_border));
-            } else if resp.hovered() {
-                p.rect_filled(label_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+        });
+    }
+
+    fn navigation(&mut self, ui: &mut Ui) {
+        use CategoryFilter as Filter;
+        let mut categories = Category::all();
+        categories.retain(|cat| *cat != Category::General);
+        categories.sort_by_key(|c| match c {
+            Category::Video => 0,
+            Category::Music => 1,
+            Category::Documents => 2,
+            Category::Compressed => 3,
+            Category::Programs => 4,
+            _ => 5,
+        });
+        self.row(ui, Filter::All, Icon::Download, "All downloads", None);
+        for (key, label, filter, icon) in
+            [("unfinished", "Unfinished", Filter::Unfinished, Icon::Clock), ("finished", "Completed", Filter::Finished, Icon::Check)]
+        {
+            self.row(ui, filter, icon, label, Some(key));
+            if !self.app.tree_closed.contains(key) {
+                for &c in &categories {
+                    let group = if filter == Filter::Finished { Filter::FinishedIn(c) } else { Filter::UnfinishedIn(c) };
+                    self.row(ui, group, Icon::Category(c), &c.name(), None);
+                }
             }
-            icons::small(p, icon_rect, node.icon);
-            p.text(pos2(icon_rect.right() + 4.0, cy), Align2::LEFT_CENTER, &node.label, font, if selected { theme.selection_text } else { theme.text_primary });
-            if resp.clicked() {
-                if node.fold == Some("queues") {
-                    toggle = Some("queues");
+        }
+        if self.group(ui, "CATEGORIES", "all") {
+            for c in categories {
+                self.row(ui, Filter::Category(c), Icon::Category(c), &c.name(), None);
+            }
+        }
+        if self.group(ui, "QUEUES", "queues") {
+            for queue in &self.app.settings.queues {
+                let label = if queue.id == crate::gui::state::MAIN_QUEUE && queue.name == "Main download queue" {
+                    "Main queue"
                 } else {
-                    pick = Some(node.filter);
-                }
-            }
-            if resp.double_clicked() {
-                toggle = node.fold;
-            }
-            let menu_for = match node.filter {
-                CategoryFilter::Category(c) | CategoryFilter::UnfinishedIn(c) | CategoryFilter::FinishedIn(c) => Some(Some(c)),
-                CategoryFilter::All => Some(None),
-                _ => None,
-            };
-            if let Some(cat) = menu_for {
-                // A right-click, or Shift+F10 on the item that has the keyboard (as in Windows).
-                let popup = ui.make_persistent_id(("tree_menu", i));
-                let shift_f10 = resp.has_focus() && ui.input(|inp| inp.modifiers.shift && inp.key_pressed(egui::Key::F10));
-                if resp.secondary_clicked() || shift_f10 {
-                    ui.memory_mut(|m| m.open_popup(popup));
-                }
-                egui::popup_below_widget(ui, popup, &resp, PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                    theme::menu_style(ui);
-                    ui.set_min_width(150.0);
-                    if ui.button("Add category...").clicked() {
-                        action = Some(TreeAction::Add);
-                    }
-                    if let Some(c) = cat {
-                        if ui.add_enabled(c.is_user(), egui::Button::new("Delete category")).clicked() {
-                            action = Some(TreeAction::Delete(c));
-                        }
-                        if ui.button("Properties...").clicked() {
-                            action = Some(TreeAction::Properties(c));
-                        }
-                    }
-                });
+                    &queue.name
+                };
+                self.row(ui, Filter::Queue(queue.id), Icon::Queue, label, None);
             }
         }
-    });
-    if action.is_some() {
-        ui.memory_mut(|m| m.close_popup());
+    }
+}
+
+fn brand(ui: &mut Ui, look: &Theme) {
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 78.));
+    let logo = crate::gui::logo_texture(ui.ctx(), 38.);
+    let rect = Rect::from_center_size(r.left_center() + vec2(28., 0.), Vec2::splat(38.));
+    ui.painter().image(logo.id(), rect, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), egui::Color32::WHITE);
+    let anchor = rect.right_center() + vec2(10., 0.);
+    ui.painter().text(anchor - vec2(0., 9.), Align2::LEFT_CENTER, "Klippo", theme::bold(21.), look.text_primary);
+    ui.painter().text(
+        anchor + vec2(0., 12.),
+        Align2::LEFT_CENTER,
+        "Video download helper",
+        FontId::proportional(11.5),
+        look.text_secondary,
+    );
+}
+
+fn shortcut(ui: &mut Ui, look: &Theme, icon: Icon, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8., look.hover);
+    }
+    focus_ring(ui, &resp, rect, look.accent);
+    icon.paint(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(21., 0.), Vec2::splat(18.)), look.text_secondary);
+    ui.painter().text(rect.left_center() + vec2(40., 0.), Align2::LEFT_CENTER, label, FontId::proportional(13.5), look.text_primary);
+    resp.clicked()
+}
+
+pub fn render_category_sidebar(app: &mut KlippoApp, ui: &mut Ui) {
+    let look = theme::current(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 0.;
+    if ui.available_height() > 330. {
+        brand(ui, &look);
+    } else {
+        ui.add_space(8.);
+    }
+    let mut counts = HashMap::new();
+    for item in &app.downloads {
+        for key in CategoryFilter::groups(item) {
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    let mut sidebar = Sidebar { app, look, counts, action: None };
+    let footer = ui.available_height() >= 300.;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height((ui.available_height() - if footer { 137. } else { 0. }).max(1.))
+        .show(ui, |ui| sidebar.navigation(ui));
+    let action = sidebar.action;
+    if !matches!(action, None | Some(Action::Toggle(_))) {
+        app.sidebar_overlay = false;
     }
     match action {
-        Some(TreeAction::Add) => app.open_new_category(CategoryFrom::Tree),
-        Some(TreeAction::Delete(c)) => {
+        Some(Action::Select(filter)) => {
+            app.selected_category = filter;
+            app.status_filter = None;
+            app.library_query.clear();
+            app.clear_selection();
+        }
+        Some(Action::Toggle(key)) => {
+            if !app.tree_closed.remove(key) {
+                app.tree_closed.insert(key);
+            }
+        }
+        Some(Action::Add) => app.open_new_category(CategoryFrom::Tree),
+        Some(Action::Delete(c)) => {
             let name = c.name();
             app.delete_category(c);
             app.set_status(format!("Deleted the category \"{}\"", name));
         }
-        Some(TreeAction::Properties(c)) => {
-            // Options > Save to shows the category's file types and folder.
+        Some(Action::Properties(c)) => {
             app.open_options();
             app.options_active_tab = OptionsTab::SaveTo;
             app.options_save_to_category = c;
         }
+        Some(Action::NewQueue) => {
+            app.show_scheduler_dialog = true;
+            app.queue_name_edit = Some((None, String::new()));
+            app.tree_closed.remove("queues");
+        }
+        Some(Action::RunQueue(q, true)) => app.start_queue(q),
+        Some(Action::RunQueue(q, false)) => app.stop_queue(q),
         None => {}
     }
-    if let Some(key) = toggle {
-        if !app.tree_closed.remove(key) {
-            app.tree_closed.insert(key);
+    if footer {
+        ui.add_space(6.);
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, look.grid_line));
+        ui.add_space(8.);
+        if shortcut(ui, &look, Icon::Calendar, "Scheduler") {
+            app.sidebar_overlay = false;
+            app.show_scheduler_dialog = true;
         }
-    }
-    if let Some(filter) = pick {
-        app.selected_category = filter;
+        if shortcut(ui, &look, Icon::Speed, "Speed limiter") {
+            app.sidebar_overlay = false;
+            app.show_speed_limiter_dialog = true;
+        }
+        if shortcut(ui, &look, Icon::Settings, "Settings") {
+            app.sidebar_overlay = false;
+            app.open_options();
+        }
     }
 }

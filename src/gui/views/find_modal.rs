@@ -4,7 +4,7 @@ use eframe::egui::{self, Context};
 
 use super::dialog_window;
 use super::downloads_table::COLUMNS;
-use super::classic_ui::{button, right_buttons};
+use super::dialog_ui::{button, right_buttons};
 use crate::gui::state::KlippoApp;
 
 /// Where "Find" looks and how it compares.
@@ -140,6 +140,7 @@ pub fn render_columns_dialog(app: &mut KlippoApp, ctx: &Context) {
         });
     if ok {
         app.settings.hidden_columns = hidden.clone();
+        app.settings.detailed_view = true;
         app.save_settings_only();
     }
     if ok || cancel || !open {

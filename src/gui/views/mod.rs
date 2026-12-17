@@ -1,7 +1,9 @@
 pub mod menu_bar;
 pub mod toolbar;
+pub mod controls;
 pub mod category_sidebar;
 pub mod downloads_table;
+mod media_list;
 pub mod status_bar;
 pub mod add_url_modal;
 pub mod progress_modal;
@@ -14,7 +16,7 @@ pub mod batch_download_modal;
 pub mod about_modal;
 pub mod refresh_modal;
 pub mod dialogs;
-pub mod classic_ui;
+pub mod dialog_ui;
 pub mod find_modal;
 pub mod category_dialog;
 pub mod site_grabber_modal;
@@ -24,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 use eframe::egui::{self, Context, Pos2, Ui, UiBuilder, Vec2};
 
 /// Space between a dialog's border and its controls.
-const DIALOG_MARGIN: f32 = 8.0;
+const DIALOG_MARGIN: f32 = 16.0;
 
 /// A dialog in a window of its own: it can be moved outside the
 /// main window. It takes the same builder calls as `egui::Window`.
@@ -121,8 +123,13 @@ impl<'open> Dialog<'open> {
         let opening = pos.is_none() || last + 1 < pass;
         let age = if opening { 0 } else { age.saturating_add(1) };
         let to_front = if opening { front } else { to_front };
+        // The first pass only has an estimated height. Center the measured
+        // window while it is still hidden, then leave manual moves alone.
+        let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1280., 800.));
+        let limit = (monitor - Vec2::new(32., 96.)).max(Vec2::new(300., 180.));
+        let size = size.min(limit);
         let pos = match pos {
-            Some(p) if !opening => p,
+            Some(p) if age > 2 => p,
             _ => {
                 // A minimized (or tray) main window sits far off screen: then use the screen center.
                 let main = ctx
@@ -132,7 +139,12 @@ impl<'open> Dialog<'open> {
                     Some(r) => r.center(),
                     None => ctx.input(|i| i.viewport().monitor_size).map(|s| (s / 2.0).to_pos2()).unwrap_or(Pos2::new(640.0, 400.0)),
                 };
-                (center - Vec2::new(size.x / 2.0, size.y / 2.0 + 40.0) + offset).max(Pos2::new(8.0, 8.0))
+                let desired = center - size / 2.0 - Vec2::new(0., 20.) + offset;
+                if (0.0..=monitor.x).contains(&center.x) && (0.0..=monitor.y).contains(&center.y) {
+                    desired.min((monitor - size - Vec2::new(16., 80.)).to_pos2()).max(Pos2::new(8.0, 8.0))
+                } else {
+                    desired
+                }
             }
         };
         let builder = egui::ViewportBuilder::default()
@@ -175,14 +187,16 @@ impl<'open> Dialog<'open> {
             // Minimized, the window has no size: keep the one it had.
             let minimized = vctx.input(|i| i.viewport().minimized == Some(true));
             egui::CentralPanel::default().frame(egui::Frame::none().fill(fill).inner_margin(DIALOG_MARGIN)).show(vctx, |ui| {
-                // The panel fills the window; the contents' own size sets the window size.
-                let contents = ui.vertical(|ui| {
+                // At large text scales a fixed-size dialog may outgrow the
+                // display. Keep every action reachable without shrinking text.
+                let contents = egui::ScrollArea::both().id_salt(id).show(ui, |ui| {
+                    ui.set_width(width);
                     if let Some(add) = add.take() {
                         out = Some(add(ui));
                     }
                 });
                 if !minimized {
-                    used = Some(contents.response.rect.size());
+                    used = Some(contents.content_size);
                 }
             });
             closed = vctx.input(|i| i.viewport().close_requested());
@@ -197,7 +211,7 @@ impl<'open> Dialog<'open> {
         let mut size = size;
         if let Some(used) = used {
             let want = Vec2::new(width.max(used.x), used.y) + Vec2::splat(2.0 * DIALOG_MARGIN);
-            let want = Vec2::new(want.x.ceil(), want.y.ceil());
+            let want = Vec2::new(want.x.ceil(), want.y.ceil()).min(limit);
             if (want - size).abs().max_elem() > 0.5 {
                 size = want;
                 ctx.request_repaint();
@@ -226,7 +240,7 @@ fn dialog_icon() -> Arc<egui::IconData> {
 /// later widgets to the right or widen the dialog.
 pub fn fixed_width<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = if width.is_finite() { width } else { ui.available_width() };
-    let height = ui.spacing().interact_size.y.max(22.0);
+    let height = ui.spacing().interact_size.y.max(27.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     add(&mut child)

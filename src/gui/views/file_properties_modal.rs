@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Color32, Context, RichText};
+use eframe::egui::{self, Context, RichText};
 use crate::core::resume::ResumeManager;
-use super::classic_ui::{button, right_buttons};
+use super::dialog_ui::{button, right_buttons};
 use super::{dialog_window, fixed_width};
-use crate::gui::icons::{self, SmallIcon};
+use crate::gui::icons;
 use crate::gui::state::{Category, DownloadKind, DownloadStatus, HashAlgo, HashState, KlippoApp};
 use crate::gui::system;
 
@@ -179,7 +179,7 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
             ui.set_max_width(429.0);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(34.0), egui::Sense::hover());
-                icons::small(ui.painter(), rect, SmallIcon::Category(item.category));
+                icons::file_tile(ui.painter(), rect, item.category, &crate::gui::theme::current(ui.ctx()));
                 fixed_width(ui, f32::INFINITY, |ui| ui.add_enabled(editable, egui::TextEdit::singleline(&mut buffer.filename).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
             });
             ui.add_space(4.0);
@@ -269,9 +269,9 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
                         let expected = buffer.expected_hash.trim().to_lowercase();
                         if !expected.is_empty() {
                             if hash.trim().to_lowercase() == expected {
-                                ui.label(RichText::new("match").color(Color32::from_rgb(40, 160, 70)));
+                                ui.label(RichText::new("match").color(crate::gui::theme::current(ui.ctx()).success));
                             } else {
-                                ui.label(RichText::new("mismatch").color(Color32::from_rgb(220, 53, 69)));
+                                ui.label(RichText::new("mismatch").color(ui.visuals().error_fg_color));
                             }
                         }
                     }
@@ -280,7 +280,7 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
                         ui.label("Calculating...");
                     }
                     Some(HashState::Failed(e)) => {
-                        ui.label(RichText::new(e).color(Color32::from_rgb(220, 53, 69)));
+                        ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
                     }
                     None => {
                         let ready = item.status == DownloadStatus::Completed && Path::new(&item.save_path).exists();

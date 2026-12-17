@@ -114,6 +114,7 @@ impl eframe::App for KlippoApp {
 
         self.handle_tray(ctx);
         self.handle_close_request(ctx);
+        self.retain_visible_selection();
         self.handle_shortcuts(ctx);
 
         let title = match self.downloads.iter().filter(|d| d.status.is_active()).count() {
@@ -128,60 +129,65 @@ impl eframe::App for KlippoApp {
 
         let look = theme::current(ctx);
 
-        // Menu strip, then the toolbar under a thin line.
-        egui::TopBottomPanel::top("menu_panel")
-            .frame(egui::Frame::none().fill(look.menu_bg).inner_margin(egui::Margin { left: 6.0, right: 6.0, top: 1.0, bottom: 1.0 }))
-            .show_separator_line(false)
-            .show(ctx, |ui| render_menu_bar(self, ui));
-        if self.show_toolbar {
-            egui::TopBottomPanel::top("toolbar_panel")
-                .frame(
-                    egui::Frame::none()
-                        .fill(look.toolbar_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, look.menu_line))
-                        .inner_margin(egui::Margin { left: 4.0, right: 4.0, top: 2.0, bottom: 2.0 }),
-                )
-                .show_separator_line(false)
-                .show(ctx, |ui| render_toolbar(self, ui));
+        // Keep a usable central column when the window is small or the user zooms in.
+        let compact = ctx.screen_rect().width() < 730.0;
+        if !compact {
+            self.sidebar_overlay = false;
         }
-
-        // There is no status bar by default; View > Status Bar adds one.
-        if self.settings.show_status_bar {
-            egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
-                render_status_bar(self, ui);
-            });
-        }
-
-        // Left Panel: Categories tree
-        if self.show_sidebar {
-            egui::SidePanel::left("left_panel")
+        if self.show_sidebar && !compact {
+            let max_width = (ctx.screen_rect().width() - 380.0).clamp(194.0, 340.0);
+            egui::SidePanel::left("library_sidebar")
                 .resizable(true)
-                .default_width(130.0)
-                .width_range(100.0..=320.0)
-                .frame(
-                    egui::Frame::none()
-                        .fill(look.sidebar_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, look.border_color))
-                        .outer_margin(egui::Margin { left: 6.0, right: 0.0, top: 4.0, bottom: 4.0 }),
-                )
-                .show_separator_line(false)
-                .show(ctx, |ui| {
-                    render_category_sidebar(self, ui);
-                });
+                .default_width(222.0)
+                .width_range(194.0..=max_width)
+                .frame(egui::Frame::none().fill(look.sidebar_bg).inner_margin(egui::Margin::symmetric(12., 0.)))
+                .show_separator_line(true)
+                .show(ctx, |ui| render_category_sidebar(self, ui));
         }
 
-        // Central Panel: the downloads list
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(look.toolbar_bg).inner_margin(egui::Margin { left: 4.0, right: 6.0, top: 4.0, bottom: 4.0 }))
+        let overlay_was_open = self.sidebar_overlay;
+        let menu = egui::TopBottomPanel::top("menu_panel")
+            .frame(egui::Frame::none().fill(look.list_bg).inner_margin(egui::Margin::symmetric(12., 6.)))
+            .show_separator_line(true)
             .show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(look.list_bg)
-                .stroke(egui::Stroke::new(1.0_f32, look.border_color))
-                .show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    render_downloads_table(self, ui);
+                ui.spacing_mut().interact_size.y = 30.;
+                render_menu_bar(self, ui, compact);
+            });
+        if self.settings.show_status_bar {
+            egui::TopBottomPanel::bottom("bottom_panel")
+                .frame(egui::Frame::none().fill(look.page_bg).inner_margin(egui::Margin::symmetric(16., 5.)))
+                .show(ctx, |ui| render_status_bar(self, ui));
+        }
+
+        let inset = if ctx.available_rect().width() < 620. { 12. } else { 24. };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(look.list_bg).inner_margin(egui::Margin::symmetric(inset, 0.)))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                render_toolbar(self, ui);
+                render_downloads_table(self, ui);
+            });
+
+        if self.sidebar_overlay {
+            let top = menu.response.rect.bottom();
+            let overlay = egui::Area::new(egui::Id::new("library_overlay"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(egui::pos2(0., top))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(look.sidebar_bg)
+                        .inner_margin(egui::Margin::symmetric(12., 0.))
+                        .show(ui, |ui| {
+                            ui.set_width(200.);
+                            ui.set_height((ctx.screen_rect().height() - top - 2.).max(1.));
+                            render_category_sidebar(self, ui);
+                        });
                 });
-        });
+            if (overlay_was_open && overlay.response.clicked_elsewhere()) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.sidebar_overlay = false;
+            }
+        }
 
         // Without the status bar, short messages show for a moment at the bottom.
         if !self.settings.show_status_bar {
@@ -238,11 +244,8 @@ impl eframe::App for KlippoApp {
         });
     }
 
-    /// What shows where no panel paints, such as the margin around the
-    /// Categories tree: the window's own background, not eframe's near-black.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        let look = if visuals.dark_mode { theme::IdmTheme::idm_dark() } else { theme::IdmTheme::idm_light() };
-        look.toolbar_bg.to_normalized_gamma_f32()
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -625,10 +628,10 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
     let ipc_server = IpcServer::start();
 
     let native_options = eframe::NativeOptions {
+        centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_title("Klippo - Download Manager")
-            // The classic main window: 1137 x 576 pixels at 125 % with its frame.
-            .with_inner_size([895.0, 423.0])
+            .with_inner_size([1100.0, 672.0])
             .with_min_inner_size([600.0, 320.0])
             .with_icon(app_icon())
             .with_decorations(true),

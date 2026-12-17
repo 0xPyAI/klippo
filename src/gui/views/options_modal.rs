@@ -1,9 +1,8 @@
-//! The configuration dialog, rebuilt page by page from a classic download
-//! manager: two rows of tabs, an icon and title on every page, OK and Help.
+//! Settings navigation and dialogs for integration, downloads, and network options.
 
 use eframe::egui::{self, Context, RichText, Ui};
 
-use super::classic_ui::{button, check_group, group_box, grid_list_view, list_view, name_combo, note, page_header, right_buttons, tab_page, tab_rows};
+use super::dialog_ui::{button, check_group, group_box, list_view, name_combo, note, page_header, right_buttons, tab_page, tabs};
 use super::{dialog_window, fixed_width};
 use crate::gui::icons::PageIcon;
 use crate::gui::state::{AppSettings, Category, DuplicateAction, LinksPanel, KlippoApp, PanelSettings, ServerLimit, SiteLogin};
@@ -42,7 +41,7 @@ pub enum OptionsSub {
     Torrent,
 }
 
-/// "Customize download panels in browsers": a copy of the settings until OK.
+/// "Video and selected link panels": a copy of the settings until OK.
 #[derive(Debug, Clone)]
 pub struct PanelEdit {
     /// 0: web players, 1: selected links.
@@ -61,9 +60,8 @@ pub enum PanelInner {
     AddSite(String),
 }
 
-const PAGE_HEIGHT: f32 = 403.0;
-/// The pages are 268 x 258 dialog units: 375 x 413 at 125 %, inside the tab frame.
-const WIDTH: f32 = 387.0;
+const WIDTH: f32 = 704.0;
+const PAGE_HEIGHT: f32 = 490.0;
 
 pub fn render_options_modal(app: &mut KlippoApp, ctx: &Context) {
     if !app.show_options_dialog {
@@ -71,43 +69,72 @@ pub fn render_options_modal(app: &mut KlippoApp, ctx: &Context) {
     }
     let mut is_open = true;
     let mut ok = false;
+    let mut cancel = false;
     dialog_window("Klippo Configuration", ctx, WIDTH)
         .id(egui::Id::new("options_dialog"))
         .open(&mut is_open)
         .resizable(false)
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
-            ui.set_max_width(WIDTH);
-            tab_rows(
-                ui,
-                &[
-                    &[(OptionsTab::ProxySocks, "Proxy / Socks"), (OptionsTab::SiteLogins, "Sites Logins"), (OptionsTab::DialUpVpn, "Dial Up / VPN"), (OptionsTab::Sounds, "Sounds")],
-                    &[(OptionsTab::General, "General"), (OptionsTab::FileTypes, "File types"), (OptionsTab::SaveTo, "Save to"), (OptionsTab::Downloads, "Downloads"), (OptionsTab::Connection, "Connection")],
-                ],
-                &mut app.options_active_tab,
-            );
-            tab_page(ui, PAGE_HEIGHT, |ui| match app.options_active_tab {
-                OptionsTab::General => general_tab(app, ui),
-                OptionsTab::FileTypes => file_types_tab(app, ui),
-                OptionsTab::SaveTo => save_to_tab(app, ui),
-                OptionsTab::Downloads => downloads_tab(app, ui),
-                OptionsTab::Connection => connection_tab(app, ui),
-                OptionsTab::ProxySocks => proxy_tab(app, ui),
-                OptionsTab::SiteLogins => site_logins_tab(app, ui),
-                OptionsTab::DialUpVpn => dialup_tab(app, ui),
-                OptionsTab::Sounds => sounds_tab(app, ui),
+            let look = crate::gui::theme::current(ui.ctx());
+            ui.horizontal_top(|ui| {
+                egui::Frame::none().fill(look.sidebar_bg).rounding(10.).inner_margin(10.).show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(138.);
+                        ui.set_min_height(PAGE_HEIGHT - 20.);
+                        ui.label(RichText::new("Settings").font(crate::gui::theme::bold(19.)));
+                        ui.add_space(10.);
+                        ui.spacing_mut().button_padding = egui::vec2(12., 8.);
+                        ui.vertical_centered_justified(|ui| {
+                            for (page, label) in [
+                                (OptionsTab::General, "General"), (OptionsTab::FileTypes, "File types"),
+                                (OptionsTab::SaveTo, "Save to"), (OptionsTab::Downloads, "Downloads"),
+                                (OptionsTab::Connection, "Connection"), (OptionsTab::ProxySocks, "Proxy / SOCKS"),
+                                (OptionsTab::SiteLogins, "Site logins"), (OptionsTab::DialUpVpn, "Dial-up / VPN"),
+                                (OptionsTab::Sounds, "Sounds"),
+                            ] {
+                                let active = page == app.options_active_tab;
+                                let label = RichText::new(label).font(crate::gui::theme::semibold(13.))
+                                    .color(if active { look.accent } else { look.text_secondary });
+                                ui.selectable_value(&mut app.options_active_tab, page, label);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.);
+                ui.vertical(|ui| {
+                    ui.set_width(518.);
+                    ui.set_height(PAGE_HEIGHT);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("options", app.options_active_tab as usize))
+                        .auto_shrink([false, false]).max_height(PAGE_HEIGHT)
+                        .show(ui, |ui| {
+                            ui.set_width(506.);
+                            match app.options_active_tab {
+                                OptionsTab::General => general_tab(app, ui),
+                                OptionsTab::FileTypes => file_types_tab(app, ui),
+                                OptionsTab::SaveTo => save_to_tab(app, ui),
+                                OptionsTab::Downloads => downloads_tab(app, ui),
+                                OptionsTab::Connection => connection_tab(app, ui),
+                                OptionsTab::ProxySocks => proxy_tab(app, ui),
+                                OptionsTab::SiteLogins => site_logins_tab(app, ui),
+                                OptionsTab::DialUpVpn => dialup_tab(app, ui),
+                                OptionsTab::Sounds => sounds_tab(app, ui),
+                            }
+                        });
+                });
             });
-            ui.add_space(6.4);
+            ui.add_space(6.);
+            ui.separator();
             ui.horizontal(|ui| {
+                if button(ui, true, "Help").clicked() {
+                    if let Some(readme) = std::env::current_exe().ok().and_then(|exe| exe.ancestors().map(|a| a.join("README.md")).find(|p| p.exists())) {
+                        let _ = open::that(readme);
+                    }
+                }
                 right_buttons(ui, |ui| {
-                    if button(ui, true, "Help").clicked() {
-                        if let Some(readme) = std::env::current_exe().ok().and_then(|exe| exe.ancestors().map(|a| a.join("README.md")).find(|p| p.exists())) {
-                            let _ = open::that(readme);
-                        }
-                    }
-                    if button(ui, true, "OK").clicked() {
-                        ok = true;
-                    }
+                    ok = button(ui, true, "OK").clicked();
+                    cancel = button(ui, true, "Cancel").clicked();
                 });
             });
         });
@@ -119,8 +146,8 @@ pub fn render_options_modal(app: &mut KlippoApp, ctx: &Context) {
         app.settings_backup = None;
         app.show_options_dialog = false;
         app.options_sub = None;
-    } else if !is_open {
-        // The close box leaves the settings as they were.
+    } else if cancel || !is_open {
+        // Cancel and the close box leave the settings as they were.
         app.cancel_options(ctx);
         app.options_sub = None;
     }
@@ -137,10 +164,11 @@ fn set_selection(ui: &Ui, key: &str, value: Option<usize>) {
     ui.data_mut(|d| d.insert_temp(egui::Id::new(("options_sel", key)), value));
 }
 
-/// A label on the left and a button on the right, like the classic "Edit..." rows.
+/// Place the command against the right edge, leaving the label room to wrap.
 fn label_button(ui: &mut Ui, text: &str, button_text: &str, enabled: bool, tip: Option<&str>) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
+        ui.label(text);
         right_buttons(ui, |ui| {
             let r = button(ui, enabled, button_text);
             let r = match tip {
@@ -148,26 +176,25 @@ fn label_button(ui: &mut Ui, text: &str, button_text: &str, enabled: bool, tip: 
                 None => r,
             };
             clicked = r.clicked();
-            ui.label(text);
         });
     });
     clicked
 }
 
 fn general_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::General, "Browser/System Integration", false);
+    page_header(ui, PageIcon::General, "Browser integration");
     let installed = native_host::is_registered();
-    let status = if installed { "Advanced browser integration is enabled" } else { "Browser integration is not installed" };
+    let status = if installed { "Browser integration is enabled" } else { "Browser integration is not installed" };
     if label_button(ui, status, if installed { "Restart" } else { "Install" }, true, Some("Registers Klippo with the selected browsers again")) {
         install_integration(app);
     }
     ui.add_space(6.0);
     ui.checkbox(&mut app.settings.launch_on_startup, "Launch Klippo on startup");
-    ui.checkbox(&mut app.settings.monitor_clipboard, "Automatically start downloading of URLs placed to clipboard");
+    ui.checkbox(&mut app.settings.monitor_clipboard, "Capture download links copied to the clipboard");
 
     let mut add_browser = false;
     let mut sub = None;
-    group_box(ui, "Capture downloads from the following browsers:", |ui| {
+    group_box(ui, "Capture downloads from these browsers", |ui| {
         let s = &mut app.settings;
         let list: [(&mut bool, &str); 6] = [
             (&mut s.browser_brave, "Brave Browser"),
@@ -180,7 +207,7 @@ fn general_tab(app: &mut KlippoApp, ui: &mut Ui) {
         let theme = crate::gui::theme::current(ui.ctx());
         egui::Frame::none().fill(theme.list_bg).stroke(egui::Stroke::new(1.0_f32, theme.border_color)).inner_margin(egui::Margin::same(4.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().max_height(118.0).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(152.0).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (value, name) in list {
                     ui.checkbox(value, name);
@@ -193,7 +220,7 @@ fn general_tab(app: &mut KlippoApp, ui: &mut Ui) {
             });
         });
         ui.separator();
-        if label_button(ui, "Customize keys to prevent or force downloading with Klippo", "Keys...", true, None) {
+        if label_button(ui, "Keyboard shortcuts for capture", "Keys...", true, None) {
             sub = Some(OptionsSub::Keys);
         }
     });
@@ -204,7 +231,7 @@ fn general_tab(app: &mut KlippoApp, ui: &mut Ui) {
         app.options_sub = sub;
     }
     ui.add_space(4.0);
-    if label_button(ui, "Customize Klippo menu items in context menu of browsers", "Edit...", true, None) {
+    if label_button(ui, "Browser context menus", "Edit...", true, None) {
         app.options_sub = Some(OptionsSub::BrowserMenu);
     }
     if label_button(ui, "Customize download panels in browsers", "Edit...", true, None) {
@@ -226,7 +253,7 @@ fn install_integration(app: &mut KlippoApp) {
 }
 
 fn file_types_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::FileTypes, "Downloaded file types", true);
+    page_header(ui, PageIcon::FileTypes, "Downloaded file types");
     let defaults = AppSettings::default();
     ui.label("Automatically start downloading the following file types:");
     ui.add(egui::TextEdit::multiline(&mut app.settings.file_types_extensions).desired_rows(4).desired_width(f32::INFINITY));
@@ -260,7 +287,7 @@ fn file_types_tab(app: &mut KlippoApp, ui: &mut Ui) {
 }
 
 fn save_to_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::SaveTo, "Categories, file types, folders", true);
+    page_header(ui, PageIcon::SaveTo, "Categories, file types, folders");
     let cat = app.options_save_to_category;
     let mut edit_types = false;
     let (mut new_category, mut delete_category) = (false, false);
@@ -339,40 +366,41 @@ fn save_to_tab(app: &mut KlippoApp, ui: &mut Ui) {
 }
 
 fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::Downloads, "Default download settings", true);
-    if label_button(ui, "Customize \"Download progress\" dialog", "Edit...", true, None) {
-        app.options_sub = Some(OptionsSub::ProgressDialog);
-    }
-    let mut virus = false;
-    let mut streams = false;
-    let mut torrent = false;
+    page_header(ui, PageIcon::Downloads, "Download settings");
+    ui.horizontal_wrapped(|ui| {
+        for (label, hint, sub) in [
+            ("Video streams…", "MP4, audio languages and subtitles", OptionsSub::Streams),
+            ("BitTorrent…", "Magnet links and .torrent files", OptionsSub::Torrent),
+            ("Progress window…", "Customize the download progress window", OptionsSub::ProgressDialog),
+            ("Virus scan…", "Check downloaded files for viruses", OptionsSub::Virus),
+        ] {
+            if button(ui, true, label).on_hover_text(hint).clicked() {
+                app.options_sub = Some(sub);
+            }
+        }
+    });
+    ui.add_space(6.);
     {
         let s = &mut app.settings;
-        ui.checkbox(&mut s.show_start_dialog, "Show start download dialog");
+        ui.checkbox(&mut s.show_start_dialog, "Show a dialog before downloading");
         ui.add_enabled_ui(s.show_start_dialog, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.checkbox(&mut s.captured_to_queue, "Do not start downloading, only add files to the queue");
+                ui.checkbox(&mut s.captured_to_queue, "Add captured files to the queue without starting them");
             });
         });
-        ui.checkbox(&mut s.show_complete_window, "Show download complete dialog");
-        ui.label("Note: These settings don't relate to queue processing");
+        ui.checkbox(&mut s.show_complete_window, "Show a dialog when a download finishes");
+        note(ui, "Scheduled queues skip these dialogs.");
         ui.separator();
-        ui.checkbox(&mut s.start_while_dialog, "Start downloading immediately while displaying \"Download File Info\" dialog")
+        ui.checkbox(&mut s.start_while_dialog, "Start downloading while Download File Info is open")
             .on_hover_text("Files from the browser or the clipboard start at once; Cancel removes them");
-        ui.checkbox(&mut s.queue_panel_on_later, "Show queue selection panel on pressing \"Download Later\" button");
-        ui.checkbox(&mut s.queue_panel_on_batch, "Show queue selection panel on closing batch download dialogs");
-        ui.checkbox(&mut s.ignore_time_changes, "Ignore file modification time changes when resuming a download");
+        ui.checkbox(&mut s.queue_panel_on_later, "Let me choose a queue when I select Download Later");
+        ui.checkbox(&mut s.queue_panel_on_batch, "Let me choose a queue after adding a batch");
+        ui.checkbox(&mut s.ignore_time_changes, "Ignore changes to the file date when resuming");
         ui.checkbox(&mut s.keep_awake, "Keep the computer awake while files download")
             .on_hover_text("Windows does not go to sleep while a download runs. The screen can still turn off.");
-        if label_button(ui, "Video streams: MP4, audio language, subtitles", "Edit...", true, None) {
-            streams = true;
-        }
-        if label_button(ui, "BitTorrent: magnet links and .torrent files", "Edit...", true, None) {
-            torrent = true;
-        }
         ui.separator();
-        ui.label("If a duplicate download link is added:");
+        ui.label("When a link is already in the library");
         let combo = egui::ComboBox::from_id_salt("dup_action").width(ui.available_width() - 8.0).selected_text(s.duplicate_action.label()).show_ui(ui, |ui| {
             for action in [DuplicateAction::Ask, DuplicateAction::Numbered, DuplicateAction::Overwrite, DuplicateAction::ResumeExisting] {
                 ui.selectable_value(&mut s.duplicate_action, action, action.label());
@@ -380,30 +408,17 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
         });
         name_combo(&combo, "If a duplicate download link is added", s.duplicate_action.label());
         ui.add_space(4.0);
-        ui.label("User-Agent for manually added downloads:");
+        let agent = ui.label("User-Agent for manually added downloads");
         fixed_width(ui, f32::INFINITY, |ui| {
             ui.add(egui::TextEdit::singleline(&mut s.manual_user_agent).margin(crate::gui::theme::EDIT_MARGIN).hint_text(crate::core::http::DEFAULT_USER_AGENT).desired_width(f32::INFINITY))
-        });
-        ui.separator();
-        if label_button(ui, "Virus checking settings", "Edit...", true, None) {
-            virus = true;
-        }
-    }
-    if virus {
-        app.options_sub = Some(OptionsSub::Virus);
-    }
-    if streams {
-        app.options_sub = Some(OptionsSub::Streams);
-    }
-    if torrent {
-        app.options_sub = Some(OptionsSub::Torrent);
+        }).labelled_by(agent.id);
     }
 }
 
 fn connection_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::Connection, "Connections and Limits", true);
+    page_header(ui, PageIcon::Connection, "Connections and limits");
     let mut sub = None;
-    group_box(ui, "Max. connections number", |ui| {
+    group_box(ui, "Connections per file", |ui| {
         ui.horizontal(|ui| {
             right_buttons(ui, |ui| {
                 let combo = egui::ComboBox::from_id_salt("max_conns").width(130.0).selected_text(app.settings.max_connections.to_string()).show_ui(ui, |ui| {
@@ -411,7 +426,7 @@ fn connection_tab(app: &mut KlippoApp, ui: &mut Ui) {
                         ui.selectable_value(&mut app.settings.max_connections, c, c.to_string());
                     }
                 });
-                name_combo(&combo, "Default max. conn. number", &app.settings.max_connections.to_string());
+                name_combo(&combo, "Default connections per file", &app.settings.max_connections.to_string());
                 ui.label("Default max. conn. number");
             });
         });
@@ -424,7 +439,7 @@ fn connection_tab(app: &mut KlippoApp, ui: &mut Ui) {
                 // "Number" gets about 60 points and "Server" the rest: with a
                 // fixed 230, "Number" was 12 points wide and its title wrapped.
                 let server_w = (ui.available_width() - 70.0).max(100.0);
-                let double = grid_list_view(ui, "server_limits", &[("Server", server_w), ("Number", 60.0)], limits.len(), 118.0, &mut sel, |ui, row, col| {
+                let double = list_view(ui, "server_limits", &[("Server", server_w), ("Number", 60.0)], limits.len(), 118.0, &mut sel, |ui, row, col| {
                     if col == 0 {
                         ui.label(&limits[row].server);
                     } else {
@@ -488,12 +503,9 @@ enum ProxyMode {
 fn proxy_tab(app: &mut KlippoApp, ui: &mut Ui) {
     let mut get_system = false;
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-        crate::gui::icons::page(ui.painter(), rect, PageIcon::Proxy);
-        ui.add_space(60.0);
-        ui.label(RichText::new("Proxy / socks configuration").size(crate::gui::theme::TITLE_FONT));
+        page_header(ui, PageIcon::Proxy, "Proxy and SOCKS");
         right_buttons(ui, |ui| {
-            get_system = button(ui, true, "Get System").on_hover_text("Copy the Windows proxy into the manual settings").clicked();
+            get_system = button(ui, true, "Import from Windows").on_hover_text("Copy the Windows proxy into the manual settings").clicked();
         });
     });
     if get_system {
@@ -513,7 +525,7 @@ fn proxy_tab(app: &mut KlippoApp, ui: &mut Ui) {
         }
     }
     let s = &mut app.settings;
-    ui.checkbox(&mut s.browser_proxy_fallback, "Use proxy/socks from a browser's request if there are download errors for the downloads intercepted from the browser");
+    ui.checkbox(&mut s.browser_proxy_fallback, "Retry failed browser downloads using the browser's proxy");
     ui.separator();
     let mut mode = if s.proxy_pac_enabled {
         ProxyMode::Script
@@ -524,7 +536,7 @@ fn proxy_tab(app: &mut KlippoApp, ui: &mut Ui) {
     } else {
         ProxyMode::None
     };
-    ui.radio_value(&mut mode, ProxyMode::None, "No proxy/socks");
+    ui.radio_value(&mut mode, ProxyMode::None, "No proxy");
     ui.separator();
     ui.radio_value(&mut mode, ProxyMode::System, "Use system settings");
     ui.separator();
@@ -538,7 +550,7 @@ fn proxy_tab(app: &mut KlippoApp, ui: &mut Ui) {
         });
     });
     ui.separator();
-    ui.radio_value(&mut mode, ProxyMode::Manual, "Manual proxy/socks configuration");
+    ui.radio_value(&mut mode, ProxyMode::Manual, "Manual proxy configuration");
     match mode {
         ProxyMode::None => {
             s.proxy_use_system = false;
@@ -567,7 +579,7 @@ fn proxy_tab(app: &mut KlippoApp, ui: &mut Ui) {
         egui::Grid::new("proxy_grid").num_columns(4).spacing([6.0, 2.0]).show(ui, |ui| {
             ui.label("Proxy server address");
             ui.label("Port");
-            ui.label("UserName");
+            ui.label("Username");
             ui.label("Password");
             ui.end_row();
             fixed_width(ui, 127.0, |ui| ui.add(egui::TextEdit::singleline(&mut s.proxy_http_host).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
@@ -582,20 +594,20 @@ fn proxy_tab(app: &mut KlippoApp, ui: &mut Ui) {
             ui.checkbox(&mut s.proxy_protocol_https, "https");
             ui.checkbox(&mut s.proxy_protocol_ftp, "ftp").on_hover_text("FTP goes through the SOCKS5 proxy (Advanced / Socks...)");
             right_buttons(ui, |ui| {
-                advanced = button(ui, true, "Advanced / Socks...").clicked();
+                advanced = button(ui, true, "Advanced / SOCKS...").clicked();
             });
         });
     });
     if advanced {
         app.options_sub = Some(OptionsSub::ProxyAdvanced);
     }
-    ui.add_space((ui.available_height() - 30.0).max(0.0));
+    ui.add_space(10.0);
     ui.separator();
     ui.checkbox(&mut app.settings.ftp_pasv, "Use FTP in PASV mode");
 }
 
 fn site_logins_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::SiteLogins, "User names and passwords for servers/sites", true);
+    page_header(ui, PageIcon::SiteLogins, "Saved site logins");
     let mut sel = selection(ui, "site_logins");
     let logins = app.settings.site_logins.clone();
     let double = list_view(ui, "site_logins", &[("Site/path", 260.0), ("User", 80.0), ("Password", 80.0)], logins.len(), 273.0, &mut sel, |ui, row, col| {
@@ -645,7 +657,7 @@ fn site_logins_tab(app: &mut KlippoApp, ui: &mut Ui) {
 }
 
 fn dialup_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::DialUp, "Dial up / VPN settings", true);
+    page_header(ui, PageIcon::DialUp, "Dial-up and VPN settings");
     let s = &mut app.settings;
     ui.checkbox(&mut s.dialup_enabled, "Use Windows Dial Up / VPN Networking")
         .on_hover_text("Connects the chosen entry (rasdial) before downloads start");
@@ -702,14 +714,14 @@ fn dialup_tab(app: &mut KlippoApp, ui: &mut Ui) {
 }
 
 fn sounds_tab(app: &mut KlippoApp, ui: &mut Ui) {
-    page_header(ui, PageIcon::Sounds, "Sound settings", true);
+    page_header(ui, PageIcon::Sounds, "Sound settings");
     let mut sel = selection(ui, "sounds");
     group_box(ui, "Select sounds for Klippo events", |ui| {
         let s = &mut app.settings;
         let paths = [s.sound_complete_path.clone(), s.sound_failed_path.clone(), s.sound_queue_start_path.clone(), s.sound_queue_done_path.clone()];
         let mut flags = [s.sound_complete, s.sound_failed, s.sound_queue_start, s.sound_queue_done];
         let names = ["Download complete", "Download failed", "Queue processing started", "Queue processing stopped/finished"];
-        grid_list_view(ui, "sounds", &[("Event", 230.0), ("Sound file", 160.0)], 4, 244.0, &mut sel, |ui, row, col| {
+        list_view(ui, "sounds", &[("Event", 230.0), ("Sound file", 160.0)], 4, 244.0, &mut sel, |ui, row, col| {
             if col == 0 {
                 ui.checkbox(&mut flags[row], names[row]);
             } else {
@@ -765,11 +777,11 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
         OptionsSub::Torrent => "BitTorrent",
     };
     let width = match sub {
-        OptionsSub::Panels(_) => 515.0,
-        OptionsSub::Addresses(_) => 377.0,
-        OptionsSub::ProgressDialog | OptionsSub::ProxyAdvanced => 359.0,
-        OptionsSub::ServerLimit { .. } => 293.0,
-        _ => 420.0,
+        OptionsSub::Panels(_) => 560.0,
+        OptionsSub::Addresses(_) => 450.0,
+        OptionsSub::ProgressDialog | OptionsSub::ProxyAdvanced => 450.0,
+        OptionsSub::ServerLimit { .. } => 380.0,
+        _ => 488.0,
     };
     let mut open = true;
     let mut done = false;
@@ -858,22 +870,27 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                     ui.checkbox(&mut s.keys_skip_web, "While holding down a special key DO NOT take over the downloads which are web-pages, pictures, scripts and etc.");
                 }
                 OptionsSub::Streams => {
+                    page_header(ui, PageIcon::Video, "Video streams");
+                    let muted = crate::gui::theme::current(ui.ctx()).text_secondary;
                     ui.checkbox(&mut s.ts_to_mp4, "Save TS video streams as MP4 (H.264 and AAC)")
                         .on_hover_text("HLS streams in MPEG-TS become MP4 files without encoding again. Other codecs stay .ts.");
                     ui.add_space(6.0);
-                    ui.label("Audio languages, in order of choice:");
-                    ui.add(egui::TextEdit::singleline(&mut s.audio_languages).margin(crate::gui::theme::EDIT_MARGIN).hint_text("for example: en, ta").desired_width(f32::INFINITY));
-                    note(ui, "Language codes (en, pt-BR) or names (Tamil). Empty: the stream's own choice.");
+                    let audio = ui.label("Preferred audio languages");
+                    ui.add(egui::TextEdit::singleline(&mut s.audio_languages).margin(crate::gui::theme::EDIT_MARGIN)
+                        .hint_text(RichText::new("en, ta").color(muted)).desired_width(f32::INFINITY)).labelled_by(audio.id);
+                    note(ui, "Enter language codes or names in order of preference. Leave the field empty to use the default audio.");
                     ui.add_space(6.0);
                     ui.checkbox(&mut s.subtitles_enabled, "Save subtitles as SRT files next to the video");
                     ui.add_enabled_ui(s.subtitles_enabled, |ui| {
-                        ui.label("Subtitle languages:");
-                        ui.add(egui::TextEdit::singleline(&mut s.subtitle_languages).margin(crate::gui::theme::EDIT_MARGIN).hint_text("empty: all languages").desired_width(f32::INFINITY));
+                        let subtitles = ui.label("Subtitle languages");
+                        ui.add(egui::TextEdit::singleline(&mut s.subtitle_languages).margin(crate::gui::theme::EDIT_MARGIN)
+                            .hint_text(RichText::new("All languages").color(muted)).desired_width(f32::INFINITY)).labelled_by(subtitles.id);
                     });
                     ui.add_space(4.0);
-                    note(ui, "\"Download File Info\" shows the audio languages and subtitles of each stream. Change them there for one download.");
+                    note(ui, "Choose different audio or subtitles for an individual video in Download File Info.");
                 }
                 OptionsSub::Torrent => {
+                    page_header(ui, PageIcon::Downloads, "BitTorrent");
                     ui.checkbox(&mut s.torrent_open_links, "Download the files of .torrent links")
                         .on_hover_text("Clear: Klippo saves the .torrent file itself. Magnet links are always torrent downloads.");
                     ui.checkbox(&mut s.torrent_capture_magnets, "Take over magnet links in the browser")
@@ -981,7 +998,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
 
 /// Two pages: the panel on web players and the panel for selected links.
 fn panels_dialog(ui: &mut Ui, edit: &mut PanelEdit) {
-    tab_rows(ui, &[&[(0u8, "Web-players"), (1u8, "Selected links")]], &mut edit.tab);
+    tabs(ui, &[(0u8, "Web players"), (1u8, "Selected links")], &mut edit.tab);
     tab_page(ui, 392.0, |ui| {
         if edit.tab == 0 {
             web_player_panel(ui, edit);
@@ -997,7 +1014,7 @@ fn web_player_panel(ui: &mut Ui, edit: &mut PanelEdit) {
     ui.label("When a page plays video or audio, Klippo can put a download panel on the player.");
     ui.separator();
     ui.label("Panel view:");
-    panel_view(ui, &mut v.mini, "Download this video");
+    panel_view(ui, &mut v.mini, "Download this video", true);
     ui.separator();
     ui.label("Show the download panel for these file types:");
     ui.horizontal(|ui| {
@@ -1053,7 +1070,7 @@ fn links_panel(ui: &mut Ui, edit: &mut PanelEdit) {
     ui.label("Klippo can show Download panel on a web-page when you select a text that contains download links.");
     ui.separator();
     ui.label("Panel view:");
-    panel_view(ui, &mut v.links_mini, "Download selected links");
+    panel_view(ui, &mut v.links_mini, "Download selected links", false);
     ui.separator();
     ui.radio_value(&mut v.links, LinksPanel::Any, "Show Download panel for any selected links");
     ui.radio_value(&mut v.links, LinksPanel::Never, "Don't show Download panel for selected links");
@@ -1092,46 +1109,42 @@ fn links_panel(ui: &mut Ui, edit: &mut PanelEdit) {
 }
 
 /// "Full mode" / "Mini mode" with a picture of each panel.
-fn panel_view(ui: &mut Ui, mini: &mut bool, text: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(24.0);
-        ui.vertical(|ui| {
-            ui.set_width(110.0);
-            ui.radio_value(mini, false, "Full mode");
-            ui.add_space(10.0);
-            ui.radio_value(mini, true, "Mini mode");
+fn panel_view(ui: &mut Ui, mini: &mut bool, text: &str, has_streams: bool) {
+    for (value, name) in [(false, "Full mode"), (true, "Mini mode")] {
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            if ui.add_sized([112., 32.], egui::RadioButton::new(*mini == value, name)).clicked() {
+                *mini = value;
+            }
+            panel_picture(ui, (!value).then_some(text), has_streams);
         });
-        ui.vertical(|ui| {
-            panel_picture(ui, Some(text));
-            ui.add_space(6.0);
-            panel_picture(ui, None);
-        });
-    });
+    }
 }
 
-/// The browser panel as it looks: Klippo's logo, the text and the list arrow.
-fn panel_picture(ui: &mut Ui, text: Option<&str>) {
-    let font = egui::FontId::proportional(crate::gui::theme::LIST_FONT);
-    let text_w = text.map(|t| ui.fonts(|f| f.layout_no_wrap(t.to_string(), font.clone(), egui::Color32::BLACK).size().x)).unwrap_or(0.0);
-    let w = if text.is_some() { 20.0 + text_w + 34.0 } else { 34.0 };
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 20.0), egui::Sense::hover());
+/// Preview the browser panel using the same palette as the extension.
+fn panel_picture(ui: &mut Ui, text: Option<&str>, has_streams: bool) {
+    use crate::gui::{icons, theme};
+    use egui::{vec2, Rect, Vec2};
+
+    let look = theme::current(ui.ctx());
+    let font = theme::semibold(13.);
+    let text_width = text.map(|t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), look.text_primary).size().x);
+    let width = text_width.map_or(34., |w| w + 82.) + if has_streams { 15. } else { 0. };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 34.), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 3.0, egui::Color32::from_rgb(234, 240, 249));
-    p.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(122, 156, 198)));
-    let icon = egui::Rect::from_min_size(rect.left_top() + egui::vec2(3.0, 3.0), egui::Vec2::splat(14.0));
-    crate::gui::icons::logo(p, icon);
-    let dark = egui::Color32::from_rgb(18, 55, 107);
+    let stroke = egui::Stroke::new(1.0_f32, look.border_color);
+    p.rect(rect, 10., look.list_bg, stroke);
+    let logo = rect.left_center() + vec2(if text.is_some() { 19. } else { 17. }, 0.);
+    icons::logo(p, Rect::from_center_size(logo, Vec2::splat(21.)));
     if let Some(t) = text {
-        p.text(rect.left_center() + egui::vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, t, font, dark);
+        p.text(rect.left_center() + vec2(38., 0.), egui::Align2::LEFT_CENTER, t, font, look.text_primary);
+        p.vline(rect.right() - 30., rect.y_range(), stroke);
+        let close = Rect::from_center_size(rect.right_center() - vec2(15., 0.), Vec2::splat(13.));
+        icons::Icon::Close.paint(p, close, look.text_secondary);
     }
-    let a = egui::pos2(rect.right() - (if text.is_some() { 22.0 } else { 9.0 }), rect.center().y);
-    p.add(egui::Shape::convex_polygon(vec![a + egui::vec2(-3.5, -1.5), a + egui::vec2(3.5, -1.5), a + egui::vec2(0.0, 2.5)], dark, egui::Stroke::NONE));
-    if text.is_some() {
-        let x = rect.right() - 9.0;
-        p.vline(x - 6.0, (rect.top() + 2.0)..=(rect.bottom() - 2.0), egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(183, 201, 224)));
-        let s = egui::Stroke::new(1.2_f32, dark);
-        p.line_segment([egui::pos2(x - 2.5, rect.center().y - 2.5), egui::pos2(x + 2.5, rect.center().y + 2.5)], s);
-        p.line_segment([egui::pos2(x + 2.5, rect.center().y - 2.5), egui::pos2(x - 2.5, rect.center().y + 2.5)], s);
+    if has_streams {
+        let arrow = rect.right_center() - vec2(if text.is_some() { 45. } else { 12. }, 0.);
+        icons::chevron(p, arrow, true, look.text_primary);
     }
 }
 

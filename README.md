@@ -7,17 +7,24 @@
 
 # Klippo (Rust)
 
-A multi-connection download manager for Windows, written in Rust. It downloads
-files, video streams (HLS, DASH and YouTube) and torrents. It pairs a classic
-Windows interface with deep browser integration, queues, a scheduler, a speed
-limiter and command-line switches.
+Klippo is a video download helper and multi-connection download manager for
+Windows, written in Rust. Capture videos from your browser, paste a link or
+grab an HLS playlist. The library keeps video streams, audio, files and
+torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
-![Klippo main window with two active downloads](docs/images/klippo-main.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/klippo-main-dark.png">
+  <img src="docs/images/klippo-main.png" alt="Klippo download library with inline search, status filters, progress and speed">
+</picture>
 
 ## What's new since 1.8.0
 
+- The **download library** combines inline search, status filters, live progress
+  and quick actions. Switch to the detailed table to customize columns.
+- **Browser controls** follow your system theme. The popup shows connection
+  status and offers a retry if the desktop app cannot take a download.
 - **BitTorrent**: magnet links, .torrent addresses and .torrent files.
   "Download File Info" lists the files of a torrent; clear the files that you
   do not want ([Download engine](#download-engine)).
@@ -48,15 +55,15 @@ Klippo is an independent, free project.
 <table>
   <tr>
     <td align="center"><b>BitTorrent: choose the files</b><br><img src="docs/images/klippo-torrent.png" width="420" alt="Download File Info with the three files of a torrent, one of them cleared"></td>
-    <td align="center"><b>Audio language and subtitles</b><br><img src="docs/images/klippo-tracks.png" width="420" alt="Download File Info for a video stream with Spanish audio and English and French subtitles"></td>
+    <td align="center"><b>Audio language and subtitles</b><br><img src="docs/images/klippo-tracks.png" width="420" alt="Download File Info for a video stream with audio language and subtitle choices"></td>
   </tr>
   <tr>
     <td align="center"><b>Speed limit by time of day</b><br><img src="docs/images/klippo-speed.png" width="420" alt="Speed Limiter settings with two time-of-day rules"></td>
     <td align="center"><b>Refresh download address</b><br><img src="docs/images/klippo-refresh.png" width="420" alt="Refresh download address dialog for an expired link"></td>
   </tr>
   <tr>
-    <td align="center"><b>Options: BitTorrent</b><br><img src="docs/images/klippo-options-torrent.png" width="420" alt="BitTorrent options"></td>
-    <td align="center"><b>Options: Video streams</b><br><img src="docs/images/klippo-options-streams.png" width="420" alt="Video streams options: MP4, audio languages and subtitles"></td>
+    <td align="center"><b>BitTorrent settings</b><br><img src="docs/images/klippo-options-torrent.png" width="420" alt="BitTorrent options"></td>
+    <td align="center"><b>Video stream settings</b><br><img src="docs/images/klippo-options-streams.png" width="420" alt="Video streams options: MP4, audio languages and subtitles"></td>
   </tr>
 </table>
 
@@ -64,12 +71,16 @@ Klippo is an independent, free project.
 
 <table>
   <tr>
-    <td align="center"><b>Download File Info</b><br><img src="docs/images/klippo-download-info.png" width="420" alt="Download File Info dialog with a duplicate link"></td>
+    <td align="center"><b>Grab a video stream</b><br><img src="docs/images/klippo-grab-stream.png" width="420" alt="Grab a video stream from an HLS playlist"></td>
+    <td align="center"><b>Browser popup</b><br><img src="docs/images/klippo-browser.png" width="420" alt="Extension popup with sample media in light and dark themes and an offline message"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Download File Info</b><br><img src="docs/images/klippo-download-info.png" width="420" alt="Download File Info showing the file size, resume support and save location"></td>
     <td align="center"><b>Download progress</b><br><img src="docs/images/klippo-progress.png" width="420" alt="Per-connection download progress"></td>
   </tr>
   <tr>
-    <td align="center"><b>Options</b><br><img src="docs/images/klippo-options.png" width="420" alt="Options dialog, General tab"></td>
-    <td align="center"><b>Options: Downloads</b><br><img src="docs/images/klippo-options-downloads.png" width="420" alt="Options dialog, Downloads tab with Keep the computer awake"></td>
+    <td align="center"><b>Settings</b><br><img src="docs/images/klippo-options.png" width="420" alt="Options dialog, General tab"></td>
+    <td align="center"><b>Download settings</b><br><img src="docs/images/klippo-options-downloads.png" width="420" alt="Options dialog, Downloads tab with Keep the computer awake"></td>
   </tr>
   <tr>
     <td align="center"><b>Scheduler and queues</b><br><img src="docs/images/klippo-scheduler.png" width="420" alt="Scheduler with the main queue and a synchronization queue"></td>
@@ -77,7 +88,7 @@ Klippo is an independent, free project.
   </tr>
   <tr>
     <td align="center"><b>Site Grabber</b><br><img src="docs/images/klippo-sitegrabber.png" width="420" alt="Site Grabber"></td>
-    <td align="center"><b>About and Check for Update</b><br><img src="docs/images/klippo-about.png" width="420" alt="About Klippo with Check for Update"></td>
+    <td align="center"><b>About Klippo</b><br><img src="docs/images/klippo-about.png" width="420" alt="About Klippo with update preferences"></td>
   </tr>
 </table>
 
@@ -166,7 +177,7 @@ Klippo is an independent, free project.
   On the command line: `--audio-lang es --sub-lang all`. YouTube subtitles
   need the player's token: turn on subtitles (CC) in the player first, then
   choose the quality.
-- **Site Grabber** (`core/site_grabber.rs`, the Grabber button or Tasks > Run
+- **Site Grabber** (`core/site_grabber.rs`, Tasks > Run
   site grabber): a project template (images, audio, video, documents,
   archives, all files, or your own file types) and a start page, then how far
   to explore: link levels, only the start page's server or folder, files from
@@ -175,34 +186,33 @@ Klippo is an independent, free project.
   with the page that links to it as the Referer.
 
 ### Window (egui)
-- A classic Windows look: menu bar (Tasks, File, Downloads, View, Help), the
-  large toolbar with two-color line icons (drawn by Klippo, `gui/icons.rs`),
-  the "Categories" tree (All Downloads, Unfinished and Finished with their
-  categories, Queues) with [+] boxes and guide lines, and the list columns
-  (File Name, Q, Size, Status, Time left, Transfer rate, Last Try Date,
-  Description) with grid lines down to the bottom of the list. The window is
-  light or dark as Windows apps are (View > Follow Windows theme), the title
-  bar follows that look, and there is no status bar until you ask (View >
-  Status bar). Fonts are Tahoma 8 pt for the windows and Segoe UI 9 pt for
-  menus and titles, with no bold text. Dialogs are measured in Windows dialog
-  units (at 125 % one unit is 1.4 pixels across and 1.6 down); buttons are
-  50 x 14 units (70 x 22.4). The main window opens at 895 x 423 inside its
-  frame.
-- The toolbar buttons, the Categories tree, the list rows and the combo boxes
-  (named after their labels, with the shown choice as value) have names for
-  screen readers and Windows UI Automation.
-- Every dialog is a **window of its own**: it can be moved outside the main
-  window and fits its contents. "Download File Info", the progress window,
-  "Download complete" and "Download all links with Klippo" have a minimize
-  button (the window waits on the taskbar); the other dialogs have none.
-- The classic dialogs (`gui/views/classic_ui.rs` draws the shared parts):
-  Options with two rows of tabs and nine pages, "Enter new address to
-  download" then "Download File Info", the progress window with its three
-  tabs, Download complete, Scheduler, Speed Limiter settings, Batch download
-  with the queue panel, Find file (Ctrl+F, F3), Columns (View > Customize URL
-  List...), File Properties, About, Site Grabber and "Add new category". For
-  screenshots and checks, `KLIPPO_SHOW=options:3` (or scheduler, dfi,
-  progress, sitegrabber, ...) opens one window at start.
+- Use **Add link** (Ctrl+N) for a file, video, playlist or magnet link.
+  **Grab stream** opens the HLS playlist dialog. The sidebar shows counts
+  for each category and queue. On narrow windows, open it with the sidebar
+  button at the top left.
+- The media list shows the filename, source, file type, size, transfer status,
+  speed and time remaining. Use the buttons at the end of a row to pause,
+  resume, retry, open the destination folder or see more actions.
+- **Search downloads** filters the current group by name, description, URL
+  or referring site as you type. Combine it with **Filter** to see active,
+  queued, paused, completed, failed or stopped downloads. Ctrl+F still opens
+  the advanced Find dialog and F3 selects the next match.
+- The button beside **Filter** switches between the media list and a
+  **Detailed table** with resizable columns. Choose **View > Customize URL
+  List...** to select columns. Klippo remembers the chosen view.
+- Switch light and dark themes with the sun or moon button. To use the
+  Windows setting again, enable **View > Follow Windows theme**. The status
+  bar is optional under **View > Status bar**.
+- The sidebar, toolbar, file rows, text fields and combo boxes have labels
+  for screen readers and Windows UI Automation. Each dialog opens in a
+  separate native window and scrolls if enlarged text exceeds the display.
+  The download info, progress, completion and batch list windows can be
+  minimized.
+- **Settings** (Ctrl+O or **Downloads > Options...**) groups nine pages in a
+  sidebar. The shared dialog controls are in `src/gui/views/dialog_ui.rs`.
+  For screenshots and checks, `KLIPPO_SHOW=options:3` opens the Downloads
+  page at startup. Other choices include `scheduler`, `dfi`, `progress` and
+  `sitegrabber`.
 - **Your own categories**: "Add new category" (Options > Save to > New, the
   "+" in Download File Info, or the Categories tree's menu: right-click, or
   Shift+F10 on the selected item) takes a name, file types and a folder. A new
@@ -210,19 +220,22 @@ Klippo is an independent, free project.
   removes it (Save to > Delete, or the tree's menu); its files go back to the
   category of their type. The tree's menu also opens Properties (Options >
   Save to for that category).
-- Table: resizable columns, click a header to sort, Ctrl/Shift multi-select,
-  right-click menu, double-click to open or show progress, Delete key,
-  Ctrl+A, Ctrl+C (copy links), Enter.
+- Click a header to sort. Use Ctrl or Shift to select multiple files, Ctrl+A
+  to select all visible rows and Ctrl+C to copy links. Double-click or press
+  Enter to open a file or see its progress. Delete opens a confirmation.
 - **Enter new address** dialog checks the address while you type and shows
   the size, the server's file name and resume capability (the "Download File
   Info" dialog). Duplicate links are flagged and saved with a numbered name.
-- **Download progress** window per download: status grid, progress bar,
-  per-connection map and table, per-file speed limiter, Pause / Resume / Cancel.
+- The **Download progress** window keeps the filename, status, transferred
+  bytes and progress visible while you set a speed limit or choose what to do
+  on completion. Expand the details to see individual connections.
 - **Download complete** dialog: Open, Open with..., Open folder (file selected
   in Explorer), "Don't show this dialog again".
-- **Options** (9 tabs, OK and Help; the close box cancels and really
-  reverts): General, File types, Save to, Downloads, Connection, Proxy /
-  Socks, Site Logins, Dial Up / VPN, Sounds. The sub-dialogs work too:
+- **Settings** has pages for General, File types, Save to, Downloads,
+  Connection, Proxy / SOCKS, Site logins, Dial-up / VPN and Sounds. Choose
+  OK to save changes or Cancel to discard them. The Downloads page has
+  buttons for Video streams, BitTorrent, Progress window and Virus scan.
+  Other settings include
   "Using special keys", the browser context-menu items, advanced proxy
   settings (HTTPS proxy, exceptions, SOCKS), file types per category,
   addresses not to capture, progress-dialog and virus-check settings.
@@ -358,7 +371,8 @@ Klippo is an independent, free project.
 - **Download this video** button over playing videos: it lists the
   direct files and HLS qualities the page loads (size, height, length) and
   sends the chosen one to the "Download File Info" dialog. The toolbar popup
-  shows the same list.
+  shows the connection status and capture switch. Enable **Show media** to
+  see the tab's video and audio choices in the popup. It is off by default.
 - **Customize download panels in browsers** (Options > General > Edit...),
   two pages: the panel on web players (full or mini mode, the file
   types it shows for, a minimum size, sites without the panel, protected

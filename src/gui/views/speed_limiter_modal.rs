@@ -1,7 +1,7 @@
 use eframe::egui::{self, Context, RichText};
 
 use super::dialog_window;
-use super::classic_ui::{button, group_box, right_buttons};
+use super::dialog_ui::{button, group_box, right_buttons};
 use crate::gui::queues::normalize_time;
 use crate::gui::speed_rules::{now_slot, SpeedRule};
 use crate::gui::state::KlippoApp;
@@ -53,7 +53,7 @@ pub fn render_speed_limiter_modal(app: &mut KlippoApp, ctx: &Context) {
             ui.add_space(6.0);
             group_box(ui, "Speed limit by time of day", |ui| render_rules(app, ui));
             if let Some(error) = ui.ctx().data(|d| d.get_temp::<String>(error_id)) {
-                ui.label(RichText::new(error).color(egui::Color32::from_rgb(179, 38, 30)));
+                ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {

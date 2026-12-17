@@ -1,38 +1,68 @@
 use std::cmp::Ordering;
 
-use eframe::egui::{self, Color32, RichText, Sense, Ui, Vec2};
+use eframe::egui::{self, vec2, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::gui::icons::{self, SmallIcon};
+use super::controls::{progress_track, status_color};
+use super::media_list;
+use crate::gui::icons::Icon;
 use crate::gui::state::{CategoryFilter, DownloadItem, DownloadStatus, KlippoApp, SortColumn};
 use crate::gui::system;
 use crate::gui::theme;
-use crate::gui::views::classic_ui;
+
+fn matches_download(d: &DownloadItem, category: CategoryFilter, status: Option<DownloadStatus>, query: &str) -> bool {
+    CategoryFilter::groups(d).any(|c| c == category)
+        && match status {
+            Some(DownloadStatus::Downloading) => d.status.is_active(),
+            Some(s) => d.status == s,
+            None => true,
+        }
+        && (query.is_empty()
+            || d.filename.to_lowercase().contains(query)
+            || d.description.to_lowercase().contains(query)
+            || d.url.to_lowercase().contains(query)
+            || d.referer.as_deref().is_some_and(|site| site.to_lowercase().contains(query)))
+}
 
 impl KlippoApp {
-    /// Ids of the rows shown for the current category, search text and sort order.
-    pub fn visible_ids(&self) -> Vec<u64> {
-        let mut items: Vec<&DownloadItem> = self
-            .downloads
-            .iter()
-            .filter(|d| match self.selected_category {
-                CategoryFilter::All => true,
-                CategoryFilter::Category(cat) => d.category == cat,
-                CategoryFilter::Unfinished => d.status != DownloadStatus::Completed,
-                CategoryFilter::Finished => d.status == DownloadStatus::Completed,
-                CategoryFilter::UnfinishedIn(cat) => d.category == cat && d.status != DownloadStatus::Completed,
-                CategoryFilter::FinishedIn(cat) => d.category == cat && d.status == DownloadStatus::Completed,
-                CategoryFilter::Queue(q) => d.queue == Some(q),
-            })
-            .collect();
+    /// An item can leave a filtered view when a transfer changes state.
+    /// Never let a shortcut operate on an invisible selection.
+    pub fn retain_visible_selection(&mut self) {
+        if self.selection.is_empty() && self.selected_id.is_none() {
+            return;
+        }
+        let query = self.library_query.trim().to_lowercase();
+        for item in &self.downloads {
+            if (self.selection.contains(&item.id) || self.selected_id == Some(item.id))
+                && !matches_download(item, self.selected_category, self.status_filter, &query)
+            {
+                self.selection.remove(&item.id);
+                if self.selected_id == Some(item.id) {
+                    self.selected_id = None;
+                }
+            }
+        }
+    }
 
+    pub fn visible_ids(&self) -> Vec<u64> {
+        self.visible_items().iter().map(|d| d.id).collect()
+    }
+
+    fn visible_items(&self) -> Vec<&DownloadItem> {
+        let query = self.library_query.trim().to_lowercase();
+        let mut items: Vec<_> =
+            self.downloads.iter().filter(|d| matches_download(d, self.selected_category, self.status_filter, &query)).collect();
         if let Some((column, ascending)) = self.sort {
             items.sort_by(|a, b| {
                 let ord = compare(a, b, column);
-                if ascending { ord } else { ord.reverse() }
+                if ascending {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
-        items.into_iter().map(|d| d.id).collect()
+        items
     }
 }
 
@@ -54,31 +84,31 @@ fn compare(a: &DownloadItem, b: &DownloadItem, column: SortColumn) -> Ordering {
     }
 }
 
-/// Table columns (key, header), in the classic order. The file name is always shown.
+/// Table columns (key, header), for the detailed view. The file name is always shown.
 pub const COLUMNS: [(&str, &str); 11] = [
-    ("name", "File Name"),
-    ("q", "Q"),
+    ("name", "File name"),
+    ("q", "Queue"),
     ("size", "Size"),
     ("status", "Status"),
     ("time_left", "Time left"),
-    ("speed", "Transfer rate"),
+    ("speed", "Speed"),
     ("progress", "Progress"),
-    ("last_try", "Last Try Date"),
+    ("last_try", "Last attempt"),
     ("description", "Description"),
-    ("save_to", "Save To"),
+    ("save_to", "Save to"),
     ("referer", "Referer"),
 ];
 
 fn column_spec(key: &str) -> (Column, Option<SortColumn>) {
     match key {
-        "name" => (Column::initial(150.0).at_least(80.0).clip(true), Some(SortColumn::Name)),
-        "q" => (Column::initial(70.0).at_least(18.0).clip(true), None),
-        "size" => (Column::initial(74.0).at_least(40.0).clip(true), Some(SortColumn::Size)),
-        "status" => (Column::initial(65.0).at_least(40.0).clip(true), Some(SortColumn::Status)),
+        "name" => (Column::initial(180.0).at_least(80.0).clip(true), Some(SortColumn::Name)),
+        "q" => (Column::initial(52.0).at_least(25.0).clip(true), None),
+        "size" => (Column::initial(82.0).at_least(40.0).clip(true), Some(SortColumn::Size)),
+        "status" => (Column::initial(110.0).at_least(40.0).clip(true), Some(SortColumn::Status)),
         "time_left" => (Column::initial(74.0).at_least(40.0).clip(true), Some(SortColumn::TimeLeft)),
         "speed" => (Column::initial(95.0).at_least(40.0).clip(true), Some(SortColumn::Speed)),
         "progress" => (Column::initial(120.0).at_least(60.0), None),
-        "last_try" => (Column::initial(115.0).at_least(60.0).clip(true), Some(SortColumn::LastTry)),
+        "last_try" => (Column::initial(125.0).at_least(60.0).clip(true), Some(SortColumn::LastTry)),
         "description" => (Column::initial(110.0).at_least(40.0).clip(true), Some(SortColumn::Description)),
         "save_to" => (Column::initial(160.0).at_least(60.0).clip(true), Some(SortColumn::SavePath)),
         _ => (Column::initial(160.0).at_least(60.0).clip(true), Some(SortColumn::Referer)),
@@ -98,7 +128,11 @@ impl KlippoApp {
         let needle = norm(&needle);
         let hit = |text: &str| {
             let text = norm(text);
-            if o.whole { text == needle } else { text.contains(&needle) }
+            if o.whole {
+                text == needle
+            } else {
+                text.contains(&needle)
+            }
         };
         let matches = |d: &DownloadItem| {
             (o.in_name && hit(&d.filename))
@@ -107,18 +141,21 @@ impl KlippoApp {
         };
         let visible = self.visible_ids();
         let start = self.selected_id.and_then(|id| visible.iter().position(|v| *v == id)).map(|p| p + 1).unwrap_or(0);
-        let found = (0..visible.len())
-            .map(|k| visible[(start + k) % visible.len()])
-            .find(|id| self.item(*id).is_some_and(matches));
+        let found = (0..visible.len()).map(|k| visible[(start + k) % visible.len()]).find(|id| self.item(*id).is_some_and(matches));
         match found {
-            Some(id) => self.select_only(id),
+            Some(id) => {
+                self.select_only(id);
+                self.reveal_row = Some(id);
+            }
             None => self.set_status(format!("\"{}\" was not found", self.search_query.trim())),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum TableAction {
+pub(super) enum TableAction {
+    PauseOne,
+    ResumeOne,
     Open,
     OpenWith,
     OpenFolder,
@@ -134,165 +171,62 @@ enum TableAction {
     Delete,
 }
 
-pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
-    let visible = app.visible_ids();
-    let modifiers = ui.input(|i| i.modifiers);
-    let mut clicked: Option<u64> = None;
-    let mut double_clicked: Option<u64> = None;
-    let mut action: Option<(u64, TableAction)> = None;
-    let mut sort_click: Option<SortColumn> = None;
+/// Defer actions until the list has finished reading the downloads.
+#[derive(Default)]
+pub(super) struct ListEvents {
+    pub sort_click: Option<SortColumn>,
+    clicked: Option<u64>,
+    double_clicked: Option<u64>,
+    pub action: Option<(u64, TableAction)>,
+}
 
-    ui.style_mut().interaction.selectable_labels = false;
-    let text_color = ui.visuals().text_color();
-    let dim = text_color.linear_multiply(0.7);
-
-    let header_cell = |ui: &mut Ui, label: &str, column: Option<SortColumn>, sort: Option<(SortColumn, bool)>, out: &mut Option<SortColumn>| {
-        let arrow = match (column, sort) {
-            (Some(c), Some((s, asc))) if c == s => if asc { " ▲" } else { " ▼" },
-            _ => "",
-        };
-        let theme = theme::current(ui.ctx());
-        let cell = ui.max_rect().expand2(Vec2::new(3.0, 2.0));
-        ui.painter().rect_filled(cell, 0.0, theme.table_header_bg);
-        ui.painter().vline(cell.right() - 0.5, cell.y_range(), egui::Stroke::new(1.0_f32, theme.header_sep));
-        ui.painter().hline(cell.x_range(), cell.bottom() - 0.5, egui::Stroke::new(1.0_f32, theme.header_sep));
-        let text = RichText::new(format!("{}{}", label, arrow)).size(theme::LIST_FONT);
-        match column {
-            Some(c) => {
-                if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
-                    *out = Some(c);
-                }
-            }
-            None => {
-                ui.label(text);
-            }
+impl ListEvents {
+    pub fn row(&mut self, response: egui::Response, app: &KlippoApp, item: &DownloadItem) {
+        let id = item.id;
+        let selected = app.selection.contains(&id);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                selected,
+                format!("{} · {} · {}", item.filename, item.status.display_text(), item.size_string()),
+            )
+        });
+        if response.clicked() || (response.secondary_clicked() && !selected) {
+            self.clicked = Some(id);
         }
-    };
-
-    let sort = app.sort;
-    // (id, name, synchronization queue)
-    let queues: Vec<(u32, String, bool)> = app.settings.queues.iter().map(|q| (q.id, q.name.clone(), q.repeat_enabled)).collect();
-    let columns: Vec<&str> = COLUMNS
-        .iter()
-        .map(|(key, _)| *key)
-        .filter(|key| *key == "name" || !app.settings.hidden_columns.iter().any(|h| h == key))
-        .collect();
-
-    let theme = theme::current(ui.ctx());
-    let grid = egui::Stroke::new(1.0_f32, theme.grid_line);
-    // Grid lines are drawn between rows and columns instead of stripes. The
-    // table draws the column lines (they also resize the columns), so they get
-    // the grid color here; each row draws the line under it.
-    ui.visuals_mut().widgets.noninteractive.bg_stroke = grid;
-    let cell_grid = |ui: &Ui| {
-        let r = ui.max_rect().expand2(Vec2::new(3.0, 0.0));
-        ui.painter().hline(r.x_range(), classic_ui::grid_line_y(ui, r.bottom()), grid);
-    };
-    // Rows sit edge to edge, like a Windows list view (21 px at 125 %).
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let area = ui.max_rect();
-    let mut header_bottom = area.top();
-    let mut last_row_bottom: Option<f32> = None;
-    let mut builder = TableBuilder::new(ui)
-        .striped(false)
-        .resizable(true)
-        .sense(Sense::click())
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .min_scrolled_height(0.0);
-    for (i, key) in columns.iter().enumerate() {
-        let column = if i + 1 == columns.len() { Column::remainder().at_least(80.0).clip(true) } else { column_spec(key).0 };
-        builder = builder.column(column);
+        if response.double_clicked() {
+            self.double_clicked = Some(id);
+        }
+        response.context_menu(|ui| context_menu(ui, item, &app.settings.queues, &mut self.action));
     }
 
-    builder
-        .header(ROW_HEADER, |mut header| {
-            for key in &columns {
-                let label = COLUMNS.iter().find(|(k, _)| k == key).map(|(_, l)| *l).unwrap_or("");
-                let sortable = column_spec(key).1;
-                header.col(|ui| {
-                    header_bottom = ui.max_rect().bottom();
-                    header_cell(ui, label, sortable, sort, &mut sort_click)
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(ROW_HEIGHT, visible.len(), |mut row| {
-                let id = visible[row.index()];
-                let Some(item) = app.downloads.iter().find(|d| d.id == id) else { return };
-                row.set_selected(app.selection.contains(&id));
+    pub fn more(&mut self, button: &egui::Response, app: &KlippoApp, item: &DownloadItem) {
+        let id = button.id.with("actions");
+        let mut menu = egui::menu::BarState::load(&button.ctx, id);
+        menu.bar_menu(button, |ui| context_menu(ui, item, &app.settings.queues, &mut self.action));
+        menu.store(&button.ctx, id);
+    }
+}
 
-                for key in &columns {
-                    row.col(|ui| {
-                        cell_grid(ui);
-                        let bottom = ui.max_rect().bottom();
-                        last_row_bottom = Some(last_row_bottom.map_or(bottom, |b: f32| b.max(bottom)));
-                        match *key {
-                        "name" => {
-                            let (icon, _) = ui.allocate_exact_size(Vec2::splat(12.8), Sense::hover());
-                            icons::small(ui.painter(), icon, SmallIcon::Category(item.category));
-                            ui.label(RichText::new(&item.filename).size(theme::LIST_FONT)).on_hover_text(&item.url);
-                        }
-                        "q" => {
-                            if item.queue.is_some() {
-                                let (icon, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                                icons::small(ui.painter(), icon, SmallIcon::Queue);
-                            }
-                        }
-                        "size" => {
-                            ui.label(RichText::new(item.size_string()).size(theme::LIST_FONT));
-                        }
-                        "status" => {
-                            // The state is written as plain text ("Complete", "45.27%", "Error").
-                            let label = ui.label(RichText::new(item.status_string()).size(theme::LIST_FONT).color(text_color));
-                            // The error of a failed file, or a note on a finished one (a subtitle file that failed).
-                            if let Some(ref err) = item.error_message {
-                                if matches!(item.status, DownloadStatus::Failed | DownloadStatus::Completed) {
-                                    label.on_hover_text(err);
-                                }
-                            }
-                        }
-                        "time_left" => {
-                            ui.label(RichText::new(item.eta_string()).size(theme::LIST_FONT));
-                        }
-                        "speed" => {
-                            ui.label(RichText::new(item.speed_string()).size(theme::LIST_FONT));
-                        }
-                        "progress" => progress_cell(ui, item),
-                        "last_try" => {
-                            ui.label(RichText::new(item.last_try_string()).size(theme::LIST_FONT).color(dim));
-                        }
-                        "description" => {
-                            ui.label(RichText::new(&item.description).size(theme::LIST_FONT).color(dim));
-                        }
-                        "save_to" => {
-                            let dir = item.save_path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                            ui.label(RichText::new(dir).size(theme::LIST_FONT).color(dim));
-                        }
-                        _ => {
-                            ui.label(RichText::new(item.referer.as_deref().unwrap_or("")).size(theme::LIST_FONT).color(dim));
-                        }
-                        }
-                    });
-                }
-
-                let response = row.response();
-                let selected = app.selection.contains(&id);
-                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &item.filename));
-                if response.clicked() {
-                    clicked = Some(id);
-                }
-                if response.double_clicked() {
-                    double_clicked = Some(id);
-                }
-                if response.secondary_clicked() && !app.selection.contains(&id) {
-                    clicked = Some(id);
-                }
-                response.context_menu(|ui| {
-                    crate::gui::theme::menu_style(ui);
-                    context_menu(ui, item, &queues, &mut action);
-                });
-            });
-        });
+pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
+    let reveal = app.reveal_row.take();
+    let items = app.visible_items();
+    if items.is_empty() {
+        media_list::empty(app, ui);
+        return;
+    }
+    let scroll = reveal.and_then(|id| items.iter().position(|d| d.id == id));
+    let modifiers = ui.input(|i| i.modifiers);
+    ui.style_mut().interaction.selectable_labels = false;
+    let mut events = ListEvents::default();
+    if app.settings.detailed_view {
+        detail_table(app, ui, &items, scroll, &mut events);
+    } else {
+        media_list::render(app, ui, &items, scroll, &mut events);
+    }
+    let ListEvents { sort_click, clicked, double_clicked, action } = events;
+    let visible = if clicked.is_some() && modifiers.shift { items.iter().map(|d| d.id).collect::<Vec<_>>() } else { Vec::new() };
 
     if let Some(column) = sort_click {
         app.sort = match app.sort {
@@ -307,9 +241,10 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
             if !app.selection.remove(&id) {
                 app.selection.insert(id);
             }
-            app.selected_id = Some(id);
+            app.selected_id = if app.selection.contains(&id) { Some(id) } else { app.selection.last().copied() };
         } else if modifiers.shift {
             let anchor = app.selected_id.unwrap_or(id);
+            app.selected_id = Some(anchor);
             let a = visible.iter().position(|v| *v == anchor).unwrap_or(0);
             let b = visible.iter().position(|v| *v == id).unwrap_or(0);
             let (lo, hi) = (a.min(b), a.max(b));
@@ -333,6 +268,8 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
         // Actions apply to the whole selection when the clicked row is part of it.
         let targets = if app.selection.contains(&id) { app.selected_ids() } else { vec![id] };
         match act {
+            TableAction::PauseOne => app.pause_download(id),
+            TableAction::ResumeOne => app.resume_download(id),
             TableAction::Open => {
                 if let Some(item) = app.item(id) {
                     system::open_file(&item.save_path);
@@ -371,41 +308,124 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
             TableAction::Delete => app.request_delete(targets),
         }
     }
-
-    // Like a Windows list view, the grid goes on below the last row to the bottom.
-    let painter = ui.painter().with_clip_rect(area);
-    let mut y = last_row_bottom.unwrap_or(header_bottom) + ROW_HEIGHT;
-    while y < area.bottom() {
-        painter.hline(area.x_range(), classic_ui::grid_line_y(ui, y), grid);
-        y += ROW_HEIGHT;
-    }
 }
 
-/// The list view at 125 %: a 24 px header and 21 px rows.
-const ROW_HEADER: f32 = 19.2;
-const ROW_HEIGHT: f32 = 16.8;
+fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: Option<usize>, events: &mut ListEvents) {
+    let look = theme::current(ui.ctx());
+    let columns: Vec<_> =
+        COLUMNS.iter().copied().filter(|(key, _)| *key == "name" || !app.settings.hidden_columns.iter().any(|h| h == key)).collect();
+    ui.spacing_mut().item_spacing = vec2(10., 0.);
+    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let mut builder = TableBuilder::new(ui)
+            .id_salt(&columns)
+            .striped(false)
+            .resizable(true)
+            .sense(Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .min_scrolled_height(0.);
+        if let Some(index) = scroll {
+            builder = builder.scroll_to_row(index, None);
+        }
+        for (i, (key, _)) in columns.iter().enumerate() {
+            let column = if i + 1 == columns.len() { Column::remainder().at_least(90.).clip(true) } else { column_spec(key).0 };
+            builder = builder.column(column);
+        }
+        builder
+            .header(34., |mut header| {
+                for &(key, label) in &columns {
+                    let column = column_spec(key).1;
+                    header.col(|ui| {
+                        let cell = ui.max_rect().expand2(vec2(5., 0.));
+                        ui.painter().rect_filled(cell, 0., look.table_header_bg);
+                        let arrow = sort_arrow(app.sort, column);
+                        let title = RichText::new(format!("{label}{arrow}")).font(theme::semibold(12.)).color(look.text_secondary);
+                        if let Some(c) = column {
+                            if ui.add(egui::Label::new(title).truncate().sense(Sense::click())).clicked() {
+                                events.sort_click = Some(c);
+                            }
+                        } else {
+                            ui.add(egui::Label::new(title).truncate());
+                        }
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(32., items.len(), |mut row| {
+                    let item = items[row.index()];
+                    row.set_selected(app.selection.contains(&item.id));
+                    for &(key, _) in &columns {
+                        row.col(|ui| {
+                            let cell = ui.max_rect().expand2(vec2(5., 0.));
+                            ui.painter().hline(cell.x_range(), cell.bottom() - 0.5, Stroke::new(1.0_f32, look.grid_line));
+                            let color = status_color(&look, item.status);
+                            match key {
+                                "name" => {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                                    Icon::Category(item.category).paint(ui.painter(), r, look.accent);
+                                    ui.add(egui::Label::new(RichText::new(&item.filename).font(theme::semibold(12.5))).truncate())
+                                        .on_hover_text(&item.url);
+                                }
+                                "q" => {
+                                    if let Some(q) = item.queue {
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(17.), Sense::hover());
+                                        Icon::Queue.paint(ui.painter(), r, look.accent);
+                                        resp.on_hover_text(app.queue_name(q));
+                                    }
+                                }
+                                "status" => {
+                                    let mut status = item.status.display_text().to_owned();
+                                    if item.total_size.is_some() && (item.status.is_active() || item.status == DownloadStatus::Paused) {
+                                        status = format!("{status}  {:.0}%", item.progress_fraction() * 100.);
+                                    }
+                                    let label = ui.add(egui::Label::new(RichText::new(status).color(color)).truncate());
+                                    if let Some(e) = &item.error_message {
+                                        label.on_hover_text(e);
+                                    }
+                                }
+                                "progress" => {
+                                    let width = (ui.available_width() - 48.).max(8.);
+                                    let (r, _) = ui.allocate_exact_size(vec2(width, 5.), Sense::hover());
+                                    progress_track(ui.painter(), r, item.progress_fraction(), color, look.progress_bg);
+                                    let text = if item.total_size.is_none() && item.status != DownloadStatus::Completed {
+                                        "—".to_string()
+                                    } else {
+                                        format!("{:.1}%", item.progress_fraction() * 100.)
+                                    };
+                                    ui.label(text);
+                                }
+                                _ => {
+                                    let text = match key {
+                                        "size" => item.size_string(),
+                                        "speed" => item.speed_string(),
+                                        "time_left" => item.eta_string(),
+                                        "last_try" => item.last_try_string().to_owned(),
+                                        "description" => item.description.clone(),
+                                        "save_to" => item.save_path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                                        _ => item.referer.clone().unwrap_or_default(),
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(text).color(look.text_secondary)).truncate());
+                                }
+                            }
+                        });
+                    }
+                    events.row(row.response(), app, item);
+                });
+            });
+    });
+}
 
-fn progress_cell(ui: &mut Ui, item: &DownloadItem) {
-    let frac = item.progress_fraction();
-    let width = ui.available_width().max(20.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 11.0), Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(220, 224, 230));
-    if frac > 0.0 {
-        let fill = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
-        let color = match item.status {
-            DownloadStatus::Completed => Color32::from_rgb(46, 175, 80),
-            DownloadStatus::Paused | DownloadStatus::Cancelled => Color32::from_rgb(170, 176, 188),
-            DownloadStatus::Failed => Color32::from_rgb(220, 120, 120),
-            _ => Color32::from_rgb(33, 150, 243),
-        };
-        ui.painter().rect_filled(fill, 2.0, color);
+pub(super) fn sort_arrow(sort: Option<(SortColumn, bool)>, column: Option<SortColumn>) -> &'static str {
+    match (sort, column) {
+        (Some((s, asc)), Some(c)) if s == c => {
+            if asc {
+                "  ↑"
+            } else {
+                "  ↓"
+            }
+        }
+        _ => "",
     }
-    let text = if item.total_size.is_none() && item.status != DownloadStatus::Completed {
-        "-".to_string()
-    } else {
-        format!("{:.1}%", frac * 100.0)
-    };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(9.0), Color32::from_rgb(30, 30, 30));
 }
 
 fn pick(ui: &mut Ui, action: &mut Option<(u64, TableAction)>, id: u64, enabled: bool, label: &str, act: TableAction) {
@@ -415,7 +435,13 @@ fn pick(ui: &mut Ui, action: &mut Option<(u64, TableAction)>, id: u64, enabled: 
     }
 }
 
-fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String, bool)], action: &mut Option<(u64, TableAction)>) {
+fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queues::QueueConfig], action: &mut Option<(u64, TableAction)>) {
+    theme::menu_style(ui);
+    let height = (ui.ctx().screen_rect().height() - 24.).max(60.);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| context_actions(ui, item, queues, action));
+}
+
+fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queues::QueueConfig], action: &mut Option<(u64, TableAction)>) {
     let id = item.id;
     let completed = item.status == DownloadStatus::Completed;
 
@@ -435,11 +461,12 @@ fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String, bool)]
     pick(ui, action, id, !completed, "Show download progress", TableAction::ShowProgress);
     pick(ui, action, id, true, "Properties...", TableAction::ShowProperties);
     // A finished file can go only into a synchronization queue, which checks it again.
-    let targets: Vec<&(u32, String, bool)> = queues.iter().filter(|(_, _, sync)| !completed || *sync).collect();
+    let targets: Vec<_> = queues.iter().filter(|q| !completed || q.repeat_enabled).collect();
     if !targets.is_empty() {
         ui.menu_button("Move to queue", |ui| {
             crate::gui::theme::menu_style(ui);
-            for (qid, name, _) in targets {
+            for q in targets {
+                let (qid, name) = (&q.id, &q.name);
                 let label = if item.queue == Some(*qid) { format!("• {}", name) } else { name.clone() };
                 pick(ui, action, id, true, &label, TableAction::MoveToQueue(*qid));
             }
@@ -450,4 +477,63 @@ fn context_menu(ui: &mut Ui, item: &DownloadItem, queues: &[(u32, String, bool)]
     }
     ui.separator();
     pick(ui, action, id, true, "Delete...", TableAction::Delete);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::state::{Category, DownloadKind};
+
+    fn video() -> DownloadItem {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "url": "https://cdn.example.org/clip?token=abc", "filename": "Seaside.MP4",
+            "save_path": "Seaside.MP4", "category": "Video", "downloaded_bytes": 0,
+            "status": "Connecting", "speed_bps": 0.0, "date_added": "", "resumable": true,
+            "connections": 4, "segments": [], "description": "Travel notes", "queue": 3,
+            "referer": "https://FILMS.example.org/watch?private=123"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn active_filter_includes_connecting_and_downloading_in_the_selected_group() {
+        let mut file = video();
+        let active = Some(DownloadStatus::Downloading);
+        for state in [DownloadStatus::Connecting, DownloadStatus::Downloading] {
+            file.status = state;
+            assert!(matches_download(&file, CategoryFilter::UnfinishedIn(Category::Video), active, "seaside"));
+            assert!(matches_download(&file, CategoryFilter::Queue(3), active, ""));
+            assert!(!matches_download(&file, CategoryFilter::Queue(4), active, ""));
+            assert!(!matches_download(&file, CategoryFilter::Finished, active, ""));
+        }
+        file.status = DownloadStatus::Paused;
+        assert!(!matches_download(&file, CategoryFilter::All, active, ""));
+        assert!(matches_download(&file, CategoryFilter::Category(Category::Video), Some(DownloadStatus::Paused), ""));
+    }
+
+    #[test]
+    fn completed_files_move_between_sidebar_groups_and_stay_searchable() {
+        let mut file = video();
+        file.status = DownloadStatus::Completed;
+        for query in ["seaside.mp4", "travel", "cdn.example", "films.example"] {
+            assert!(matches_download(&file, CategoryFilter::FinishedIn(Category::Video), None, query));
+        }
+        assert!(!matches_download(&file, CategoryFilter::Unfinished, None, ""));
+        assert!(!matches_download(&file, CategoryFilter::FinishedIn(Category::Music), None, ""));
+        assert!(!matches_download(&file, CategoryFilter::All, None, "missing"));
+        file.queue = None;
+        assert!(!matches_download(&file, CategoryFilter::Queue(3), None, ""));
+    }
+
+    #[test]
+    fn media_metadata_contains_only_the_format_and_source_host() {
+        let mut file = video();
+        assert_eq!(media_list::source(&file), "MP4  ·  films.example.org");
+        file.kind = DownloadKind::Hls;
+        file.referer = None;
+        assert_eq!(media_list::source(&file), "HLS  ·  cdn.example.org");
+        file.kind = DownloadKind::Torrent;
+        file.url = "magnet:?xt=urn:btih:example".into();
+        assert_eq!(media_list::source(&file), "BitTorrent");
+    }
 }

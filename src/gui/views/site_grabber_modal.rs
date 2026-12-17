@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, Context, RichText};
+use eframe::egui::{self, Context, RichText};
 
-use super::classic_ui::{button, check_group, group_box, list_view, name_combo, note, right_buttons};
+use super::dialog_ui::{button, check_group, group_box, list_view, name_combo, note, page_header, primary_button, right_buttons};
 use super::{dialog_window, fixed_width};
 use crate::core::http;
 use crate::core::site_grabber::{self, FoundFile, GrabProgress, GrabSettings, GrabTemplate};
@@ -208,9 +208,9 @@ pub fn render_site_grabber(app: &mut KlippoApp, ctx: &Context) {
     let mut explore = false;
     let mut download = false;
     let step_text = match app.site_grabber.step {
-        GrabStep::Start => "Step 1 of 3: the start page and the files to get",
-        GrabStep::Explore => "Step 2 of 3: how to explore the site",
-        GrabStep::Files => "Step 3 of 3: the files found",
+        GrabStep::Start => "1 of 3  ·  Choose a site and file types",
+        GrabStep::Explore => "2 of 3  ·  Set search limits",
+        GrabStep::Files => "3 of 3  ·  Select files to download",
     };
     dialog_window("Site Grabber", ctx, WIDTH)
         .id(egui::Id::new("site_grabber_dialog"))
@@ -220,7 +220,7 @@ pub fn render_site_grabber(app: &mut KlippoApp, ctx: &Context) {
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
             ui.set_max_width(WIDTH);
-            ui.label(step_text);
+            page_header(ui, crate::gui::icons::PageIcon::Web, step_text);
             ui.add_space(4.0);
             let g = &mut app.site_grabber;
             match g.step {
@@ -239,15 +239,15 @@ pub fn render_site_grabber(app: &mut KlippoApp, ctx: &Context) {
                     match g.step {
                         GrabStep::Start => {
                             let ready = url::Url::parse(g.start.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
-                            if button(ui, ready, "Next >").on_disabled_hover_text("Type the address of the start page (http:// or https://)").clicked() {
+                            if primary_button(ui, ready, "Next").on_disabled_hover_text("Enter the HTTP or HTTPS address of the start page").clicked() {
                                 g.step = GrabStep::Explore;
                             }
                         }
                         GrabStep::Explore => {
-                            if button(ui, true, "Explore").on_hover_text("Read the pages and find the files").clicked() {
+                            if primary_button(ui, true, "Explore").on_hover_text("Read the pages and find the files").clicked() {
                                 explore = true;
                             }
-                            if button(ui, true, "< Back").clicked() {
+                            if button(ui, true, "Back").clicked() {
                                 g.step = GrabStep::Start;
                             }
                         }
@@ -258,10 +258,10 @@ pub fn render_site_grabber(app: &mut KlippoApp, ctx: &Context) {
                                 }
                             } else {
                                 let any = g.chosen.iter().any(|c| *c);
-                                if button(ui, any, "Download").on_hover_text("Add the chosen files to the queue").clicked() {
+                                if primary_button(ui, any, "Download").on_hover_text("Add the chosen files to the queue").clicked() {
                                     download = true;
                                 }
-                                if button(ui, true, "< Back").clicked() {
+                                if button(ui, true, "Back").clicked() {
                                     g.step = GrabStep::Explore;
                                 }
                             }
@@ -305,26 +305,30 @@ fn start_page(g: &mut SiteGrabberDialog, ui: &mut egui::Ui) {
     });
     name_combo(&combo, "Project template", g.template.label());
     ui.add_space(4.0);
-    ui.label("Start page (the address of the web page to explore)");
-    fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut g.start).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
-    note(ui, "For example: https://www.example.com/gallery/");
+    let start = ui.label("Start page");
+    fixed_width(ui, f32::INFINITY, |ui| {
+        let hint = RichText::new("https://example.com/gallery/").color(crate::gui::theme::current(ui.ctx()).text_secondary);
+        ui.add(egui::TextEdit::singleline(&mut g.start).margin(crate::gui::theme::EDIT_MARGIN).hint_text(hint).desired_width(f32::INFINITY))
+    }).labelled_by(start.id);
     ui.add_space(4.0);
-    ui.label("File types to get");
-    let types = fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut g.types).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
+    let file_types = ui.label("File types");
+    let types = fixed_width(ui, f32::INFINITY, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut g.types).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+    }).labelled_by(file_types.id);
     if types.changed() {
         g.template = GrabTemplate::Custom;
     }
     note(ui, if g.template == GrabTemplate::AllFiles {
         "Every linked file that is not a web page, a style sheet or a script"
     } else {
-        "Separate the types with spaces; * matches any letters, for example MP*"
+        "Separate file types with spaces. Use a wildcard such as MP* to match several types."
     });
     ui.add_space(4.0);
-    ui.label("Save the files to");
+    let save_to = ui.label("Save to");
     ui.horizontal(|ui| {
         fixed_width(ui, ui.available_width() - 78.0, |ui| {
             ui.add(egui::TextEdit::singleline(&mut g.dir).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY))
-        });
+        }).labelled_by(save_to.id);
         if button(ui, true, "Browse").clicked() {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 g.dir = folder.to_string_lossy().to_string();
@@ -377,7 +381,7 @@ fn files_page(g: &mut SiteGrabberDialog, queues: &[(u32, String)], ui: &mut egui
         let current = progress.as_ref().and_then(|p| p.current.lock().ok().map(|c| c.clone())).unwrap_or_default();
         fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::Label::new(RichText::new(current).size(crate::gui::theme::LIST_FONT)).truncate()));
     } else if let Some(ref e) = g.error {
-        ui.label(RichText::new(e).color(Color32::from_rgb(220, 53, 69)));
+        ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
     } else if g.files.is_empty() {
         note(ui, "No files of these types were found. Go back to explore more levels or to change the types.");
     }

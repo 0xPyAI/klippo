@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Context};
 
-use super::classic_ui::{button, check_group, group_box, name_combo, note, right_buttons};
+use super::dialog_ui::{button, check_group, group_box, name_combo, note, right_buttons};
 use super::{dialog_window, fixed_width};
 use crate::core::http;
 use crate::gui::state::{is_hls_url, BatchMode, Category, DownloadKind, NewDownload, KlippoApp, StartMode};
@@ -24,15 +24,15 @@ pub fn render_batch_download_modal(app: &mut KlippoApp, ctx: &Context) {
     };
     let urls = app.batch.urls();
     let to_front = std::mem::take(&mut app.batch.to_front);
-    dialog_window(title, ctx, 426.0)
+    dialog_window(title, ctx, 498.0)
         .id(egui::Id::new("batch_dialog"))
         .open(&mut is_open)
         .resizable(false)
         .minimizable(app.batch.from_browser)
         .bring_to_front(to_front)
         .show(ctx, |ui| {
-            ui.set_width(426.0);
-            ui.set_max_width(426.0);
+            ui.set_width(498.0);
+            ui.set_max_width(498.0);
             if app.batch.choosing_queue {
                 queue_panel(app, ui, urls.len());
                 return;
@@ -93,7 +93,7 @@ fn pattern_page(app: &mut KlippoApp, ui: &mut egui::Ui, urls: &[String]) {
         ui.label("Address");
         fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut app.batch.pattern).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
     });
-    group_box(ui, "Replace asterisk to", |ui| {
+    group_box(ui, "Replace the asterisk with", |ui| {
         ui.horizontal(|ui| {
             ui.radio_value(&mut app.batch.letters, false, "Numbers");
             ui.add_space(60.0);
@@ -119,7 +119,7 @@ fn pattern_page(app: &mut KlippoApp, ui: &mut egui::Ui, urls: &[String]) {
     egui::Grid::new("batch_preview").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
         for (label, mut value) in [("First file:", shown(0)), ("Second file:", shown(1))] {
             ui.label(label);
-            fixed_width(ui, 330.0, |ui| ui.add_enabled(false, egui::TextEdit::singleline(&mut value).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
+            fixed_width(ui, 401.0, |ui| ui.add_enabled(false, egui::TextEdit::singleline(&mut value).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
             ui.end_row();
         }
         ui.label("   ...");
@@ -127,7 +127,7 @@ fn pattern_page(app: &mut KlippoApp, ui: &mut egui::Ui, urls: &[String]) {
         ui.end_row();
         ui.label("Last file:");
         let mut last = if urls.len() > 2 { urls.last().cloned().unwrap_or_default() } else { String::new() };
-        fixed_width(ui, 330.0, |ui| ui.add_enabled(false, egui::TextEdit::singleline(&mut last).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
+        fixed_width(ui, 401.0, |ui| ui.add_enabled(false, egui::TextEdit::singleline(&mut last).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
         ui.end_row();
     });
 }

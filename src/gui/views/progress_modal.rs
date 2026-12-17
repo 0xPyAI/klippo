@@ -1,8 +1,10 @@
-use eframe::egui::{self, Color32, Context, Sense, Stroke, Vec2};
+use eframe::egui::{self, Context, Sense, Stroke, Vec2};
 
+use super::controls::{progress_track, status_color};
+use super::dialog_ui::{button, list_view, note, primary_button, right_buttons, tab_page, tabs};
 use super::dialog_window_offset;
-use super::classic_ui::{button, list_view, note, right_buttons, tab_page, tab_rows};
 use crate::gui::state::{format_bytes, DownloadKind, DownloadStatus, KlippoApp};
+use crate::gui::{icons, theme};
 
 enum ProgressAction {
     Pause(u64),
@@ -25,20 +27,16 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
             continue;
         };
         let frac = item.progress_fraction();
-        let title = if item.total_size.is_some() {
-            format!("{:.0}% {}", frac * 100.0, item.filename)
-        } else {
-            item.filename.clone()
-        };
+        let title = if item.total_size.is_some() { format!("{:.0}% {}", frac * 100.0, item.filename) } else { item.filename.clone() };
 
         let mut is_open = true;
         let limit_key = egui::Id::new(("progress_limit", id));
-        // "<< Hide details" folds the limiter and the connection list away.
+        // "Hide details" folds the connection list away.
         let details_key = egui::Id::new(("progress_details", id));
         let mut details: bool = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(details_key, || true));
-        let mut limit_kbps: u64 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(limit_key, || {
-            if item.speed_limit_kbps > 0 { item.speed_limit_kbps } else { 512 }
-        }));
+        let mut limit_kbps: u64 = ctx.data_mut(|d| {
+            *d.get_temp_mut_or_insert_with(limit_key, || if item.speed_limit_kbps > 0 { item.speed_limit_kbps } else { 512 })
+        });
         let mut limit_on = item.speed_limit_kbps > 0;
         let server = crate::gui::state::server_of(&item.url);
         let mut remember = server.as_ref().is_some_and(|s| app.settings.server_speed_limits.contains_key(s));
@@ -46,49 +44,60 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
         let tab_key = egui::Id::new(("progress_tab", id));
         let mut tab: u8 = ctx.data(|d| d.get_temp(tab_key)).unwrap_or(0);
         let mut show_complete = app.settings.show_complete_window;
-        dialog_window_offset(title, ctx, index, 478.0)
+        dialog_window_offset(title, ctx, index, 504.0)
             // The title changes every frame; a fixed id keeps position and size.
             .id(egui::Id::new(("progress_window", id)))
             .open(&mut is_open)
             .resizable(false)
-            .default_width(478.0)
+            .default_width(504.0)
             .minimizable(true)
             .bring_to_front(app.progress_front == Some(id))
             .show(ctx, |ui| {
-                ui.set_width(478.0);
-                tab_rows(ui, &[&[(0u8, "Download status"), (1u8, "Speed Limiter"), (2u8, "Options on completion")]], &mut tab);
-                tab_page(ui, 140.0, |ui| match tab {
+                ui.set_width(504.);
+                let look = theme::current(ui.ctx());
+                let color = status_color(&look, item.status);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
+                    icons::file_tile(ui.painter(), r, item.category, &look);
+                    ui.add_space(5.);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&item.filename).font(theme::semibold(16.))).truncate())
+                            .on_hover_text(&item.filename);
+                        ui.add(egui::Label::new(egui::RichText::new(&item.url).color(look.text_secondary)).truncate())
+                            .on_hover_text(&item.url);
+                    });
+                });
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(item.status.display_text()).font(theme::semibold(13.)).color(color));
+                    right_buttons(ui, |ui| {
+                        if item.total_size.is_some_and(|size| size > 0) {
+                            ui.label(egui::RichText::new(format!("{:.1}%", frac * 100.)).font(theme::semibold(14.)).color(color));
+                        }
+                        let bytes = format_bytes(item.downloaded_bytes);
+                        let total = if item.total_size.is_some() { format!("{bytes} of {}", item.size_string()) } else { bytes };
+                        ui.label(egui::RichText::new(total).color(look.text_secondary));
+                    });
+                });
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.), Sense::hover());
+                progress_track(ui.painter(), bar, frac, color, look.progress_bg);
+                if let Some(error) = item.error_message.as_deref().filter(|_| item.status == DownloadStatus::Failed) {
+                    ui.colored_label(look.danger, error);
+                }
+                ui.add_space(10.);
+                tabs(ui, &[(0u8, "Download status"), (1u8, "Speed limiter"), (2u8, "On completion")], &mut tab);
+                tab_page(ui, 54.0, |ui| match tab {
                     0 => {
-                        ui.add(egui::Label::new(&item.url).truncate()).on_hover_text(&item.url);
-                        ui.add_space(4.0);
-                        egui::Grid::new(("idm_dl_info_grid", id)).num_columns(2).spacing([24.0, 2.0]).show(ui, |ui| {
-                            let status_text = match (item.status, &item.error_message) {
-                                (DownloadStatus::Failed, Some(e)) => format!("Error: {}", e),
-                                (DownloadStatus::Downloading, _) => "Receiving data...".to_string(),
-                                (s, _) => s.display_text().to_string(),
-                            };
-                            ui.label("Status");
-                            ui.add(egui::Label::new(status_text).truncate());
-                            ui.end_row();
-                            ui.label("File size");
-                            ui.label(item.size_string());
-                            ui.end_row();
-                            ui.label("Downloaded");
-                            if item.total_size.is_some() {
-                                ui.label(format!("{} ( {:.2} % )", format_bytes(item.downloaded_bytes), frac * 100.0));
-                            } else {
-                                ui.label(format_bytes(item.downloaded_bytes));
+                        ui.columns(3, |columns| {
+                            for (column, (label, value)) in columns.iter_mut().zip([
+                                ("Download speed", item.speed_string()),
+                                ("Time left", item.eta_string()),
+                                ("Can resume", if item.resumable || item.kind != DownloadKind::Http { "Yes".into() } else { "No".into() }),
+                            ]) {
+                                note(column, label);
+                                let value = if value.is_empty() { "—".to_owned() } else { value };
+                                column.label(egui::RichText::new(value).font(theme::semibold(15.)));
                             }
-                            ui.end_row();
-                            ui.label("Transfer rate");
-                            ui.label(item.speed_string());
-                            ui.end_row();
-                            ui.label("Time left");
-                            ui.label(item.eta_string());
-                            ui.end_row();
-                            ui.label("Resume capability");
-                            ui.label(if item.resumable || item.kind != DownloadKind::Http { "Yes" } else { "No" });
-                            ui.end_row();
                         });
                     }
                     1 => {
@@ -99,14 +108,20 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
                                 ui.label("Maximum download speed");
-                                changed = ui.add_enabled(limit_on, egui::DragValue::new(&mut limit_kbps).speed(10).range(1..=1_000_000)).changed();
+                                changed = ui
+                                    .add_enabled(limit_on, egui::DragValue::new(&mut limit_kbps).speed(10).range(1..=1_000_000))
+                                    .changed();
                                 ui.label("KBytes/sec");
                             });
                             if toggled || (changed && limit_on) {
                                 actions.push(ProgressAction::SetLimit(id, if limit_on { limit_kbps } else { 0 }));
                             }
                             let tip = format!("New downloads from {} get this limit", server.as_deref().unwrap_or("this server"));
-                            if ui.add_enabled(limit_on && server.is_some(), egui::Checkbox::new(&mut remember, "Remember the speed limit for this server"))
+                            if ui
+                                .add_enabled(
+                                    limit_on && server.is_some(),
+                                    egui::Checkbox::new(&mut remember, "Remember the speed limit for this server"),
+                                )
                                 .on_hover_text(tip)
                                 .on_disabled_hover_text("Turn on the speed limiter first")
                                 .changed()
@@ -127,36 +142,24 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 });
                 ui.add_space(6.0);
 
-                // Windows' progress bar.
-                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-                let look = crate::gui::theme::current(ui.ctx());
-                ui.painter().rect_filled(bar_rect, 0.0, look.progress_bg);
-                ui.painter().rect_stroke(bar_rect, 0.0, Stroke::new(1.0_f32, look.border_color));
-                if frac > 0.0 {
-                    let fill_rect = egui::Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, bar_rect.height()));
-                    let fill_color = match item.status {
-                        DownloadStatus::Paused | DownloadStatus::Cancelled => Color32::from_rgb(218, 203, 38),
-                        DownloadStatus::Failed => Color32::from_rgb(218, 38, 38),
-                        _ => look.progress_fill,
-                    };
-                    ui.painter().rect_filled(fill_rect.shrink(1.0), 0.0, fill_color);
-                }
-                ui.add_space(6.0);
-
+                ui.separator();
                 ui.horizontal(|ui| {
-                    let label = if details { "<< Hide details" } else { "Show details >>" };
+                    let label = if details { "Hide details" } else { "Show details" };
                     if button(ui, true, label).clicked() {
                         details = !details;
                     }
                     right_buttons(ui, |ui| {
-                        if button(ui, item.status != DownloadStatus::Completed, "Cancel").on_hover_text("Stop the download (it can be resumed later)").clicked() {
+                        if button(ui, item.status != DownloadStatus::Completed, "Cancel")
+                            .on_hover_text("Stop the download (it can be resumed later)")
+                            .clicked()
+                        {
                             actions.push(ProgressAction::Cancel(id));
                         }
                         if item.status.is_active() {
-                            if button(ui, true, "Pause").clicked() {
+                            if primary_button(ui, true, "Pause").clicked() {
                                 actions.push(ProgressAction::Pause(id));
                             }
-                        } else if button(ui, item.status.can_start(), "Resume").clicked() {
+                        } else if primary_button(ui, item.status.can_start(), "Resume").clicked() {
                             actions.push(ProgressAction::Resume(id));
                         }
                     });
@@ -164,26 +167,42 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
 
                 if details {
                     ui.add_space(6.0);
-                    ui.label("Start positions and download progress by connections");
-                    if item.kind == DownloadKind::Http {
+                    if item.kind == DownloadKind::Http && item.segments.is_empty() {
+                        note(ui, "Connection details will appear when the download starts.");
+                    } else if item.kind == DownloadKind::Http {
+                        ui.label(egui::RichText::new("Connections").font(theme::semibold(13.)));
                         segment_map(ui, item);
                         ui.add_space(3.0);
-                        let segments = item.segments.clone();
+                        let segments = &item.segments;
                         let mut sel = None;
-                        list_view(ui, "segments", &[("N.", 40.0), ("Downloaded", 120.0), ("Info", 200.0)], segments.len(), 126.0, &mut sel, |ui, row, col| {
-                            let seg = &segments[row];
-                            match col {
-                                0 => ui.label((row + 1).to_string()),
-                                1 => ui.label(format_bytes(seg.downloaded_bytes())),
-                                _ => ui.label(if seg.is_completed {
-                                    "Complete"
-                                } else if seg.is_active {
-                                    "Receiving data..."
-                                } else {
-                                    "Connecting..."
-                                }),
-                            };
-                        });
+                        list_view(
+                            ui,
+                            "segments",
+                            &[("No.", 45.0), ("Downloaded", 120.0), ("Status", 200.0)],
+                            segments.len(),
+                            151.0,
+                            &mut sel,
+                            |ui, row, col| {
+                                let seg = &segments[row];
+                                match col {
+                                    0 => ui.label((row + 1).to_string()),
+                                    1 => ui.label(format_bytes(seg.downloaded_bytes())),
+                                    _ => ui.label(if seg.is_completed {
+                                        "Complete"
+                                    } else if !item.status.is_active() {
+                                        item.status.display_text()
+                                    } else if seg.is_active {
+                                        "Receiving data..."
+                                    } else {
+                                        "Connecting..."
+                                    }),
+                                };
+                            },
+                        );
+                    } else if item.kind == DownloadKind::Torrent {
+                        note(ui, "BitTorrent downloads pieces from available peers.");
+                    } else if item.kind == DownloadKind::Ftp {
+                        note(ui, "FTP downloads use a single connection.");
                     } else if item.kind == DownloadKind::Youtube {
                         note(ui, "YouTube: the video and audio streams are downloaded together and joined into one file at the end.");
                     } else {
@@ -225,7 +244,8 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
 /// A thin bar that shows every connection's range and progress at once.
 fn segment_map(ui: &mut egui::Ui, item: &crate::gui::state::DownloadItem) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(215, 220, 228));
+    let look = theme::current(ui.ctx());
+    ui.painter().rect_filled(rect, 3., look.progress_bg);
     let Some(total) = item.total_size.filter(|t| *t > 0) else { return };
     let scale = rect.width() / total as f32;
     for seg in &item.segments {
@@ -235,11 +255,8 @@ fn segment_map(ui: &mut egui::Ui, item: &crate::gui::state::DownloadItem) {
         let x0 = rect.left() + seg.start as f32 * scale;
         let done = seg.downloaded_bytes() as f32 * scale;
         let fill = egui::Rect::from_min_size(egui::pos2(x0, rect.top()), Vec2::new(done.max(0.0), rect.height()));
-        let color = if seg.is_completed { Color32::from_rgb(46, 175, 80) } else { Color32::from_rgb(33, 150, 243) };
-        ui.painter().rect_filled(fill, 0.0, color);
-        ui.painter().line_segment(
-            [egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())],
-            Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 90)),
-        );
+        let color = if seg.is_completed { look.success } else { status_color(&look, item.status) };
+        ui.painter().rect_filled(fill.intersect(rect), 2.0, color);
+        ui.painter().line_segment([egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())], Stroke::new(1.0_f32, look.list_bg));
     }
 }

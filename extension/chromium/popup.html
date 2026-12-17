@@ -4,43 +4,128 @@
 <meta charset="utf-8">
 <title>Klippo</title>
 <style>
-  :root { color-scheme: light dark; --fg: #1d2733; --muted: #5d6b7c; --line: #dfe5ec; --bg: #ffffff; --row: #f4f7fb; --accent: #2e7d32; --err: #b3261e; }
-  @media (prefers-color-scheme: dark) {
-    :root { --fg: #e6ebf1; --muted: #9aa7b6; --line: #333c47; --bg: #1c2128; --row: #252c35; --accent: #57b85c; --err: #f2867d; }
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f7fc; --surface: #fff; --fg: #19233c; --muted: #576783; --line: #e2e8f3;
+    --accent: #2858ed; --hover: #1947ce; --focus: #365fe9; --blue: #2457e7; --tint: #e5edff;
+    --video: #6a43e5; --lavender: #f1ebff; --music: #bf2475; --pink: #ffebf5;
+    --ok: #007251; --mint: #e2f3ed; --err: #b32338; --rose: #ffebef; --track: #8795ad;
   }
-  body { margin: 0; width: 360px; font: 13px "Segoe UI", system-ui, sans-serif; color: var(--fg); background: var(--bg); }
-  header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-  header img { width: 20px; height: 20px; }
-  header strong { font-size: 14px; flex: 1; }
-  #host { font-size: 11px; color: var(--muted); }
-  #host.ok { color: var(--accent); }
-  #host.err { color: var(--err); }
-  label.switch { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
-  h2 { margin: 10px 12px 6px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-  ul { list-style: none; margin: 0; padding: 0 8px 8px; max-height: 340px; overflow: auto; }
-  li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin-bottom: 4px; border-radius: 4px; background: var(--row); }
-  li .text { flex: 1; min-width: 0; }
-  li .main { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  li .sub { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  li .note { display: block; font-size: 11px; color: var(--err); }
-  button { font: inherit; padding: 3px 10px; border-radius: 4px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
-  button:disabled { opacity: .5; cursor: default; }
-  .empty, .hint { margin: 0 12px 10px; color: var(--muted); font-size: 12px; }
-  .hint code { font-size: 11px; }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101521; --surface: #191f2d; --fg: #edf2fc; --muted: #adbcd2; --line: #30394c;
+      --accent: #315fdf; --hover: #234fc6; --focus: #9bb7ff; --blue: #a1baff; --tint: #23355b;
+      --video: #c0a8ff; --lavender: #332e50; --music: #ff9ed1; --pink: #44283f;
+      --ok: #67e4ba; --mint: #183931; --err: #ff97aa; --rose: #472432; --track: #61718b;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; width: 404px; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+  h1, h2, p, ul { margin: 0; }
+  svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  header { display: flex; gap: 10px; align-items: center; padding: 17px 18px; background: var(--surface); border-bottom: 1px solid var(--line); }
+  header img { width: 38px; height: 38px; }
+  h1 { font-size: 20px; letter-spacing: -.5px; line-height: 1.15; }
+  .sub, small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+  #host { display: flex; align-items: center; gap: 6px; margin-left: auto; padding: 5px 10px; background: var(--bg); border-radius: 20px; color: var(--muted); font-size: 12px; font-weight: 600; }
+  #host::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
+  #host.ok { background: var(--mint); color: var(--ok); }
+  #host.err, .hint { background: var(--rose); color: var(--err); }
+  main { padding: 14px; }
+  .card { border-radius: 13px; background: var(--surface); border: 1px solid var(--line); }
+  .switch, li { display: flex; align-items: center; gap: 11px; padding: 13px 12px; }
+  .switch { cursor: pointer; }
+  .switch + .switch, li + li { border-top: 1px solid var(--line); }
+  .tile { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; color: var(--blue); background: var(--tint); }
+  input { appearance: none; flex: none; margin: 0 0 0 auto; background: var(--track); width: 37px; height: 22px; border: 0; border-radius: 15px; cursor: pointer; }
+  input::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: white; margin: 3px; }
+  input:checked { background: var(--accent); }
+  input:checked::before { transform: translateX(15px); }
+  input:disabled { opacity: .55; cursor: wait; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  h2 { display: flex; align-items: center; gap: 8px; margin: 17px 2px 9px; font-size: 15px; letter-spacing: -.2px; }
+  #count { color: var(--blue); background: var(--tint); border-radius: 12px; padding: 2px 8px; font-size: 12px; }
+  ul { list-style: none; padding: 0; max-height: 300px; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
+  li { gap: 10px; padding-block: 10px; }
+  .hint:not([hidden]) ~ #media ul { max-height: 212px; }
+  li .tile { background: var(--lavender); color: var(--video); }
+  li.audio .tile { background: var(--pink); color: var(--music); }
+  li.audio .video-icon, li:not(.audio) .audio-icon { display: none; }
+  .text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  strong, b { font-weight: 600; }
+  .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .note, .error { display: block; font-size: 12px; margin-top: 4px; }
+  .note { color: var(--muted); }
+  .error { color: var(--err); }
+  button { display: flex; align-items: center; justify-content: center; gap: 5px; flex: none; border: 0; border-radius: 8px; padding: 8px 10px; background: var(--accent); color: white; font: 600 12px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  button svg { width: 15px; height: 15px; stroke-width: 2; }
+  button:hover { background: var(--hover); }
+  button:disabled { cursor: default; background: var(--bg); color: var(--muted); }
+  button:disabled svg { display: none; }
+  .empty { text-align: center; padding: 21px 28px; }
+  .empty .tile { margin: 0 auto 8px; }
+  .hint { margin-top: 12px; font-size: 12px; border-radius: 9px; padding: 10px 12px; }
+  @media (prefers-reduced-motion: no-preference) {
+    input, button { transition: background-color .15s ease; }
+    input::before { transition: transform .15s ease; }
+  }
+  @media (forced-colors: active) {
+    input { appearance: auto; }
+    input::before { display: none; }
+    button { border: 1px solid ButtonText; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <img src="icons/icon32.png" alt="">
-  <strong>Klippo</strong>
-  <span id="host">Connecting…</span>
+  <img src="icons/icon48.png" alt="">
+  <div><h1>Klippo</h1><small>Video download helper</small></div>
+  <span id="host" role="status">Connecting…</span>
 </header>
-<label class="switch"><input type="checkbox" id="enabled"> Capture downloads from this browser</label>
-<label class="switch"><input type="checkbox" id="showMedia"> Show video and audio found on this page</label>
-<h2 id="mediaHead" hidden>Video and audio on this page</h2>
-<ul id="list" hidden></ul>
-<p class="empty" id="empty" hidden>No video or audio found yet. Start playing the video, then open this list again.</p>
-<p class="hint" id="hint" hidden>Klippo is not reachable. Run <code>klippo.exe install-host</code>, then reload this extension.</p>
+<main>
+  <section class="card" aria-label="Browser settings">
+    <label class="switch">
+      <span class="tile"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg></span>
+      <span><strong>Capture downloads</strong><small>Send browser downloads to Klippo</small></span>
+      <input type="checkbox" role="switch" id="enabled" disabled>
+    </label>
+    <label class="switch">
+      <span class="tile"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m10 9 5 3-5 3z"/></svg></span>
+      <span><strong>Show media</strong><small>List video and audio from this page</small></span>
+      <input type="checkbox" role="switch" id="showMedia" aria-controls="media" disabled>
+    </label>
+  </section>
+  <p class="hint" id="hint" hidden>Klippo is offline. Run <code>klippo.exe install-host</code>, then reload the extension.</p>
+  <p class="hint" id="error" role="alert" hidden></p>
+  <section id="media" aria-labelledby="mediaHead" hidden>
+    <h2 id="mediaHead">Media on this page <span id="count" aria-live="polite">0</span></h2>
+    <ul id="list" class="card" hidden></ul>
+    <div class="card empty" id="empty" hidden>
+      <span class="tile"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/></svg></span>
+      <strong>No media found yet</strong>
+      <small>Start playing a video or audio file on this page. Available downloads will appear here.</small>
+    </div>
+  </section>
+</main>
+<template id="stream">
+  <li>
+    <span class="tile">
+      <svg class="video-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path fill="currentColor" stroke="none" d="m10 8 6 4-6 4z"/></svg>
+      <svg class="audio-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 17V6l11-2v11M9 10l11-2"/><ellipse cx="6" cy="17" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></svg>
+    </span>
+    <span class="text">
+      <strong></strong>
+      <span class="sub"></span>
+      <span class="note" hidden></span>
+      <span class="error" role="alert" hidden></span>
+    </span>
+    <button type="button">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+      <span>Download</span>
+    </button>
+  </li>
+</template>
 <script src="popup.js"></script>
 </body>
 </html>

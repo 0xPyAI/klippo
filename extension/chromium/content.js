@@ -1,6 +1,4 @@
-// Klippo "Download this video" button over playing videos, like a classic download manager's video
-// panel. background.js finds the streams the page loads and sends the list;
-// this script only draws the button and the stream menu.
+// The video panel and stream picker. background.js supplies the available streams.
 (() => {
   if (window.__klippoPanel) return;
   window.__klippoPanel = true;
@@ -45,35 +43,48 @@
 
   const CSS = `
     :host { all: initial; }
-    .wrap { position: relative; font: 12px "Segoe UI", system-ui, sans-serif; color: #12376b; }
-    .bar { display: flex; align-items: stretch; border: 1px solid #7a9cc6; border-radius: 3px; overflow: hidden;
-           background: linear-gradient(#ffffff, #e3ebf6); box-shadow: 0 2px 6px rgba(0,0,0,.35); }
-    button { all: unset; cursor: pointer; display: flex; align-items: center; gap: 6px; padding: 4px 8px; white-space: nowrap; }
-    button:hover { background: rgba(122,156,198,.25); }
-    .main { font-weight: 600; }
-    .close { border-left: 1px solid #b7c9e0; padding: 4px 7px; font-size: 13px; color: #44597a; }
-    .arrow { font-size: 10px; }
-    .ok { color: #1f7a33; }
-    .err { color: #b3261e; }
-    /* Mini mode: the logo only. */
-    .mini .main { padding: 3px 4px; gap: 3px; }
-    .mini .close { display: none; }
-    /* The list looks like a Windows pop-up menu. */
-    .menu { position: absolute; right: 0; top: calc(100% + 2px); min-width: 250px; max-width: 440px; max-height: 360px;
-            overflow: auto; padding: 3px 0; background: #f9f9f9; color: #000; border: 1px solid #c9c9c9;
-            box-shadow: 2px 3px 8px rgba(0,0,0,.3); font: 12px "Segoe UI", system-ui, sans-serif; }
-    .menu[hidden] { display: none; }
-    .row { display: block; width: 100%; box-sizing: border-box; padding: 4px 24px 4px 28px; line-height: 16px; }
-    .row:hover { background: #cce8ff; }
-    .row .note { display: block; color: #8a5a00; font-size: 11px; white-space: normal; }
-    .row[aria-disabled="true"] { cursor: default; color: #8c8c8c; }
-    .row[aria-disabled="true"]:hover { background: none; }
-    @media (prefers-color-scheme: dark) {
-      .menu { background: #2b2b2b; color: #fff; border-color: #454545; }
-      .row:hover { background: #414141; }
-      .row[aria-disabled="true"] { color: #8c8c8c; }
-      .row .note { color: #e0b060; }
+    .wrap {
+      --bg: #fff; --fg: #19233c; --muted: #576783; --stroke: #dce4f1; --accent: #2457e7;
+      --hover: #edf2ff; --ok: #007251; --err: #b32338;
+      position: relative; font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
+      color: var(--fg); direction: ltr; text-align: left;
     }
+    @media (prefers-color-scheme: dark) {
+      .wrap {
+        --bg: #191f2d; --fg: #edf2fc; --muted: #adbcd2; --stroke: #364056; --accent: #a1baff;
+        --hover: #243352; --ok: #67e4ba; --err: #ff97aa;
+      }
+    }
+    .bar, .menu {
+      background: var(--bg); border: 1px solid var(--stroke); border-radius: 11px;
+      box-shadow: 0 2px 5px #0919351c, 0 6px 24px #09193529; box-sizing: border-box;
+    }
+    .bar { display: flex; width: max-content; max-width: min(360px, 100vw - 12px); overflow: hidden; }
+    button { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 8px; }
+    button:hover { background: var(--hover); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: 9px; }
+    .main { font-weight: 600; padding: 7px 12px 7px 9px; overflow-wrap: anywhere; min-width: 0; }
+    .main svg { flex: none; }
+    .close { border-left: 1px solid var(--stroke); padding: 0 10px; font-size: 18px; color: var(--muted); }
+    .arrow { width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.6px 1.6px 0;
+             transform: rotate(45deg); margin: -3px 2px 0 3px; flex: none; }
+    .main[aria-expanded=true] .arrow { transform: rotate(225deg); margin-top: 3px; }
+    .ok { color: var(--ok); }
+    .err { color: var(--err); }
+    .mini .main { padding: 6px; gap: 4px; }
+    .mini .close { display: none; }
+    .menu {
+      position: absolute; top: calc(100% + 6px); width: min(342px, 100vw - 16px); overflow: auto;
+      padding: 5px; scrollbar-width: thin; overscroll-behavior: contain;
+    }
+    .menu.above { top: auto; bottom: calc(100% + 6px); }
+    .heading { padding: 6px 10px 9px; margin-bottom: 3px; border-bottom: 1px solid var(--stroke);
+               font-weight: 600; font-size: 12px; color: var(--muted); }
+    .row { width: 100%; text-align: left; justify-content: space-between; padding: 10px; border-radius: 7px; font-weight: 600; }
+    .row span { overflow-wrap: anywhere; }
+    .row svg { flex: none; color: var(--accent); }
+    .row .note { display: block; color: var(--muted); font-size: 12px; font-weight: 400; margin-top: 3px; }
+    .row:disabled { cursor: default; color: var(--muted); background: transparent; }
   `;
 
   function el(tag, cls, text) {
@@ -98,15 +109,22 @@
     ["727,338 990,501 727,664", "#1684fd"],
   ];
 
+  function node(tag, attrs) {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    return n;
+  }
+
+  function downloadIcon() {
+    const svg = node("svg", { width: "18", height: "18", viewBox: "0 0 24 24", "aria-hidden": "true" });
+    svg.append(node("path", { d: "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5", fill: "none", stroke: "currentColor",
+      "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    return svg;
+  }
+
   function logoIcon() {
-    const ns = "http://www.w3.org/2000/svg";
-    const node = (tag, attrs) => {
-      const n = document.createElementNS(ns, tag);
-      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-      return n;
-    };
     // The white tile (1316 units) with its thin rim; the glyph takes 76 % of it.
-    const svg = node("svg", { width: "16", height: "16", viewBox: "0 0 1316 1316" });
+    const svg = node("svg", { width: "22", height: "22", viewBox: "0 0 1316 1316", "aria-hidden": "true" });
     svg.append(node("rect", { x: "30", y: "30", width: "1256", height: "1256", rx: "246", fill: "#fafbfd", stroke: "#bec2c9", "stroke-width": "60" }));
     const glyph = node("g", { transform: "translate(158 158)", "stroke-width": "14", "stroke-linejoin": "round" });
     // The thin line in each shape's own colour closes the seams between the shapes.
@@ -137,12 +155,17 @@
   const bar = el("div", "bar");
   const main = el("button", "main");
   const label = el("span", "", "Download this video");
-  const arrow = el("span", "arrow", "▼");
+  label.setAttribute("aria-live", "polite");
+  const arrow = el("span", "arrow");
   main.append(logoIcon(), label, arrow);
   const close = el("button", "close", "×");
   close.title = "Hide for this video";
+  close.setAttribute("aria-label", close.title);
   bar.append(main, close);
   const menu = el("div", "menu");
+  menu.id = "streams";
+  menu.setAttribute("role", "group");
+  menu.setAttribute("aria-label", "Available downloads");
   menu.hidden = true;
   wrap.append(bar, menu);
   root.append(wrap);
@@ -291,17 +314,25 @@
     if (panelCfg && siteMatches(panelCfg.exceptions)) return false;
     if (!target || !target.isConnected || dismissed.has(target) || !choices().length) return false;
     if (!bigEnough(target.getBoundingClientRect())) return false;
-    return overPanel || menuOpen || now < shownUntil || now < statusUntil || now - lastHover < LINGER_MS;
+    const usingKeyboard = root.activeElement?.matches(":focus-visible");
+    return overPanel || menuOpen || usingKeyboard || now < shownUntil || now < statusUntil || now - lastHover < LINGER_MS;
   }
 
   function place() {
     const r = target.getBoundingClientRect();
     const w = bar.offsetWidth;
     const h = bar.offsetHeight;
-    let top = r.top - h - 4; // The panel sits above the video's top right corner
-    if (top < 2) top = r.top + 6;
-    const left = Math.max(2, Math.min(r.right - w - 6, innerWidth - w - 2));
+    // Keep both the button and the stream list reachable near viewport edges.
+    const top = Math.max(6, Math.min(r.top >= h + 12 ? r.top - h - 6 : r.top + 6, innerHeight - h - 6));
+    const left = Math.max(6, Math.min(r.right - w - 6, innerWidth - w - 6));
     host.style.setProperty("transform", `translate(${Math.round(left)}px, ${Math.round(top)}px)`, "important");
+    if (menuOpen) {
+      const below = innerHeight - top - h;
+      const above = below < 374 && top > below;
+      menu.classList.toggle("above", above);
+      menu.style.maxHeight = Math.max(44, Math.min(360, (above ? top : below) - 14)) + "px";
+      menu.style.right = Math.min(0, left + w - menu.offsetWidth - 8) + "px";
+    }
   }
 
   function tick() {
@@ -344,11 +375,21 @@
 
   function render() {
     const list = choices();
-    arrow.style.display = list.length > 1 ? "" : "none";
+    const hasMenu = list.length > 1 || !!list[0]?.disabled;
+    arrow.style.display = hasMenu ? "" : "none";
+    if (hasMenu) {
+      main.setAttribute("aria-controls", menu.id);
+      main.setAttribute("aria-expanded", String(menuOpen));
+    } else {
+      closeMenu();
+      main.removeAttribute("aria-controls");
+      main.removeAttribute("aria-expanded");
+    }
     if (Date.now() >= statusUntil) {
       label.className = "";
       label.textContent = target && target.tagName === "AUDIO" ? "Download this audio" : "Download this video";
       main.title = list.length === 1 ? list[0].text : `${list.length} streams found`;
+      main.setAttribute("aria-label", hasMenu ? "Choose a download with Klippo" : label.textContent);
     }
     // Mini mode shows the text only for a status ("Sent to Klippo").
     label.style.display = panelCfg && panelCfg.mini && Date.now() >= statusUntil ? "none" : "";
@@ -356,37 +397,49 @@
   }
 
   function fillMenu() {
-    menu.replaceChildren();
-    menu.title = "Download with Klippo";
+    const focusedKey = root.activeElement?.streamKey;
+    menu.replaceChildren(el("div", "heading", "Choose a download"));
     for (const item of choices()) {
-      const row = el("button", "row", item.text);
+      const row = el("button", "row");
+      row.streamKey = item.key;
+      const description = el("span", "", item.text);
+      row.append(description);
       row.title = item.url;
+      if (item.note) description.append(el("span", "note", item.note));
       if (item.disabled) {
-        row.setAttribute("aria-disabled", "true");
-        if (item.note) row.append(el("span", "note", item.note));
+        row.disabled = true;
       } else {
+        row.append(downloadIcon());
         row.addEventListener("click", () => {
           closeMenu();
+          main.focus({ preventScroll: true });
           download(item);
         });
       }
       menu.append(row);
+      if (focusedKey === item.key && !row.disabled) row.focus({ preventScroll: true });
     }
   }
 
   function openMenu() {
     menuOpen = true;
+    main.setAttribute("aria-expanded", "true");
     fillMenu();
     menu.hidden = false;
+    place();
   }
 
   function closeMenu() {
+    if (!menuOpen) return;
     menuOpen = false;
+    main.setAttribute("aria-expanded", "false");
     menu.hidden = true;
   }
 
   function showStatus(text, cls, ms) {
+    label.style.display = "";
     label.textContent = text;
+    main.title = text;
     label.className = cls;
     statusUntil = Date.now() + ms;
     setTimeout(() => {
@@ -482,11 +535,17 @@
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Escape" && menuOpen) closeMenu();
+      if (e.key === "Escape" && menuOpen) {
+        closeMenu();
+        if (e.composedPath().includes(host)) main.focus({ preventScroll: true });
+      }
     },
     true
   );
   document.addEventListener("mousedown", (e) => {
+    if (menuOpen && !e.composedPath().includes(host)) closeMenu();
+  }, true);
+  document.addEventListener("focusin", (e) => {
     if (menuOpen && !e.composedPath().includes(host)) closeMenu();
   }, true);
 
@@ -521,6 +580,8 @@
   linksMain.append(logoIcon(), linksLabel);
   const linksClose = el("button", "close", "×");
   linksClose.title = "Hide";
+  linksClose.setAttribute("aria-label", "Hide selected links");
+  linksLabel.setAttribute("aria-live", "polite");
   linksBar.append(linksMain, linksClose);
   linksWrap.append(linksBar);
   linksRoot.append(linksWrap);
@@ -575,6 +636,7 @@
       linksLabel.textContent = n === 1 ? "Download link with Klippo" : `Download ${n} links with Klippo`;
     }
     linksMain.title = selectedLinks.slice(0, 10).join("\n") + (n > 10 ? `\n… ${n - 10} more` : "");
+    linksMain.setAttribute("aria-label", linksLabel.textContent);
     linksLabel.style.display = panelCfg && panelCfg.links_mini && Date.now() >= linksStatusUntil ? "none" : "";
     const fs = document.fullscreenElement;
     const parent = fs && fs.tagName !== "VIDEO" ? fs : document.documentElement;

@@ -1,8 +1,8 @@
 //! "Refresh download address" dialog (the list's context menu).
 
-use eframe::egui::{self, Color32, Context, RichText};
+use eframe::egui::{self, Context, RichText};
 
-use super::classic_ui::{button, right_buttons};
+use super::dialog_ui::{button, note, page_header, primary_button, right_buttons};
 use super::dialog_window;
 use crate::gui::refresh::NewAddress;
 use crate::gui::state::KlippoApp;
@@ -27,30 +27,31 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
         .resizable(false)
         .show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.label(RichText::new(&item.filename).strong());
-            ui.label(RichText::new(format!("Old address: {}", item.url)).size(11.0)).on_hover_text(&item.url);
+            page_header(ui, crate::gui::icons::PageIcon::Web, "Refresh download link");
+            let look = crate::gui::theme::current(ctx);
+            ui.add(egui::Label::new(RichText::new(&item.filename).font(crate::gui::theme::semibold(14.))).truncate()).on_hover_text(&item.filename);
+            ui.add(egui::Label::new(RichText::new(&item.url).color(look.text_secondary)).truncate()).on_hover_text(&item.url);
             ui.add_space(6.0);
-            ui.label(
-                "A download link can stop working (it expired). Open the web page of the download and click the \
-                 download link again: Klippo takes the new address and continues the download where it stopped.",
-            );
+            ui.label("Open the original page and click the download link again. Klippo will check the new link before resuming.");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let hover = page.clone().unwrap_or_else(|| "Klippo does not know the web page of this download".to_string());
                 open_page = button(ui, page.is_some(), "Open the web page").on_hover_text(hover).clicked();
             });
             ui.add_space(6.0);
-            ui.label("Or paste the new address:");
+            let address = ui.label("Or paste a new link");
             ui.horizontal(|ui| {
                 let busy = refresh.checking.is_some() || refresh.mismatch.is_some();
-                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut typed).desired_width(360.0).hint_text("https://..."));
-                use_typed = button(ui, !busy && !typed.trim().is_empty(), "Use").clicked();
+                let hint = RichText::new("https://…").color(look.text_secondary);
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut typed).margin(crate::gui::theme::EDIT_MARGIN)
+                    .desired_width(337.0).hint_text(hint)).labelled_by(address.id);
+                use_typed = primary_button(ui, !busy && !typed.trim().is_empty(), "Use link").clicked();
             });
             ui.add_space(6.0);
             if let Some((_, address)) = &refresh.checking {
                 ui.label(format!("Checking the new address: {}", short(&address.url)));
             } else if let Some((address, text)) = &refresh.mismatch {
-                ui.label(RichText::new(text).color(Color32::from_rgb(179, 38, 30)));
+                ui.label(RichText::new(text).color(ui.visuals().error_fg_color));
                 if let Some(name) = &address.filename {
                     ui.label(format!("The browser named the file \"{name}\"."));
                 }
@@ -59,10 +60,10 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
                     agree = button(ui, true, "Use it and start again").clicked();
                 });
             } else {
-                ui.label(RichText::new("Waiting for the new link from the browser...").italics());
+                note(ui, "Waiting for a link from the browser…");
             }
             if let Some(error) = &refresh.error {
-                ui.label(RichText::new(error).color(Color32::from_rgb(179, 38, 30)));
+                ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
