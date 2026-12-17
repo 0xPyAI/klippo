@@ -176,6 +176,13 @@ pub fn note(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(theme::LIST_FONT).color(theme::current(ui.ctx()).text_secondary));
 }
 
+/// The y of the grid line under a table row whose bottom edge is `bottom`:
+/// the middle of the last pixel row inside the row. A table cell cuts off
+/// what is drawn outside it, so a line below the edge did not show.
+pub fn grid_line_y(ui: &Ui, bottom: f32) -> f32 {
+    ui.painter().round_to_pixel_center(bottom - 0.5 / ui.ctx().pixels_per_point())
+}
+
 /// A Windows list view: header row, rows that can be selected, white box.
 pub fn list_view(
     ui: &mut Ui,
@@ -245,7 +252,9 @@ fn list_view_impl(
                                 ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, theme.header_sep));
                                 col_right.push(r.right() - 0.5);
                                 header_bottom = r.bottom() - 2.0;
-                                ui.label(*title);
+                                // A narrow column shortens its title ("Numb...") as
+                                // Windows does; a wrapped title made the header tall.
+                                ui.add(egui::Label::new(*title).truncate());
                             });
                         }
                     })
@@ -256,7 +265,7 @@ fn list_view_impl(
                             for c in 0..columns.len() {
                                 row.col(|ui| {
                                     let r = ui.max_rect().expand2(vec2(3.0, 0.0));
-                                    ui.painter().hline(r.x_range(), r.bottom() + 0.5, Stroke::new(1.0_f32, theme.grid_line));
+                                    ui.painter().hline(r.x_range(), grid_line_y(ui, r.bottom()), Stroke::new(1.0_f32, theme.grid_line));
                                     last_row_bottom = Some(last_row_bottom.map_or(r.bottom(), |b| b.max(r.bottom())));
                                     cell(ui, i, c);
                                 });
@@ -276,9 +285,9 @@ fn list_view_impl(
                 let painter = ui.painter().with_clip_rect(area);
                 let stroke = Stroke::new(1.0_f32, theme.grid_line);
                 let step = 16.8 + gap;
-                let mut y = last_row_bottom.map_or(header_bottom + step, |b| b + step) + 0.5;
+                let mut y = last_row_bottom.unwrap_or(header_bottom) + step;
                 while y < area.bottom() {
-                    painter.hline(area.x_range(), y, stroke);
+                    painter.hline(area.x_range(), grid_line_y(ui, y), stroke);
                     y += step;
                 }
                 for x in col_right.iter().take(col_right.len().saturating_sub(1)) {

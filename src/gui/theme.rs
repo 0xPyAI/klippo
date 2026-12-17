@@ -87,7 +87,8 @@ impl IdmTheme {
             menu_bg: Color32::from_rgb(255, 255, 255),
             menu_line: Color32::from_rgb(160, 160, 160),
             list_bg: Color32::from_rgb(255, 255, 255),
-            grid_line: Color32::from_rgb(240, 240, 240),
+            // Windows draws list grid lines in 240 gray, which is hard to see on white.
+            grid_line: Color32::from_rgb(212, 212, 212),
             header_sep: Color32::from_rgb(229, 229, 229),
             tree_header_bg: Color32::from_rgb(240, 240, 240),
             tree_selection: Color32::from_rgb(204, 232, 255),

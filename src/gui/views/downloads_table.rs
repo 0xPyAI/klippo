@@ -7,6 +7,7 @@ use crate::gui::icons::{self, SmallIcon};
 use crate::gui::state::{CategoryFilter, DownloadItem, DownloadStatus, KlippoApp, SortColumn};
 use crate::gui::system;
 use crate::gui::theme;
+use crate::gui::views::classic_ui;
 
 impl KlippoApp {
     /// Ids of the rows shown for the current category, search text and sort order.
@@ -179,11 +180,13 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
 
     let theme = theme::current(ui.ctx());
     let grid = egui::Stroke::new(1.0_f32, theme.grid_line);
-    // Grid lines are drawn between rows and columns instead of stripes.
+    // Grid lines are drawn between rows and columns instead of stripes. The
+    // table draws the column lines (they also resize the columns), so they get
+    // the grid color here; each row draws the line under it.
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = grid;
     let cell_grid = |ui: &Ui| {
         let r = ui.max_rect().expand2(Vec2::new(3.0, 0.0));
-        ui.painter().hline(r.x_range(), r.bottom() + 0.5, grid);
-        ui.painter().vline(r.right() - 0.5, r.y_range(), grid);
+        ui.painter().hline(r.x_range(), classic_ui::grid_line_y(ui, r.bottom()), grid);
     };
     // Rows sit edge to edge, like a Windows list view (21 px at 125 %).
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -373,7 +376,7 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
     let painter = ui.painter().with_clip_rect(area);
     let mut y = last_row_bottom.unwrap_or(header_bottom) + ROW_HEIGHT;
     while y < area.bottom() {
-        painter.hline(area.x_range(), y + 0.5, grid);
+        painter.hline(area.x_range(), classic_ui::grid_line_y(ui, y), grid);
         y += ROW_HEIGHT;
     }
 }
