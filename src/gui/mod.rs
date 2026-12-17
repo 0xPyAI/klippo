@@ -529,9 +529,33 @@ pub fn run_gui_with_initial_url(
 
 /// Runs the main window. A second launch hands `msg` to the first one and returns.
 pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if ipc::send_to_running_instance(&msg) {
+    // `--startup` without a request (the start with Windows, the start for a
+    // browser download): Klippo must run, but a window that is in the
+    // notification area must stay there.
+    let quiet_start = start_minimized && !msg.is_request();
+    let hand_over = || if quiet_start { ipc::instance_is_running() } else { ipc::send_to_running_instance(&msg) };
+    if hand_over() {
         return Ok(());
     }
+    // Two starts at the same moment both find no running instance. Only the
+    // one that gets the lock becomes the main window. The other one waits
+    // until the first one listens, then gives its request to it.
+    let _instance_lock = match ipc::InstanceLock::acquire() {
+        Some(lock) => Some(lock),
+        None => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if hand_over() {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    // The process with the lock does not answer: start, as before.
+                    break None;
+                }
+            }
+        }
+    };
     // Started for a download (`/d <address>`): only its dialog shows.
     let start_minimized = start_minimized || !msg.url.trim().is_empty() || !msg.batch_urls.is_empty();
     let ipc_server = IpcServer::start();
