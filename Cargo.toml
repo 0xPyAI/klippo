@@ -1,9 +1,13 @@
 [package]
 name = "klippo"
-version = "1.9.1"
+version = "1.9.2"
 edition = "2021"
 authors = ["Klippo Team"]
 description = "High-performance multi-connection download accelerator in Rust"
+
+[workspace]
+members = ["installer/cleanup"]
+resolver = "2"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

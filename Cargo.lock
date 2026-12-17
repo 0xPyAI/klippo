@@ -3073,7 +3073,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "klippo"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "aes",
  "arboard",
@@ -3108,6 +3108,15 @@ dependencies = [
  "url",
  "windows-sys 0.59.0",
  "zip",
+]
+
+[[package]]
+name = "klippo-cleanup"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

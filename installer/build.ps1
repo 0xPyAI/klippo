@@ -31,9 +31,10 @@ function Test-KlippoPackage([string]$Path, [string]$ExpectedVersion) {
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
     # Always rebuild before packaging. The Windows resource version comes from Cargo.
-    cargo build --release --locked --target-dir $TargetDir
+    cargo build --release --locked --target-dir $TargetDir -p klippo -p klippo-cleanup
     if ($LASTEXITCODE) { throw 'The Rust build failed.' }
     $exe = Get-Item -LiteralPath (Join-Path $TargetDir 'release\klippo.exe')
+    $cleanup = Get-Item -LiteralPath (Join-Path $TargetDir 'release\klippo_cleanup.dll')
     $version = $exe.VersionInfo.ProductVersion
     if ($version -notmatch '^\d+\.\d+\.\d+$') {
         throw 'Missing release version. Build without KLIPPO_NO_RESOURCES.'
@@ -59,10 +60,12 @@ try {
     dotnet build "$PSScriptRoot\Klippo.wixproj" -c Release --no-incremental @(
         "-p:BaseIntermediateOutputPath=$work\obj/"
         "-p:KlippoExe=$($exe.FullName)"
+        "-p:CleanupDll=$($cleanup.FullName)"
         "-p:AppVersion=$version"
     )
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $msi -PathType Leaf)) { throw 'MSI build failed.' }
     Test-KlippoPackage $msi $version
+    & "$PSScriptRoot\verify-uninstall.ps1" -Path $msi
 
     # An administrative image extracts the embedded cabinet without registering the product.
     $check = Join-Path $work ('check-' + [guid]::NewGuid().ToString('N'))
