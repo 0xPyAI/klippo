@@ -1,27 +1,83 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/klippo-logo-dark.png">
+    <img src="docs/images/klippo-logo.png" width="300" alt="Klippo logo: a K with a download arrow and a play button, the name klippo and the line Video download helper">
+  </picture>
+</p>
+
 # Klippo (Rust)
 
-A multi-connection download manager for Windows, written in Rust. It pairs a
-classic Windows interface with deep browser integration, queues, a scheduler,
-a speed limiter and command-line switches.
+A multi-connection download manager for Windows, written in Rust. It downloads
+files, video streams (HLS, DASH and YouTube) and torrents. It pairs a classic
+Windows interface with deep browser integration, queues, a scheduler, a speed
+limiter and command-line switches.
 
 Klippo is an independent, free project.
 
-![Klippo main window](docs/images/klippo-main.png)
+![Klippo main window with two active downloads](docs/images/klippo-main.png)
+
+## What's new since 1.8.0
+
+- **BitTorrent**: magnet links, .torrent addresses and .torrent files.
+  "Download File Info" lists the files of a torrent; clear the files that you
+  do not want ([Download engine](#download-engine)).
+- **Audio language and subtitles**: choose the audio language of an HLS, DASH
+  or YouTube video, and save its subtitles next to it as SRT files.
+- **TS to MP4**: a TS video stream with H.264 and AAC becomes a regular MP4
+  file.
+- **Refresh download address**: when a link expired, the download gets a new
+  address from its web page and continues where it stopped
+  ([Window](#window-egui)).
+- **Speed limit by time of day**: rules such as "Mon-Fri 09:00-18:00:
+  2048 KB/s".
+- **Sleep and wake**: Windows does not go to sleep while files download, and
+  the Scheduler can wake the computer for a queue.
+- **Periodic synchronization**: a queue asks the server about its finished
+  files and downloads the files that changed.
+- **Check for Update** (Help > About Klippo), when you click it or every week.
+- **Browser extension**: the video button comes at once; the stream list shows
+  the quality, codec, length and real size; magnet links go to Klippo; a
+  private window keeps its cookies. `extension/package.ps1` makes the packages
+  for the Chrome Web Store, Edge Add-ons and Firefox Add-ons
+  ([Browser integration](#browser-integration)).
+- **Engine**: no write stall in large files, progress records that a power
+  failure cannot spoil, a pause that works for streams and FTP, FTP with
+  `--cli`, and settings and a download list that survive a damaged file.
+- **New logo** in the program, its windows, the tray and the extension.
+
+<table>
+  <tr>
+    <td align="center"><b>BitTorrent: choose the files</b><br><img src="docs/images/klippo-torrent.png" width="420" alt="Download File Info with the three files of a torrent, one of them cleared"></td>
+    <td align="center"><b>Audio language and subtitles</b><br><img src="docs/images/klippo-tracks.png" width="420" alt="Download File Info for a video stream with Spanish audio and English and French subtitles"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Speed limit by time of day</b><br><img src="docs/images/klippo-speed.png" width="420" alt="Speed Limiter settings with two time-of-day rules"></td>
+    <td align="center"><b>Refresh download address</b><br><img src="docs/images/klippo-refresh.png" width="420" alt="Refresh download address dialog for an expired link"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Options: BitTorrent</b><br><img src="docs/images/klippo-options-torrent.png" width="420" alt="BitTorrent options"></td>
+    <td align="center"><b>Options: Video streams</b><br><img src="docs/images/klippo-options-streams.png" width="420" alt="Video streams options: MP4, audio languages and subtitles"></td>
+  </tr>
+</table>
 
 ## Screenshots
 
 <table>
   <tr>
-    <td align="center"><b>Download File Info</b><br><img src="docs/images/klippo-download-info.png" width="420" alt="Download File Info dialog with size detection"></td>
+    <td align="center"><b>Download File Info</b><br><img src="docs/images/klippo-download-info.png" width="420" alt="Download File Info dialog with a duplicate link"></td>
     <td align="center"><b>Download progress</b><br><img src="docs/images/klippo-progress.png" width="420" alt="Per-connection download progress"></td>
   </tr>
   <tr>
-    <td align="center"><b>Options</b><br><img src="docs/images/klippo-options.png" width="420" alt="Options dialog"></td>
-    <td align="center"><b>Scheduler and queues</b><br><img src="docs/images/klippo-scheduler.png" width="420" alt="Scheduler and queues"></td>
+    <td align="center"><b>Options</b><br><img src="docs/images/klippo-options.png" width="420" alt="Options dialog, General tab"></td>
+    <td align="center"><b>Options: Downloads</b><br><img src="docs/images/klippo-options-downloads.png" width="420" alt="Options dialog, Downloads tab with Keep the computer awake"></td>
   </tr>
   <tr>
+    <td align="center"><b>Scheduler and queues</b><br><img src="docs/images/klippo-scheduler.png" width="420" alt="Scheduler with the main queue and a synchronization queue"></td>
     <td align="center"><b>File properties and checksum</b><br><img src="docs/images/klippo-properties.png" width="420" alt="File properties with checksum verify"></td>
+  </tr>
+  <tr>
     <td align="center"><b>Site Grabber</b><br><img src="docs/images/klippo-sitegrabber.png" width="420" alt="Site Grabber"></td>
+    <td align="center"><b>About and Check for Update</b><br><img src="docs/images/klippo-about.png" width="420" alt="About Klippo with Check for Update"></td>
   </tr>
 </table>
 
