@@ -819,6 +819,10 @@ pub struct AppSettings {
     pub check_updates_weekly: bool,
     /// When the weekly check last ran (seconds since 1970).
     pub last_update_check: u64,
+    /// Speed Limiter settings > "Change the speed limit by time of day".
+    pub speed_rules_enabled: bool,
+    /// The first rule that applies sets the limit for all downloads.
+    pub speed_rules: Vec<crate::gui::speed_rules::SpeedRule>,
 }
 
 impl Default for AppSettings {
@@ -973,6 +977,8 @@ impl Default for AppSettings {
             proxy_protocol_https: true,
             check_updates_weekly: false,
             last_update_check: 0,
+            speed_rules_enabled: false,
+            speed_rules: Vec::new(),
         }
     }
 }
@@ -1775,6 +1781,10 @@ pub struct KlippoApp {
     pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::gui::update::UpdateStatus>>,
     /// The running check is the weekly one: a new version shows a balloon.
     pub(crate) update_auto: bool,
+    /// The limit for all downloads that the engine has now (bytes/sec, 0 = none).
+    pub(crate) applied_limit_bps: Option<u64>,
+    /// When the speed rules were last looked at.
+    pub(crate) speed_rules_checked: Option<Instant>,
     dirty_since: Option<Instant>,
 }
 
@@ -1790,7 +1800,9 @@ impl KlippoApp {
         let clip_enabled = settings.monitor_clipboard;
 
         let bridge = DownloadManagerBridge::new();
-        bridge.set_global_speed_limit(settings.global_limit_bps());
+        let (weekday, minute) = crate::gui::speed_rules::now_slot();
+        let limit_bps = settings.limit_bps_at(weekday, minute);
+        bridge.set_global_speed_limit(limit_bps);
         let clipboard_watcher = ClipboardWatcher::new(clip_enabled, &settings.file_types_extensions);
 
         Self {
@@ -1880,6 +1892,8 @@ impl KlippoApp {
             update_status: None,
             update_rx: None,
             update_auto: false,
+            applied_limit_bps: Some(limit_bps),
+            speed_rules_checked: None,
             dirty_since: None,
         }
     }
@@ -3181,7 +3195,7 @@ impl KlippoApp {
     pub fn save_settings(&mut self) {
         self.clipboard_watcher.set_enabled(self.settings.monitor_clipboard);
         self.clipboard_watcher.set_file_types(&self.settings.file_types_extensions);
-        self.bridge.set_global_speed_limit(self.settings.global_limit_bps());
+        self.apply_speed_limit(true);
         if self.settings.launch_on_startup != system::is_launch_on_startup() {
             if let Err(e) = system::set_launch_on_startup(self.settings.launch_on_startup) {
                 self.set_status(format!("Could not change Windows startup entry: {}", e));

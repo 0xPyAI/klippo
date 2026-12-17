@@ -192,6 +192,11 @@ Klippo is an independent, free project.
 - Speed Limiter "always turn on at startup", "Set file date as provided by the
   server", User-Agent for manually added downloads, "only add captured links
   to the queue".
+- **Speed limit by time of day** (Downloads > Speed Limiter > Settings...):
+  rules such as "Mon-Fri 09:00-18:00: 200 KB/s" or "every day 22:00-06:00:
+  no limit". While a rule applies, its limit replaces the Speed Limiter's
+  (also when the limiter is off); the first rule that applies wins, a rule
+  can go past midnight, and the status bar shows the limit now.
 - Progress window "<< Hide details".
 - **Single instance**: a second launch (command line, browser) hands its
   request to the running window.

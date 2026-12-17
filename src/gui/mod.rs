@@ -10,6 +10,7 @@ pub mod system;
 pub mod tray;
 #[cfg(windows)]
 pub mod dnd;
+pub mod speed_rules;
 pub mod update;
 pub mod views;
 
@@ -98,6 +99,7 @@ impl eframe::App for KlippoApp {
         self.queue_tick();
         self.scheduler_tick();
         self.limits_tick();
+        self.speed_rules_tick();
         self.update_check_tick(ctx);
         self.check_quit_when_done();
         self.flush_if_dirty();
