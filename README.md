@@ -14,10 +14,14 @@ torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
+[Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream)
+
 ## Video tools in the 1.9.3 source
 
-These changes are in the source tree. The 1.9.2 Windows installer still
-contains the earlier feature set.
+The 1.9.2 Windows installer predates these tools. To save chapters or record
+live streams from your browser, use the 1.9.3 desktop app and its matching
+[browser extension](extension/README.md). Updating the extension alone
+won't add these features to 1.9.2.
 
 **Before the first launch**, exit Klippo and back up `%APPDATA%\Klippo`
 if you might return to 1.9.2. On Windows the new desktop app protects the
@@ -51,6 +55,21 @@ track is unavailable, the picker warns you before you proceed with video.
 Use **Group videos by** to create folders by website, channel, date added
 or resolution. The default keeps your existing category folders.
 
+### How Klippo reports file sizes
+
+The browser shows how much data Klippo expects to download. When the
+download finishes, the desktop app shows the size of the saved file.
+
+| Browser label | What it means |
+| --- | --- |
+| `45.30 MB` | The server reported the full size of a direct file. |
+| `~45.30 MB to download` | An estimate for the selected tracks, including any separate audio. Joining tracks or changing the container can change the final size. |
+| `Size unknown` or no size | The source supplies too little information for a reliable total. For example, a peak HLS bitrate alone is insufficient. |
+| **LIVE · Record** | The broadcast has no fixed total. During recording, Klippo shows elapsed media time and bytes received. |
+
+If you [save chapters](#save-individual-chapters), the transfer covers the
+full source. The finished size counts only the clips you kept.
+
 ### Supported sources, previews and conversion
 
 - Klippo can read direct media links, video sources embedded in HTML,
@@ -71,19 +90,28 @@ or resolution. The default keeps your existing category folders.
 
 ### Save individual chapters
 
-Play a YouTube video in the browser with Klippo Integration, then choose a
-quality or **Audio only**. You can also use **Find videos** with a configured
-yt-dlp installation. If the video supplies chapters, expand **Choose chapters**
-in **Download File Info** and check the sections you want. **Save all separately**
-selects every chapter. **Full video** or **Full audio** clears the selection.
+Chapter export requires **FFmpeg**. Install it on your `PATH` or select it
+in **Settings > Downloads > Video streams**.
 
-Klippo downloads the complete source once, then uses FFmpeg to cut and
-encode the selected time ranges. Allow space for the source and the clips.
-One selection produces a numbered MP4 or M4A file. Several selections go in a
-new **Chapters** folder with the original chapter numbers and titles. Klippo
-removes the temporary source after processing. The finished size is the sum
-of the files saved. Split clips omit subtitles. Stopping a direct HTTP chapter
-job or cancelling the conversion requires downloading the source again.
+1. Play a YouTube video with chapters and use **Download this video** in
+   the bundled extension to choose a quality or **Audio only**. You can
+   also use **Find videos** with yt-dlp, select one video with chapters
+   and click **Continue**.
+2. In **Download File Info**, expand **Choose chapters** and check the
+   sections you want. **Save all separately** selects every chapter.
+   **Full video** or **Full audio** clears the selection.
+3. Click **Save chapter** or **Save chapters**. During export, progress
+   shows which clip Klippo is saving, for example **Chapter 1 of 3**.
+
+One chapter produces a numbered file such as `Lesson - 02 - Setup.mp4`.
+Multiple chapters go in a folder such as `Lesson - Chapters`, each with its
+original number and title. Video clips use MP4 and audio clips use M4A.
+Clips omit subtitles.
+
+Allow space for both the source and the clips. Klippo downloads the full
+source once, uses FFmpeg to cut and encode the clips, then removes the
+temporary source. Stopping a direct HTTP chapter job or cancelling the
+conversion requires downloading the source again.
 
 ### Record a live stream
 
@@ -92,18 +120,25 @@ Choose **LIVE · Record** in the browser or open a live HLS playlist
 in **Download File Info**. Recording starts near the current broadcast
 position. Progress shows elapsed media time and bytes received. Click
 **Stop & save** to finish early, or let the broadcast end automatically.
-For a direct playlist, **Tasks > Grab video stream** also has a **Record live** button.
+For a direct playlist, **Tasks > Grab video stream** also has a **Record live**
+button. If Klippo is still checking a playlist you know is live, you can
+select **Record as live HLS** in **Download File Info**.
+
 If the playlist skips ahead, Klippo keeps the complete segments it received
 and shows a warning. If the audio and video cannot be joined, Klippo tries
 to keep the original tracks as separate files.
 
-Recordings start immediately and cannot be resumed. YouTube live recording
-requires an accessible HLS playlist. Live DASH, live SABR and DRM-protected
-broadcasts are unsupported. An ordinary queued download cannot start recording.
+Recordings start immediately and cannot be queued or resumed. **Record again**
+starts a new recording near the current broadcast position. YouTube live
+recording requires an accessible HLS playlist. Live DASH, live SABR and
+DRM-protected broadcasts are unsupported.
+
+### Private downloads
 
 **Private download** keeps the item out of saved history and exports.
-Pause and resume work within the same Klippo session. Closing Klippo drops
-the session. Files you saved and unfinished media parts can remain on disk.
+You can pause and resume supported transfers within the same Klippo session.
+Closing Klippo ends the session. Saved files and unfinished media parts can
+remain on disk.
 
 ## Install on Windows
 
@@ -194,11 +229,12 @@ older version, upgrade first to use this option.
 - **Periodic synchronization**: a queue asks the server about its finished
   files and downloads the files that changed.
 - **In-app updates** from Help > Check for updates, with an optional weekly check.
-- **Browser extension**: the video button comes at once; the stream list shows
-  the quality, codec, length and real size; magnet links go to Klippo; a
-  private window keeps its cookies. `extension/package.ps1` makes the packages
-  for the Chrome Web Store, Edge Add-ons and Firefox Add-ons
-  ([Browser integration](#browser-integration)).
+- The [browser extension](#browser-integration) shows available qualities,
+  codecs, durations and [download sizes](#how-klippo-reports-file-sizes).
+  It also handles magnet links and uses the private window's cookies for
+  private downloads.
+- The **1.9.3 source** adds [chapter export](#save-individual-chapters) and
+  [live HLS recording](#record-a-live-stream).
 - **Engine**: no write stall in large files, progress records that a power
   failure cannot spoil, a pause that works for streams and FTP, FTP with
   `--cli`, and settings and a download list that survive a damaged file.
@@ -485,7 +521,8 @@ older version, upgrade first to use this option.
 - Settings and the list are saved to `%APPDATA%\Klippo\`. New settings fields
   get defaults, so updating never resets your settings.
 
-### Browser integration
+### Browser capture and media detection
+
 - **Download extension** works offline. Choose the first option for Brave,
   Chrome, Edge, Opera or Vivaldi, or choose **Firefox**. Both ZIPs match the
   installed version of Klippo. **Show in folder** selects the saved ZIP.
@@ -547,14 +584,12 @@ older version, upgrade first to use this option.
   full sample tables, so VLC plays the sound and seeks correctly. WebM
   streams (VP9 with Opus) are joined into one WebM with cues
   (`core/mkvmux.rs`).
-- **YouTube**: the same button lists every quality (up to 4K: H.264 or AV1
-  in MP4, VP9 in WebM where YouTube has nothing else) and audio only. Klippo
-  replays the web player's own SABR stream request (with its
-  proof-of-origin token), downloads the video and audio streams, and joins
-  them into one MP4 (`core/youtube.rs`, `core/mp4mux.rs`). Pause and resume
-  work on finished videos. The browser also sends available chapter times
-  and offers live recording when the player provides an HLS playlist. See
-  `extension/README.md` for how it works.
+- For **YouTube**, the bundled extension lists supported qualities and an
+  audio-only option. Klippo joins H.264 or AV1 video and AAC audio into MP4,
+  or VP9 video and Opus audio into WebM. Finished videos support pause and
+  resume. The extension also sends available chapter times and offers live
+  recording when the player provides an HLS playlist. See the
+  [extension guide](extension/README.md#how-youtube-works) for details.
 
 ---
 
@@ -607,14 +642,17 @@ klippo.exe /d "https://example.com/file.zip" /p "D:\Downloads" /f "my.zip" /n
 klippo.exe /d "https://example.com/a.iso" /a
 klippo.exe /s
 
-# Console download with live per-connection display (Ctrl+C stops; run again to resume)
+# Stop a file download with Ctrl+C and run the command again to resume.
 klippo.exe --cli -d "https://example.com/large.iso" -c 16 -l 2M
+
+# H.264 and AAC streams become video.mp4 by default. Add --keep-ts to keep video.ts.
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
-# (saved as video.mp4 when the stream is H.264 and AAC; add --keep-ts to keep video.ts)
+
+# Prefer Spanish audio, then English. Save all available subtitles as video.<language>.srt.
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls --audio-lang "es,en" --sub-lang all
-# Record an ongoing broadcast. Press Ctrl+C to save the complete segments.
+
+# Record live HLS in 1.9.3. Press Ctrl+C to save the complete segments.
 klippo.exe --cli --record-live -d "https://example.com/live/master.m3u8" -f broadcast.ts
-# (Spanish audio when the stream has it; every subtitle language as video.<language>.srt)
 
 # A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
 klippo.exe --cli -d "magnet:?xt=urn:btih:..." -p "D:\Downloads"
@@ -687,7 +725,9 @@ src/
     resume.rs             atomic .klippo.state files (older ones from earlier versions are renamed)
     rate_limiter.rs       token bucket (per file and shared)
     hls.rs                M3U8 grabber
+    hls/live.rs           live HLS recording and playlist updates
     video/                link inspection, format selection, stream revisions and local media processing
+    video/chapters.rs     chapter selection and clip export with FFmpeg
     ftp.rs                FTP download (passive/active, REST resume, SOCKS5)
     torrent.rs            BitTorrent (librqbit): magnet links, .torrent files, work folder, resume
     parts.rs              temporary directory for stream parts
