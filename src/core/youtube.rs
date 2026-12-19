@@ -720,34 +720,30 @@ impl YoutubeGrabber {
                 fs::create_dir_all(parent)?;
             }
         }
+        let staged = super::parts::stage(&self.output_path)?;
+        let target = staged.to_path_buf();
+        let mut wanted = self.output_path.clone();
         if self.spec.video.is_some() && mkvmux::looks_like_webm(&video_path) {
             // VP9 qualities come as WebM with Opus audio.
-            let (v, a, staged) = (video_path, audio_path, self.parts_dir.join("joined.mkv"));
-            let target = staged.clone();
-            let ext = tokio::task::spawn_blocking(move || mkvmux::merge(&v, &a, &target))
+            let ext = tokio::task::spawn_blocking(move || mkvmux::merge(&video_path, &audio_path, &target))
                 .await
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot join the video and audio streams: {}", e))?;
-            let out = self.output_path.with_extension(ext);
-            let _ = fs::remove_file(&out);
-            fs::rename(&staged, &out).or_else(|_| fs::copy(&staged, &out).map(|_| ()))?;
-            let _ = super::video::resume::clear(&self.parts_dir, super::video::resume::Source::Youtube);
-            return Ok(out);
+            wanted.set_extension(ext);
         } else if self.spec.video.is_some() {
-            let (v, a, out) = (video_path, audio_path, self.output_path.clone());
-            tokio::task::spawn_blocking(move || mp4mux::merge(&v, &a, &out))
+            tokio::task::spawn_blocking(move || mp4mux::merge(&video_path, &audio_path, &target))
                 .await
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot join the video and audio streams: {}", e))?;
         } else {
-            let (a, out) = (audio_path, self.output_path.clone());
-            tokio::task::spawn_blocking(move || mp4mux::remux(&[a.as_path()], &out))
+            tokio::task::spawn_blocking(move || mp4mux::remux(&[audio_path.as_path()], &target))
                 .await
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot write the audio file: {}", e))?;
         }
+        let path = super::parts::publish(staged, &self.output_path, &wanted)?;
         let _ = super::video::resume::clear(&self.parts_dir, super::video::resume::Source::Youtube);
-        Ok(self.output_path.clone())
+        Ok(path)
     }
 
     async fn pause(&self, ms: u64) -> Result<(), BoxError> {

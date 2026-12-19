@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::io;
+use tempfile::TempPath;
 
 static PARTS_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -32,9 +34,70 @@ pub fn parts_dir(output: &Path, suffix: &str) -> PathBuf {
     }
 }
 
+/// Assemble beside the final file, even when the parts are on a different
+/// drive. Cancelling or failing a mux drops this file without damaging a
+/// previously completed download.
+pub(crate) fn stage(output: &Path) -> io::Result<TempPath> {
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    Ok(tempfile::Builder::new().prefix(".klippo-").suffix(".tmp").tempfile_in(parent)?.into_temp_path())
+}
+
+/// Only the original name is eligible for an explicit overwrite. A change
+/// of container can introduce a collision after the download has started.
+pub(crate) fn publish(mut staged: TempPath, original: &Path, wanted: &Path) -> io::Result<PathBuf> {
+    if wanted == original {
+        staged.persist(original).map_err(|e| e.error)?;
+        return Ok(original.to_path_buf());
+    }
+    for _ in 0..16 {
+        let path = super::http::unique_path(wanted, |p| p.exists() || super::resume::ResumeManager::state_path_for(p).exists());
+        if super::resume::ResumeManager::state_path_for(&path).exists() {
+            break;
+        }
+        match staged.persist_noclobber(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => staged = e.path,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "Choose another name for the finished stream."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_the_container_preserves_other_files_and_resume_records() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("clip.mp4");
+        let wanted = original.with_extension("webm");
+        fs::write(&original, b"old video").unwrap();
+        fs::write(&wanted, b"other file").unwrap();
+        let second = dir.path().join("clip (2).webm");
+        fs::write(super::super::resume::ResumeManager::state_path_for(&second), b"paused").unwrap();
+        let staged = stage(&original).unwrap();
+        fs::write(&staged, b"new video").unwrap();
+        let actual = publish(staged, &original, &wanted).unwrap();
+        assert_eq!(actual, dir.path().join("clip (3).webm"));
+        assert_eq!(fs::read(actual).unwrap(), b"new video");
+        assert_eq!(fs::read(original).unwrap(), b"old video");
+        assert_eq!(fs::read(wanted).unwrap(), b"other file");
+        assert!(!second.exists());
+    }
+
+    #[test]
+    fn failed_assembly_never_truncates_the_selected_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("clip.ts");
+        std::fs::write(&original, b"complete").unwrap();
+        let staged = stage(&original).unwrap();
+        std::fs::write(&staged, b"partial").unwrap();
+        drop(staged);
+        assert_eq!(std::fs::read(original).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn parts_go_to_the_temporary_directory() {

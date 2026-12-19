@@ -568,7 +568,8 @@ impl HLSGrabber {
         }
 
         let mut start = 0.0;
-        let final_path = if mkvmux::looks_like_webm(&video_file) {
+        let staged = super::parts::stage(&self.output_path)?;
+        let ext = if mkvmux::looks_like_webm(&video_file) {
             let mut inputs = vec![video_file.clone()];
             if has_audio {
                 if !mkvmux::looks_like_webm(&audio_file) {
@@ -576,22 +577,16 @@ impl HLSGrabber {
                 }
                 inputs.push(audio_file.clone());
             }
-            let target = self.temp_dir.join("joined.mkv");
-            let staged = target.clone();
-            let ext = tokio::task::spawn_blocking(move || {
+            let target = staged.to_path_buf();
+            tokio::task::spawn_blocking(move || {
                 let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-                mkvmux::remux(&refs, &staged)
+                mkvmux::remux(&refs, &target)
             })
             .await
             .map_err(|e| format!("Internal error: {}", e))?
-            .map_err(|e| format!("Cannot join the stream into one WebM file: {}", e))?;
-            let out = free_path(&with_extension(&self.output_path, ext), &self.output_path);
-            let _ = fs::remove_file(&out);
-            fs::rename(&target, &out).or_else(|_| fs::copy(&target, &out).map(|_| ()))?;
-            out
+            .map_err(|e| format!("Cannot join the stream into one WebM file: {}", e))?
         } else if mp4mux::looks_like_mp4(&video_file) {
             start = mp4mux::start_seconds(&video_file).unwrap_or(0.0);
-            let out = free_path(&with_extension(&self.output_path, "mp4"), &self.output_path);
             let mut inputs = vec![video_file.clone()];
             if has_audio {
                 if !mp4mux::looks_like_mp4(&audio_file) {
@@ -599,7 +594,7 @@ impl HLSGrabber {
                 }
                 inputs.push(audio_file.clone());
             }
-            let target = out.clone();
+            let target = staged.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
                 mp4mux::remux(&refs, &target)
@@ -607,7 +602,7 @@ impl HLSGrabber {
             .await
             .map_err(|e| format!("Internal error: {}", e))?
             .map_err(|e| format!("Cannot join the stream into one MP4 file: {}", e))?;
-            out
+            "mp4"
         } else {
             // A separate audio stream first goes into the TS (on a thread for blocking work).
             let ts_file = if has_audio {
@@ -624,40 +619,32 @@ impl HLSGrabber {
             start = super::ts2mp4::start_seconds(&ts_file).unwrap_or(0.0);
             let converted = if self.ts_to_mp4 {
                 self.progress.stage.store(HlsProgress::CONVERTING, Ordering::Relaxed);
-                self.ts_as_mp4(&ts_file).await
+                self.ts_as_mp4(&ts_file, &staged).await
             } else {
                 None
             };
             match converted {
-                Some(out) => out,
+                Some(ext) => ext,
                 None => {
-                    let out = free_path(&with_extension(&self.output_path, "ts"), &self.output_path);
-                    let _ = fs::remove_file(&out);
-                    fs::rename(&ts_file, &out).or_else(|_| fs::copy(&ts_file, &out).map(|_| ()))?;
-                    out
+                    fs::rename(&ts_file, &staged).or_else(|_| fs::copy(&ts_file, &staged).map(|_| ()))?;
+                    "ts"
                 }
             }
         };
 
+        let final_path = super::parts::publish(staged, &self.output_path, &with_extension(&self.output_path, ext))?;
         let _ = resume::clear(&self.temp_dir, Source::Hls);
         Ok((final_path, start))
     }
 
     /// Saves the TS stream as MP4 (M4A without video). None when the stream
     /// has other codecs than H.264 and AAC, or cannot be read: it stays TS.
-    async fn ts_as_mp4(&self, ts_file: &Path) -> Option<PathBuf> {
+    async fn ts_as_mp4(&self, ts_file: &Path, staged: &Path) -> Option<&'static str> {
         let input = ts_file.to_path_buf();
         let audio_only = super::ts2mp4::is_audio_only(&input).ok()?;
-        let out = free_path(&with_extension(&self.output_path, if audio_only { "m4a" } else { "mp4" }), &self.output_path);
-        let target = out.clone();
-        let result = tokio::task::spawn_blocking(move || super::ts2mp4::convert(&input, &target)).await;
-        match result {
-            Ok(Ok(())) => Some(out),
-            _ => {
-                let _ = fs::remove_file(&out);
-                None
-            }
-        }
+        let target = staged.to_path_buf();
+        tokio::task::spawn_blocking(move || super::ts2mp4::convert(&input, &target)).await.ok()?.ok()?;
+        Some(if audio_only { "m4a" } else { "mp4" })
     }
 
     /// Joins the parts of one stream in order.
@@ -694,19 +681,6 @@ fn with_extension(path: &Path, ext: &str) -> PathBuf {
         name.push(ext);
         PathBuf::from(name)
     }
-}
-
-/// `wanted`, or "name (2).ext" when another file already has that name.
-fn free_path(wanted: &Path, original: &Path) -> PathBuf {
-    if wanted == original || !wanted.exists() {
-        return wanted.to_path_buf();
-    }
-    let stem = wanted.file_stem().and_then(|s| s.to_str()).unwrap_or("video").to_string();
-    let ext = wanted.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-    (2..1000)
-        .map(|n| wanted.with_file_name(if ext.is_empty() { format!("{} ({})", stem, n) } else { format!("{} ({}).{}", stem, n, ext) }))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| wanted.to_path_buf())
 }
 
 enum PartError {
