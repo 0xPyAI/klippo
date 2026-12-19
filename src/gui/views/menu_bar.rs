@@ -224,6 +224,18 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
 
         ui.menu_button("View", |ui| {
             crate::gui::theme::menu_style(ui);
+            let library = app.selected_category == crate::gui::state::CategoryFilter::VideoLibrary;
+            if ui.button(if library { "All downloads" } else { "Video library" }).clicked() {
+                app.selected_category = if library {
+                    crate::gui::state::CategoryFilter::All
+                } else {
+                    crate::gui::state::CategoryFilter::VideoLibrary
+                };
+                app.clear_selection();
+                app.library_query.clear();
+                app.status_filter = None;
+                ui.close_menu();
+            }
             let sidebar = if compact { &mut app.sidebar_overlay } else { &mut app.show_sidebar };
             if ui.checkbox(sidebar, "Categories").changed() {
                 ui.close_menu();
@@ -350,6 +362,16 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
                 ui.close_menu();
             }
             ui.separator();
+            let update_label = match &app.update_transfer {
+                crate::gui::update::Transfer::Fetching(_) => "View update progress",
+                crate::gui::update::Transfer::Ready(_) => "Install downloaded update…",
+                _ => "Check for updates",
+            };
+            if ui.button(update_label).clicked() {
+                app.show_about_dialog = true;
+                app.check_for_update(ui.ctx(), false);
+                ui.close_menu();
+            }
             if ui.button("About Klippo").clicked() {
                 app.show_about_dialog = true;
                 ui.close_menu();
@@ -376,6 +398,20 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
                     }
                     let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
                     Icon::Download.paint(ui.painter(), r, color);
+                }
+                if ui.available_width() > 140. {
+                    let update = match &app.update_transfer {
+                        crate::gui::update::Transfer::Fetching(_) => Some("Downloading update"),
+                        crate::gui::update::Transfer::Ready(_) => Some("Update ready"),
+                        crate::gui::update::Transfer::Failed(_) => Some("Retry update"),
+                        _ if matches!(app.update_status, Some(crate::gui::update::UpdateStatus::Available { .. })) => Some("Update available"),
+                        _ => None,
+                    };
+                    if let Some(label) = update {
+                        if ui.button(egui::RichText::new(label).color(look.accent)).on_hover_text("Show software updates").clicked() {
+                            app.show_about_dialog = true;
+                        }
+                    }
                 }
             });
         }

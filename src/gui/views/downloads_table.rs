@@ -20,6 +20,10 @@ fn matches_download(d: &DownloadItem, category: CategoryFilter, status: Option<D
         && (query.is_empty()
             || d.filename.to_lowercase().contains(query)
             || d.description.to_lowercase().contains(query)
+            || d.media.channel.to_lowercase().contains(query)
+            || d.media.title.to_lowercase().contains(query)
+            || d.media.quality_text().to_lowercase().contains(query)
+            || d.media.page.to_lowercase().contains(query)
             || d.url.to_lowercase().contains(query)
             || d.referer.as_deref().is_some_and(|site| site.to_lowercase().contains(query)))
 }
@@ -159,6 +163,8 @@ pub(super) enum TableAction {
     Open,
     OpenWith,
     OpenFolder,
+    Preview,
+    Convert,
     Resume,
     Stop,
     Redownload,
@@ -220,7 +226,9 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
     let modifiers = ui.input(|i| i.modifiers);
     ui.style_mut().interaction.selectable_labels = false;
     let mut events = ListEvents::default();
-    if app.settings.detailed_view {
+    if app.selected_category == CategoryFilter::VideoLibrary {
+        super::video_library::render(app, ui, &items, scroll, &mut events);
+    } else if app.settings.detailed_view {
         detail_table(app, ui, &items, scroll, &mut events);
     } else {
         media_list::render(app, ui, &items, scroll, &mut events);
@@ -270,13 +278,15 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
         match act {
             TableAction::PauseOne => app.pause_download(id),
             TableAction::ResumeOne => app.resume_download(id),
+            TableAction::Preview => app.preview_video(id, ui.ctx()),
+            TableAction::Convert => app.convert_media(id),
             TableAction::Open => {
-                if let Some(item) = app.item(id) {
+                if let Some(item) = app.item(id).filter(|i| i.status == DownloadStatus::Completed) {
                     system::open_file(&item.save_path);
                 }
             }
             TableAction::OpenWith => {
-                if let Some(item) = app.item(id) {
+                if let Some(item) = app.item(id).filter(|i| i.status == DownloadStatus::Completed) {
                     system::open_with(&item.save_path);
                 }
             }
@@ -364,7 +374,7 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                     let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
                                     Icon::Category(item.category).paint(ui.painter(), r, look.accent);
                                     ui.add(egui::Label::new(RichText::new(&item.filename).font(theme::semibold(12.5))).truncate())
-                                        .on_hover_text(&item.url);
+                                        .on_hover_text(crate::gui::state::display_link(&item.url, item.private));
                                 }
                                 "q" => {
                                     if let Some(q) = item.queue {
@@ -402,7 +412,7 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                         "last_try" => item.last_try_string().to_owned(),
                                         "description" => item.description.clone(),
                                         "save_to" => item.save_path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-                                        _ => item.referer.clone().unwrap_or_default(),
+                                        _ => item.referer.as_deref().map(|s| crate::gui::state::display_link(s, item.private)).unwrap_or_default(),
                                     };
                                     ui.add(egui::Label::new(RichText::new(text).color(look.text_secondary)).truncate());
                                 }
@@ -445,16 +455,26 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
     let id = item.id;
     let completed = item.status == DownloadStatus::Completed;
 
+    if item.is_video() {
+        pick(ui, action, id, item.can_preview(), "Preview video...", TableAction::Preview);
+    }
+    if item.can_convert() {
+        pick(ui, action, id, true, "Convert media...", TableAction::Convert);
+    }
     if completed {
         pick(ui, action, id, true, "Open", TableAction::Open);
         pick(ui, action, id, true, "Open with...", TableAction::OpenWith);
     }
     pick(ui, action, id, true, "Open folder", TableAction::OpenFolder);
     ui.separator();
-    pick(ui, action, id, item.status.can_start(), "Resume download", TableAction::Resume);
-    pick(ui, action, id, item.status.is_active(), "Stop download", TableAction::Stop);
-    pick(ui, action, id, true, "Redownload", TableAction::Redownload);
-    let refreshable = item.kind == crate::gui::state::DownloadKind::Http && !completed;
+    if item.status == DownloadStatus::Blocked {
+        pick(ui, action, id, true, "Check file again", TableAction::ResumeOne);
+    } else {
+        pick(ui, action, id, item.status.can_start(), "Resume download", TableAction::Resume);
+    }
+    pick(ui, action, id, item.status.transferring(), "Stop download", TableAction::Stop);
+    pick(ui, action, id, !item.status.is_active(), "Redownload", TableAction::Redownload);
+    let refreshable = crate::gui::refresh::refreshable(item);
     pick(ui, action, id, refreshable, "Refresh download address...", TableAction::RefreshAddress);
     ui.separator();
     pick(ui, action, id, true, "Copy download link", TableAction::CopyLink);
@@ -515,6 +535,10 @@ mod tests {
     fn completed_files_move_between_sidebar_groups_and_stay_searchable() {
         let mut file = video();
         file.status = DownloadStatus::Completed;
+        assert!(matches_download(&file, CategoryFilter::VideoLibrary, None, "seaside"));
+        file.media.audio_only = true;
+        assert!(!matches_download(&file, CategoryFilter::VideoLibrary, None, ""));
+        file.media.audio_only = false;
         for query in ["seaside.mp4", "travel", "cdn.example", "films.example"] {
             assert!(matches_download(&file, CategoryFilter::FinishedIn(Category::Video), None, query));
         }
@@ -532,6 +556,12 @@ mod tests {
         file.kind = DownloadKind::Hls;
         file.referer = None;
         assert_eq!(media_list::source(&file), "HLS  ·  cdn.example.org");
+        file.audio_url = Some("https://cdn.example.org/audio.m4a".into());
+        assert_eq!(media_list::source(&file), "Stream  ·  cdn.example.org");
+        file.url = "https://cdn.example.org/stream.m3u8?token=secret".into();
+        assert_eq!(media_list::source(&file), "HLS  ·  cdn.example.org");
+        file.url = "https://cdn.example.org/stream.mpd?token=secret#height=1080".into();
+        assert_eq!(media_list::source(&file), "DASH  ·  cdn.example.org");
         file.kind = DownloadKind::Torrent;
         file.url = "magnet:?xt=urn:btih:example".into();
         assert_eq!(media_list::source(&file), "BitTorrent");

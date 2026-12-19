@@ -1,0 +1,219 @@
+//! Optional site extractor. Ask for structured format information only, with
+//! user configuration, plugins and remote components disabled. Klippo retains
+//! control of file names, transfers, privacy and any completion actions.
+use serde_json::Value;
+use url::Url;
+
+use super::discover::{estimate, media_extension, related, Variant, Video, MAX_ENTRIES};
+use super::{tools, Preferences};
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("").trim()
+}
+
+fn protected(value: &Value) -> bool {
+    value["has_drm"].as_bool() == Some(true)
+        || field(value, "has_drm") == "maybe"
+        || value["is_live"].as_bool() == Some(true)
+        || matches!(field(value, "live_status"), "is_live" | "is_upcoming" | "post_live")
+}
+
+fn format(f: &Value, base: &Url, seconds: u64) -> Option<(Variant, bool)> {
+    if protected(f)
+        || !matches!(field(f, "protocol"), "http" | "https" | "m3u8_native" | "m3u8" | "")
+        || f["fragments"].is_array() && !field(f, "protocol").starts_with("m3u8")
+    {
+        return None;
+    }
+    let address = related(base, field(f, "url"))?;
+    let ext = field(f, "ext");
+    if !media_extension(ext) || matches!(ext, "mpd" | "m3u8") {
+        return None;
+    }
+    let audio = field(f, "vcodec") == "none";
+    let silent = field(f, "acodec") == "none";
+    if audio && silent {
+        return None;
+    }
+    let bandwidth = (f["tbr"].as_f64().unwrap_or(0.) * 1000.) as u64;
+    let bytes = f["filesize"].as_u64().or(f["filesize_approx"].as_u64()).or_else(|| estimate(bandwidth, seconds));
+    Some((
+        Variant {
+            url: address.into(),
+            ext: ext.into(),
+            height: f["height"].as_u64().unwrap_or(0).min(32768) as u32,
+            bandwidth,
+            bytes,
+            audio_only: audio,
+            audio: None,
+            stream: field(f, "protocol").starts_with("m3u8"),
+            master: None,
+            format_id: field(f, "format_id").to_string(),
+        },
+        silent,
+    ))
+}
+fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
+    if !data.is_object() || protected(data) {
+        return None;
+    }
+    let page = related(original, field(data, "webpage_url")).or_else(|| {
+        if flat {
+            related(original, field(data, "url"))
+        } else {
+            Some(original.clone())
+        }
+    })?;
+    let mut video = Video::for_page(&page);
+    let info = &mut video.info;
+    if !field(data, "title").is_empty() {
+        info.title = field(data, "title").into();
+    }
+    info.channel = field(data, "channel").to_string();
+    if info.channel.is_empty() {
+        info.channel = field(data, "uploader").into();
+    }
+    info.duration = data["duration"].as_f64().unwrap_or(0.).round() as u64;
+    info.poster = related(&page, field(data, "thumbnail"))
+        .or_else(|| data["thumbnails"].as_array()?.iter().rev().find_map(|v| related(&page, field(v, "url"))))
+        .map(Into::into)
+        .unwrap_or_default();
+    let provider = ["extractor_key", "ie_key", "extractor"].iter().map(|k| field(data, k)).find(|s| !s.is_empty());
+    // Generic players often report just a basename ("index" or "watch-1"),
+    // which is unrelated across different pages. Match their media URLs.
+    if let Some(provider) = provider.filter(|_| !field(data, "id").is_empty()) {
+        let provider = provider.to_ascii_lowercase();
+        if !matches!(provider.as_str(), "generic" | "html5" | "html5mediaembed") {
+            info.source_id = format!("{}:{}", provider, field(data, "id"));
+        }
+    }
+    info.normalize();
+    if flat && !data["formats"].is_array() {
+        video.deferred = true;
+        return Some(video);
+    }
+    let formats: Vec<_> = data["formats"]
+        .as_array()
+        .map_or_else(|| vec![data], |items| items.iter().take(512).collect())
+        .into_iter()
+        .filter_map(|f| format(f, &page, info.duration))
+        .collect();
+    let has_audio = formats.iter().any(|(v, silent)| v.audio_only || !silent);
+    for (mut choice, silent) in formats.iter().cloned() {
+        if silent && has_audio {
+            let sound = formats
+                .iter()
+                .map(|(f, _)| f)
+                .filter(|f| {
+                    f.audio_only
+                        && f.stream == choice.stream
+                        && match choice.ext.as_str() {
+                            "webm" => f.ext == "webm",
+                            "mp4" | "m4v" => matches!(f.ext.as_str(), "m4a" | "mp4"),
+                            _ => false,
+                        }
+                })
+                .max_by_key(|f| f.bandwidth);
+            let Some(sound) = sound else {
+                continue;
+            };
+            choice.stream = true;
+            choice.audio = Some(sound.url.clone());
+            choice.bytes = choice.bytes.zip(sound.bytes).and_then(|(a, b)| a.checked_add(b));
+            choice.bandwidth = choice.bandwidth.saturating_add(sound.bandwidth);
+            choice.format_id = format!("{}+{}", choice.format_id, sound.format_id);
+        }
+        video.variants.push(choice);
+    }
+    video.variants.sort_by_key(|v| (v.audio_only, std::cmp::Reverse((v.height, v.bandwidth))));
+    video.variants.dedup_by(|a, b| a.url == b.url && a.audio == b.audio);
+    (!video.variants.is_empty()).then_some(video)
+}
+
+fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
+    let result: Value = serde_json::from_slice(data).map_err(|_| "The video helper returned an invalid response.")?;
+    if protected(&result) {
+        return Err("Live, upcoming and protected media are not supported.".into());
+    }
+    let videos: Vec<_> = if let Some(entries) = result["entries"].as_array() {
+        entries.iter().take(MAX_ENTRIES).filter_map(|item| parse_entry(item, base, true)).collect()
+    } else {
+        parse_entry(&result, base, false).into_iter().collect()
+    };
+    if videos.is_empty() {
+        return Err("No supported, unprotected formats found. Try capturing the video in your browser.".into());
+    }
+    Ok(videos)
+}
+
+pub(super) async fn inspect(url: &Url, prefs: &Preferences, flat: bool) -> Result<Vec<Video>, String> {
+    let mut cmd = tools::command(&prefs.extractor, "yt-dlp")?;
+    cmd.args([
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-remote-components",
+        "--no-cache-dir",
+        "--simulate",
+        "--no-warnings",
+        "--dump-single-json",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
+    ]);
+    if flat {
+        cmd.args(["--flat-playlist", "--playlist-end", &MAX_ENTRIES.to_string()]);
+    } else {
+        cmd.arg("--no-playlist");
+    }
+    cmd.arg("--").arg(url.as_str());
+    let out = tools::capture(&mut cmd, 16 * 1024 * 1024, 60, "yt-dlp").await?;
+    parse(&out, url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extractor_pairs_only_compatible_audio_and_rejects_live_and_drm() {
+        let url = Url::parse("https://video.example.org/abc").unwrap();
+        let data = br#"{"title":"Concert","id":"item","extractor_key":"Site","formats":[
+            {"url":"https://files.example.org/1080","format_id":"v","height":1080,"ext":"mp4","acodec":"none","filesize":5000},
+            {"url":"https://files.example.org/s","format_id":"s","ext":"m4a","vcodec":"none","filesize":10},
+            {"url":"https://files.example.org/w","format_id":"w","ext":"webm","vcodec":"none","tbr":400},
+            {"url":"https://files.example.org/protected","ext":"mp4","height":2160,"has_drm":true},
+            {"url":"file:///C:/bad","ext":"mp4","height":2160}
+        ]}"#;
+        let videos = parse(data, &url).unwrap();
+        assert_eq!(videos[0].info.source_id, "site:item");
+        assert_eq!(videos[0].variants.len(), 3);
+        let v = &videos[0].variants[0];
+        assert_eq!(v.bytes, Some(5010));
+        assert_eq!(v.format_id, "v+s");
+        assert_eq!(v.audio.as_deref(), Some("https://files.example.org/s"));
+        assert!(v.stream);
+        assert!(parse(br#"{"is_live":true}"#, &url).is_err());
+        assert!(parse(br#"{"has_drm":true}"#, &url).is_err());
+    }
+    #[test]
+    fn generic_filenames_do_not_identify_unrelated_videos() {
+        let url = Url::parse("https://video.example.org/news").unwrap();
+        let data = br#"{"id":"index","extractor":"generic","url":"/video.mp4","ext":"mp4"}"#;
+        let videos = parse(data, &url).unwrap();
+        assert!(videos[0].info.source_id.is_empty());
+        let data = br#"{"extractor":"html5","extractor_key":"HTML5MediaEmbed","id":"watch-1","formats":[
+            {"format_id":"0","ext":"mp4","protocol":"https","url":"/movie.mp4"}]}"#;
+        let videos = parse(data, &url).unwrap();
+        assert!(videos[0].info.source_id.is_empty());
+        assert_eq!(videos[0].variants[0].url, "https://video.example.org/movie.mp4");
+    }
+    #[test]
+    fn extractor_only_resolves_selected_playlist_entries_later() {
+        let url = Url::parse("https://video.example.org/playlist").unwrap();
+        let v=parse(br#"{"entries":[{"url":"https://video.example.org/one","title":"One","duration":70},null,{"url":"file:///bad"},{"url":"/two","title":"Two"}]}"#,&url).unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(v[0].deferred);
+        assert_eq!(v[0].info.duration, 70);
+        assert_eq!(v[1].info.page, "https://video.example.org/two");
+    }
+}

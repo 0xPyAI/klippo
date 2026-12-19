@@ -11,6 +11,37 @@ const cookieApi = {
 };
 const privateTab = { "tabs.get": async (id) => ({ id, incognito: true, url: "https://www.example.com/watch", title: "Private video" }) };
 
+test("diagnostics identify Brave and report the extension version and capture switch with no tab data", async () => {
+  const { bg, sentToHost } = withHost({
+    "runtime.getManifest": () => ({ version: "1.9.3" }),
+    "storage.local.get": async () => ({ enabled: false }),
+  });
+  bg.context.navigator.brave = { isBrave: async () => true };
+  await bg.context.handleMessage({ type: "status" }, {});
+  const diagnostic = sentToHost.find((message) => message.action === "ping");
+  assert.deepEqual(plain(diagnostic), { action: "ping", browser_info: { name: "Brave", version: "1.9.3", capture: false } });
+  delete bg.context.navigator.brave;
+  for (const [ua, expected] of [["Firefox/130", "Firefox"], ["Chrome/131 Edg/131", "Edge"], ["OPR/95", "Opera"], ["Vivaldi/8", "Vivaldi"]]) {
+    bg.context.navigator.userAgent = ua;
+    assert.equal((await bg.context.connectionInfo()).name, expected);
+  }
+});
+
+test("a missing private cookie store never falls back to the normal store", async () => {
+  const { bg } = withHost({ "cookies.getAllCookieStores": async () => [{ id: "0" }] });
+  assert.equal(await bg.context.cookieHeader("https://example.org", true), "");
+});
+
+test("preferred quality orders one video without hiding alternatives", () => {
+  const { bg } = withHost();
+  const variants = [{ quality: "2160p" }, { quality: "1080p" }, { quality: "720p" }, { audioOnly: true }];
+  const preferred = bg.context.preferredFirst(variants, "FullHd");
+  assert.equal(preferred[0].quality, "1080p");
+  assert.equal(preferred.length, 4);
+  assert.equal(bg.context.preferredFirst(variants, "Audio")[0].audioOnly, true);
+  assert.equal(variants[0].quality, "2160p");
+});
+
 /** A background whose native host records each message and answers "ok". */
 function withHost(api = {}) {
   const sentToHost = [];
@@ -35,6 +66,9 @@ test("a video of a private window goes to Klippo with the private window's cooki
   assert.deepEqual(answer, { ok: true });
   const download = sentToHost.find((msg) => msg.action === "download");
   assert.equal(download.cookies, "who=private");
+  assert.equal(download.private, true);
+  assert.equal(download.media.title, "Private video");
+  assert.equal(download.media.estimate, 5e6);
 });
 
 test("a video of a normal window goes with the normal cookies", async () => {
@@ -43,6 +77,7 @@ test("a video of a normal window goes with the normal cookies", async () => {
   await bg.context.addMedia(5, { key: url, url, kind: "file", mime: "video/mp4", size: 5e6, referer: "", name: "", time: Date.now() });
   await bg.context.downloadMedia(5, url, "https://www.example.com/watch");
   assert.equal(sentToHost.find((msg) => msg.action === "download").cookies, "who=normal");
+  assert.equal(sentToHost.find((msg) => msg.action === "download").private, false);
 });
 
 test("the playlist of a private window is read without cookies", async () => {

@@ -8,6 +8,7 @@ use eframe::egui::{self, pos2, vec2, Align, FontId, Layout, PopupCloseBehavior, 
 fn title(app: &KlippoApp) -> String {
     match app.selected_category {
         CategoryFilter::All => "All downloads".into(),
+        CategoryFilter::VideoLibrary => "Video library".into(),
         CategoryFilter::Category(c) => c.name(),
         CategoryFilter::Finished => "Completed".into(),
         CategoryFilter::Unfinished => "Unfinished".into(),
@@ -52,11 +53,22 @@ pub fn render_toolbar(app: &mut KlippoApp, ui: &mut Ui) {
                 add_commands(app, ui, true, width);
             }
             if app.show_toolbar && (!short || width >= 350.) {
-                let (icon, tooltip) =
-                    if app.settings.detailed_view { (Icon::List, "Show media list") } else { (Icon::Columns, "Show detailed table") };
+                let library = app.selected_category == CategoryFilter::VideoLibrary;
+                let (icon, tooltip) = if library {
+                    (Icon::List, "Return to all downloads")
+                } else if app.settings.detailed_view {
+                    (Icon::List, "Show media list")
+                } else {
+                    (Icon::Columns, "Show detailed table")
+                };
                 if icon_button(ui, icon, tooltip, look.text_secondary, 34.).clicked() {
-                    app.settings.detailed_view = !app.settings.detailed_view;
-                    app.save_settings_only();
+                    if library {
+                        app.selected_category = CategoryFilter::All;
+                        app.clear_selection();
+                    } else {
+                        app.settings.detailed_view = !app.settings.detailed_view;
+                        app.save_settings_only();
+                    }
                 }
             }
             if app.show_toolbar || app.status_filter.is_some() {
@@ -80,11 +92,13 @@ fn add_commands(app: &mut KlippoApp, ui: &mut Ui, small: bool, width: f32) {
     {
         app.open_add_url_dialog();
     }
-    if action_button(ui, Icon::Stream, "Grab stream", ButtonStyle::Outline, small || width < 510.)
-        .on_hover_text("Download a video from an HLS playlist (.m3u8)")
+    if action_button(ui, Icon::Stream, "Find videos", ButtonStyle::Outline, small || width < 510.)
+        .on_hover_text("Select formats or download videos from a page, HLS, DASH or playlist link")
         .clicked()
+        && !app.add.open
     {
-        app.grabber.open = true;
+        app.open_add_url_dialog();
+        crate::gui::video::inspector::open(app, ui.ctx(), false);
     }
 }
 
@@ -150,6 +164,7 @@ fn status_filter(app: &mut KlippoApp, ui: &mut Ui, small: bool) {
         (Some(Paused), "Paused"),
         (Some(Completed), "Completed"),
         (Some(Failed), "Failed"),
+        (Some(Blocked), "Check failed"),
         (Some(Cancelled), "Stopped"),
     ];
     let filtered = app.status_filter.is_some();
@@ -193,7 +208,7 @@ fn transfer_commands(app: &mut KlippoApp, ui: &mut Ui, width: f32, small: bool) 
     }
     let compact = small || width < 760.;
     let selected = |d: &&crate::gui::state::DownloadItem| app.selection.contains(&d.id);
-    let can_stop = app.downloads.iter().filter(selected).any(|d| d.status.is_active());
+    let can_stop = app.downloads.iter().filter(selected).any(|d| d.status.transferring());
     let can_resume = app.downloads.iter().filter(selected).any(|d| d.status.can_start());
     if can_stop && action_button(ui, Icon::Pause, "Pause", ButtonStyle::Outline, compact).clicked() {
         app.pause_selected();

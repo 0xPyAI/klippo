@@ -48,11 +48,12 @@ pub fn render_batch_download_modal(app: &mut KlippoApp, ctx: &Context) {
                     check_group(ui, &mut app.batch.auth_enabled, "Use authorization", |ui| auth_row((&mut app.batch.username, &mut app.batch.password), ui));
                 }
             }
+            ui.checkbox(&mut app.batch.private, "Private downloads · exclude from history and exports");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
                     if button(ui, true, "Cancel").clicked() {
-                        app.batch.open = false;
+                        app.batch.close();
                     }
                     ok = button(ui, !urls.is_empty(), "OK").clicked();
                 });
@@ -66,8 +67,7 @@ pub fn render_batch_download_modal(app: &mut KlippoApp, ctx: &Context) {
         }
     }
     if !is_open {
-        app.batch.open = false;
-        app.batch.choosing_queue = false;
+        app.batch.close();
     }
 }
 
@@ -193,6 +193,7 @@ fn add_all(app: &mut KlippoApp, queue: u32, start: bool) {
         let kind = if is_hls_url(url) { DownloadKind::Hls } else { DownloadKind::Http };
         let category = Category::from_filename(&filename);
         let new = NewDownload {
+            private: app.batch.private,
             url: url.clone(),
             category,
             filename,
@@ -205,13 +206,13 @@ fn add_all(app: &mut KlippoApp, queue: u32, start: bool) {
             ..Default::default()
         };
         // Batch files always go through a queue.
-        app.add_item(new, StartMode::Queue(queue));
+        app.insert_item(new, StartMode::Queue(queue));
     }
+    app.save_downloads();
     if start {
         app.start_queue(queue);
     }
     app.set_status(format!("Added {} files to \"{}\"", urls.len(), app.queue_name(queue)));
     app.batch.urls_text.clear();
-    app.batch.choosing_queue = false;
-    app.batch.open = false;
+    app.batch.close();
 }

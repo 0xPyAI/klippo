@@ -79,7 +79,7 @@ pub fn action_button(ui: &mut Ui, icon: Icon, label: &str, style: ButtonStyle, c
 pub fn status_color(look: &Theme, status: DownloadStatus) -> Color32 {
     match status {
         DownloadStatus::Completed => look.success,
-        DownloadStatus::Failed => look.danger,
+        DownloadStatus::Failed | DownloadStatus::Blocked => look.danger,
         DownloadStatus::Paused => look.warning,
         DownloadStatus::Queued | DownloadStatus::Cancelled => look.text_secondary,
         _ => look.accent,

@@ -17,6 +17,7 @@ pub mod ts2mp4;
 pub mod torrent;
 pub mod tracks;
 pub mod youtube;
+pub mod video;
 
 pub use segment::{Segment, SegmentStatus};
 pub use storage::DirectStorage;

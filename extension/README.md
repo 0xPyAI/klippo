@@ -26,6 +26,13 @@ saves a ZIP from this copy of Klippo, even offline. Click **Show in folder**
 to find it. If you already have the bundled files, **Open folder** and
 **Copy path** take you straight to the unpacked extension.
 
+With the 1.9.3 desktop app and extension, select **Test connection** in
+Klippo and open the **Klippo Integration** popup in the browser you want
+to check. Each browser reports its extension version and capture status.
+**Connected** indicates a reply in the last minute. If the version differs
+after a desktop update, replace the files in your unpacked folder with
+the new extension and reload it. **Repair** refreshes Windows registration.
+
 ## Brave, Chrome, Edge, Opera and Vivaldi
 
 1. Use the bundled `chromium` folder or extract the ZIP to a folder you can
@@ -73,6 +80,10 @@ form's fields.
   file that a web app builds in the page): only the browser can save them.
   When the browser has saved one, Klippo moves it to the folder of its
   category and lists it as complete; the browser's list keeps no entry.
+- The updated extension marks downloads from private windows as
+  **Private download**. Klippo keeps them out of saved history and exports.
+  Resume information lasts until Klippo exits. Saved files and partial
+  media can remain on disk.
 - A download in a private window uses that window's cookies (allow the
   extension in private windows first: "Allow in Incognito" in Chromium, "Run
   in Private Windows" in Firefox). When Chromium asks where to save a file in

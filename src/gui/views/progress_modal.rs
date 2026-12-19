@@ -7,6 +7,8 @@ use crate::gui::state::{format_bytes, DownloadKind, DownloadStatus, KlippoApp};
 use crate::gui::{icons, theme};
 
 enum ProgressAction {
+    Preview(u64),
+    Refresh(u64),
     Pause(u64),
     Resume(u64),
     Cancel(u64),
@@ -57,14 +59,20 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 let look = theme::current(ui.ctx());
                 let color = status_color(&look, item.status);
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
-                    icons::file_tile(ui.painter(), r, item.category, &look);
+                    if let Some(texture) = app.covers.item(app, ui.ctx(), item) {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(75., 42.), Sense::hover());
+                        crate::gui::video::covers::paint(ui, r, &texture);
+                    } else {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
+                        icons::file_tile(ui.painter(), r, item.category, &look);
+                    }
                     ui.add_space(5.);
                     ui.vertical(|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(&item.filename).font(theme::semibold(16.))).truncate())
                             .on_hover_text(&item.filename);
-                        ui.add(egui::Label::new(egui::RichText::new(&item.url).color(look.text_secondary)).truncate())
-                            .on_hover_text(&item.url);
+                        let link = crate::gui::state::display_link(&item.url, item.private);
+                        ui.add(egui::Label::new(egui::RichText::new(&link).color(look.text_secondary)).truncate())
+                            .on_hover_text(link);
                     });
                 });
                 ui.add_space(8.);
@@ -81,7 +89,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 });
                 let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.), Sense::hover());
                 progress_track(ui.painter(), bar, frac, color, look.progress_bg);
-                if let Some(error) = item.error_message.as_deref().filter(|_| item.status == DownloadStatus::Failed) {
+                if let Some(error) = item.error_message.as_deref().filter(|_| matches!(item.status, DownloadStatus::Failed | DownloadStatus::Blocked)) {
                     ui.colored_label(look.danger, error);
                 }
                 ui.add_space(10.);
@@ -119,7 +127,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                             let tip = format!("New downloads from {} get this limit", server.as_deref().unwrap_or("this server"));
                             if ui
                                 .add_enabled(
-                                    limit_on && server.is_some(),
+                                    limit_on && server.is_some() && !item.private,
                                     egui::Checkbox::new(&mut remember, "Remember the speed limit for this server"),
                                 )
                                 .on_hover_text(tip)
@@ -148,18 +156,30 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                     if button(ui, true, label).clicked() {
                         details = !details;
                     }
+                    if item.can_preview() && button(ui, true, "Preview").clicked() {
+                        actions.push(ProgressAction::Preview(id));
+                    }
+                    if item.status == DownloadStatus::Failed && crate::gui::refresh::refreshable(item)
+                        && button(ui, true, "Refresh link").clicked()
+                    {
+                        actions.push(ProgressAction::Refresh(id));
+                    }
                     right_buttons(ui, |ui| {
-                        if button(ui, item.status != DownloadStatus::Completed, "Cancel")
+                        if button(ui, item.status.transferring(), "Cancel")
                             .on_hover_text("Stop the download (it can be resumed later)")
                             .clicked()
                         {
                             actions.push(ProgressAction::Cancel(id));
                         }
-                        if item.status.is_active() {
+                        if item.status.transferring() {
                             if primary_button(ui, true, "Pause").clicked() {
                                 actions.push(ProgressAction::Pause(id));
                             }
-                        } else if primary_button(ui, item.status.can_start(), "Resume").clicked() {
+                        } else if item.status == DownloadStatus::Blocked {
+                            if primary_button(ui, true, "Check again").clicked() {
+                                actions.push(ProgressAction::Resume(id));
+                            }
+                        } else if item.status.can_start() && primary_button(ui, true, "Resume").clicked() {
                             actions.push(ProgressAction::Resume(id));
                         }
                     });
@@ -229,6 +249,8 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
     for action in actions {
         match action {
             ProgressAction::Pause(id) => app.pause_download(id),
+            ProgressAction::Preview(id) => app.preview_video(id, ctx),
+            ProgressAction::Refresh(id) => app.open_refresh_dialog(id),
             ProgressAction::Resume(id) => app.resume_download(id),
             ProgressAction::Cancel(id) => {
                 app.pause_download(id);

@@ -290,6 +290,7 @@ impl DownloadEngine {
     /// Probe remote HTTP server for size, range support, validators and file name.
     pub async fn probe_server(&mut self) -> Result<(), BoxError> {
         *self.status.write().await = EngineStatus::Connecting;
+        self.request.scope_credentials(&self.url);
 
         let client = self.request.build_client()?;
         let mut cancel_rx = self.cancel_rx.clone();
@@ -370,7 +371,7 @@ impl DownloadEngine {
         }
 
         self.storage = Some(DirectStorage::new(&self.output_path, self.total_size));
-        self.resume_manager = ResumeManager::new(&self.output_path);
+        self.resume_manager = ResumeManager::new(&self.output_path).with_session(self.request.private_session.clone());
 
         let mut info = self.info.lock().unwrap();
         *info = EngineInfo {
@@ -411,7 +412,11 @@ impl DownloadEngine {
             let dir = self.output_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             // Never clobber an unrelated file that happens to share the server's name.
             let candidate = http::unique_path(&dir.join(&name), |p| {
-                p.exists() && !ResumeManager::state_path_for(p).exists()
+                if self.request.private_session.is_some() {
+                    p.exists() || ResumeManager::state_path_for(p).exists()
+                } else {
+                    p.exists() && !ResumeManager::state_path_for(p).exists()
+                }
             });
             self.suggested_filename = candidate
                 .file_name()

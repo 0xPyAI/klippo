@@ -235,6 +235,7 @@ impl KlippoApp {
         self.downloads
             .iter()
             .filter(|d| d.queue == Some(queue) && d.status.can_start() && !self.queue_skip.contains(&d.id))
+            .filter(|d| self.refresh.as_ref().is_none_or(|r| r.id != d.id))
             .filter(|d| d.status != DownloadStatus::Failed || d.retries_done < retries)
             .filter(|d| self.retry_not_before.get(&d.id).is_none_or(|t| now >= *t))
             .map(|d| d.id)
@@ -275,7 +276,8 @@ impl KlippoApp {
                     && d.retries_done < cfg.retries
                     && !self.queue_skip.contains(&d.id)
             });
-            if active == 0 && waiting.is_empty() && !pending_retry && !self.sync_checks_pending(queue) {
+            let recovering = self.refresh.as_ref().and_then(|r| self.item(r.id)).is_some_and(|d| d.queue == Some(queue));
+            if active == 0 && waiting.is_empty() && !pending_retry && !recovering && !self.sync_checks_pending(queue) {
                 let did_work = self.queue_did_work.remove(&queue);
                 if cfg.stop_when_done || !did_work {
                     self.running_queues.remove(&queue);
@@ -288,6 +290,10 @@ impl KlippoApp {
     }
 
     fn on_queue_complete(&mut self, cfg: &QueueConfig) {
+        if self.downloads.iter().any(|d| d.queue == Some(cfg.id) && d.status == DownloadStatus::Blocked) {
+            self.set_status(format!("{} has files that failed verification. Check them before continuing.", cfg.name));
+            return;
+        }
         self.set_status(format!("{}: processing is complete", cfg.name));
         if self.settings.sound_alerts && self.settings.sound_queue_done {
             system::play_sound(SoundEvent::QueueComplete, &self.settings.sound_queue_done_path);
@@ -301,7 +307,9 @@ impl KlippoApp {
         if cfg.hangup_when_done || self.settings.hangup_when_done {
             system::hang_up_connections();
         }
-        if cfg.exit_when_done {
+        if cfg.exit_when_done && self.converting() {
+            self.quit_when_done = true;
+        } else if cfg.exit_when_done {
             self.exit_confirmed = true;
             self.pending_exit = true;
         }

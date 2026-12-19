@@ -198,6 +198,7 @@ static USER_CATEGORIES: std::sync::RwLock<Vec<UserCategory>> = std::sync::RwLock
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CategoryFilter {
     All,
+    VideoLibrary,
     Category(Category),
     Unfinished,
     Finished,
@@ -218,6 +219,7 @@ impl CategoryFilter {
         [Self::All, Self::Category(item.category), state, subcategory]
             .into_iter()
             .chain(item.queue.map(Self::Queue))
+            .chain(item.is_video().then_some(Self::VideoLibrary))
     }
 }
 
@@ -226,6 +228,10 @@ pub enum DownloadStatus {
     Queued,
     Connecting,
     Downloading,
+    Merging,
+    Converting,
+    Verifying,
+    Blocked,
     Paused,
     Completed,
     Failed,
@@ -238,6 +244,10 @@ impl DownloadStatus {
             DownloadStatus::Queued => "Queued",
             DownloadStatus::Connecting => "Connecting",
             DownloadStatus::Downloading => "Downloading",
+            DownloadStatus::Merging => "Merging",
+            DownloadStatus::Converting => "Converting",
+            DownloadStatus::Verifying => "Verifying",
+            DownloadStatus::Blocked => "Check failed",
             DownloadStatus::Paused => "Paused",
             DownloadStatus::Completed => "Completed",
             DownloadStatus::Failed => "Failed",
@@ -246,7 +256,15 @@ impl DownloadStatus {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self, DownloadStatus::Connecting | DownloadStatus::Downloading)
+        matches!(self, Self::Connecting | Self::Downloading | Self::Merging | Self::Converting | Self::Verifying)
+    }
+
+    pub fn has_finished_file(&self) -> bool {
+        matches!(self, Self::Completed | Self::Blocked | Self::Verifying)
+    }
+
+    pub fn transferring(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Downloading)
     }
 
     /// Can be started or resumed.
@@ -307,6 +325,12 @@ impl SegmentSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadItem {
+    #[serde(default, skip_serializing_if = "crate::core::video::Media::is_empty")]
+    pub media: crate::core::video::Media,
+    #[serde(skip)]
+    pub private: bool,
+    #[serde(skip)]
+    pub(crate) private_session: Option<crate::core::resume::PrivateSession>,
     pub id: u64,
     pub url: String,
     pub filename: String,
@@ -353,6 +377,9 @@ pub struct DownloadItem {
     /// Automatic queue retries used after errors.
     #[serde(default)]
     pub retries_done: u32,
+    /// Preserve an approved restart if Download Later spans an app restart.
+    #[serde(default)]
+    pub restart_requested: bool,
     /// Stream session recorded by the browser for a YouTube download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<YoutubeSpec>,
@@ -461,6 +488,7 @@ impl DownloadItem {
     /// Files to delete when an unfinished download is removed.
     pub fn temp_paths(&self) -> Vec<PathBuf> {
         match self.kind {
+            DownloadKind::Http if self.private => vec![self.save_path.clone()],
             DownloadKind::Http => vec![self.save_path.clone(), ResumeManager::state_path_for(&self.save_path)],
             DownloadKind::Hls => vec![HLSGrabber::temp_dir_for(&self.save_path)],
             DownloadKind::Youtube => vec![YoutubeGrabber::parts_dir_for(&self.save_path)],
@@ -468,7 +496,9 @@ impl DownloadItem {
             DownloadKind::Torrent => {
                 let mut paths = vec![crate::core::torrent::TorrentGrabber::work_dir_for(&self.save_path)];
                 let settings = crate::core::torrent::TorrentSettings { data_dir: app_data_dir(), ..Default::default() };
-                paths.extend(self.torrent.as_ref().and_then(|t| settings.metadata_file(&t.info_hash)));
+                if !self.private {
+                    paths.extend(self.torrent.as_ref().and_then(|t| settings.metadata_file(&t.info_hash)));
+                }
                 paths
             }
         }
@@ -653,6 +683,7 @@ impl PanelSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub video: crate::core::video::Preferences,
     pub default_dir: PathBuf,
     pub category_dirs: HashMap<Category, PathBuf>,
     pub max_connections: usize,
@@ -895,6 +926,7 @@ impl Default for AppSettings {
         let temp_dir = app_data_dir().join("Temp");
 
         Self {
+            video: Default::default(),
             default_dir,
             category_dirs,
             max_connections: 8,
@@ -1261,6 +1293,23 @@ pub fn server_of(url: &str) -> Option<String> {
     url::Url::parse(url.trim()).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
+/// Do not put signed query parameters, credentials or private locations in
+/// list tooltips or the progress and completion windows. Copy link is explicit.
+pub fn display_link(link: &str, private: bool) -> String {
+    if private {
+        return "Private download".into();
+    }
+    let Ok(mut url) = url::Url::parse(link.trim()) else { return "Local file".into() };
+    if !matches!(url.scheme(), "http" | "https" | "ftp") {
+        return if url.scheme() == "magnet" { "Magnet link" } else { "Local file" }.into();
+    }
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
 pub fn app_data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata).join("Klippo")
@@ -1303,6 +1352,8 @@ pub fn load_settings() -> AppSettings {
 pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
     let dir = app_data_dir();
     let _ = fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    super::privacy::upgrade(&dir);
     let settings = load_settings();
 
     let downloads = {
@@ -1315,7 +1366,10 @@ pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
             if item.legacy_in_queue && item.queue.is_none() {
                 item.queue = Some(MAIN_QUEUE);
             }
-            if item.status.is_active() {
+            if item.status == DownloadStatus::Verifying {
+                item.status = DownloadStatus::Blocked;
+                item.error_message = Some("Verification was interrupted. Check the file again.".into());
+            } else if item.status.is_active() {
                 item.status = DownloadStatus::Paused;
             }
             item.speed_bps = 0.0;
@@ -1347,15 +1401,14 @@ pub(crate) fn replace_file(path: &Path, data: &str) -> std::io::Result<()> {
 /// When the power fails, the data of the new file can still be in memory, and
 /// the file is then empty or damaged after the restart. The backup was written
 /// at the save before, so it is complete: `read_with_backup` uses it then.
-fn write_atomic(path: &Path, data: &str) {
+fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
+    let protected = super::privacy::encode(data)?;
     let tmp = sibling(path, "tmp");
-    if fs::write(&tmp, data).is_err() {
-        return;
-    }
+    fs::write(&tmp, protected)?;
     if path.exists() {
-        let _ = fs::rename(path, sibling(path, "bak"));
+        fs::rename(path, sibling(path, "bak"))?;
     }
-    let _ = fs::rename(&tmp, path);
+    fs::rename(&tmp, path)
 }
 
 /// Reads a JSON file that `write_atomic` wrote: the value and the text. When
@@ -1364,14 +1417,14 @@ fn write_atomic(path: &Path, data: &str) {
 /// next save does not put it in the place of the good backup.
 fn read_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(T, String)> {
     let read = |file: &Path| -> Option<(T, String)> {
-        let data = fs::read_to_string(file).ok()?;
+        let data = super::privacy::read(file).ok()?;
         let value = serde_json::from_str(&data).ok()?;
         Some((value, data))
     };
     if let Some(found) = read(path) {
         return Some(found);
     }
-    if path.exists() {
+    if path.exists() && !super::privacy::locked() {
         let _ = fs::rename(path, sibling(path, "bad"));
     }
     read(&sibling(path, "bak"))
@@ -1387,15 +1440,17 @@ fn settings_for_disk(settings: &AppSettings) -> std::borrow::Cow<'_, AppSettings
     std::borrow::Cow::Owned(copy)
 }
 
+fn history(downloads: &[DownloadItem]) -> Vec<&DownloadItem> {
+    downloads.iter().filter(|item| !item.private).collect()
+}
+
 pub fn save_state_to_disk(downloads: &[DownloadItem], settings: &AppSettings) {
-    let dir = app_data_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string_pretty(settings_for_disk(settings).as_ref()) {
-        write_atomic(&dir.join("settings.json"), &json);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(downloads) {
-        write_atomic(&dir.join("downloads.json"), &json);
-    }
+    super::privacy::save(|| {
+        let dir = app_data_dir();
+        fs::create_dir_all(&dir)?;
+        write_atomic(&dir.join("settings.json"), &serde_json::to_string(settings_for_disk(settings).as_ref())?)?;
+        write_atomic(&dir.join("downloads.json"), &serde_json::to_string(&history(downloads))?)
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1420,17 +1475,23 @@ pub enum ProbeState {
     Failed { url: String, error: String },
 }
 
-/// A download is added in two steps: the address first, then its file info.
+/// A media address can open the video picker before file info.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AddStep {
     #[default]
     Address,
+    Inspect,
     Info,
 }
 
 /// State of the "Enter new address to download" / "Download File Info" dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
+    pub(crate) torrent_session: crate::core::resume::PrivateSession,
+    pub reveal_url: bool,
+    pub media: crate::core::video::Media,
+    pub space: super::video::SpaceCheck,
+    pub private: bool,
     pub open: bool,
     pub step: AddStep,
     /// The download that started while the dialog is open (an early start).
@@ -1460,6 +1521,7 @@ pub struct AddDialog {
     pub url_changed_at: Option<Instant>,
     /// What to do if the address is already in the list.
     pub dup_action: DuplicateAction,
+    pub overwrite_confirmed: Option<u64>,
     pub dup_remember: bool,
     /// The address field already got keyboard focus.
     pub focused: bool,
@@ -1491,6 +1553,35 @@ pub struct AddDialog {
     pub torrent_choice: Vec<bool>,
 }
 
+impl AddDialog {
+    fn clear_capture(&mut self) {
+        self.cookies = None;
+        self.referer = None;
+        self.browser_proxy = None;
+        self.user_agent = None;
+        self.from_browser = false;
+        self.youtube = None;
+        self.audio_url = None;
+        self.post_data = None;
+        self.post_type = None;
+        self.master_url = None;
+        if self.step == AddStep::Info {
+            self.username.clear();
+            self.password.clear();
+            self.auth_enabled = false;
+        }
+    }
+
+    /// A remembered overwrite preference applies to the exact address only.
+    pub fn duplicate_choice(&self, existing: u64, exact: bool) -> DuplicateAction {
+        if !exact && self.dup_action == DuplicateAction::Overwrite && self.overwrite_confirmed != Some(existing) {
+            DuplicateAction::Numbered
+        } else {
+            self.dup_action
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GrabberDialog {
     pub open: bool,
@@ -1510,6 +1601,7 @@ pub enum BatchMode {
 
 #[derive(Debug, Clone)]
 pub struct BatchDialog {
+    pub private: bool,
     pub open: bool,
     pub mode: BatchMode,
     pub urls_text: String,
@@ -1536,6 +1628,7 @@ impl Default for BatchDialog {
     fn default() -> Self {
         Self {
             open: false,
+            private: false,
             mode: BatchMode::Pattern,
             urls_text: String::new(),
             pattern: String::new(),
@@ -1557,6 +1650,18 @@ impl Default for BatchDialog {
 }
 
 impl BatchDialog {
+    pub fn close(&mut self) {
+        if self.private || self.from_browser {
+            *self = Self::default();
+        } else {
+            self.open = false;
+            self.choosing_queue = false;
+            self.auth_enabled = false;
+            self.username.clear();
+            self.password.clear();
+        }
+    }
+
     /// Expands the pattern (or the URL list) into addresses.
     pub fn urls(&self) -> Vec<String> {
         match self.mode {
@@ -1676,6 +1781,11 @@ impl HashAlgo {
 /// What a new download needs, from any source (dialog, batch, browser).
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {
+    pub(crate) torrent_session: Option<crate::core::resume::PrivateSession>,
+    pub media: crate::core::video::Media,
+    /// An explicit folder wins over automatic video subfolders.
+    pub explicit_dir: bool,
+    pub private: bool,
     pub url: String,
     pub filename: String,
     pub filename_auto: bool,
@@ -1719,15 +1829,7 @@ pub enum StartMode {
 pub fn is_hls_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
-    path.ends_with(".m3u8") || path.ends_with(".m3u")
-}
-
-/// The download in `list` with the address `url` (the "Duplicate download
-/// link"). `started` is the download that "Download File Info" started while it
-/// shows: it is not a duplicate of itself.
-fn duplicate_in<'a>(list: &'a [DownloadItem], url: &str, started: Option<u64>) -> Option<&'a DownloadItem> {
-    let url = url.trim();
-    list.iter().find(|d| d.url == url && Some(d.id) != started)
+    path.ends_with(".m3u8") || path.ends_with(".m3u") || path.ends_with(".mpd")
 }
 
 /// Whether a download that just finished is the one "Download File Info" started
@@ -1742,10 +1844,10 @@ fn early_download_waits(dialog_open: bool, started: Option<u64>, finished: u64) 
 pub fn hls_filename(name: &str) -> String {
     let lower = name.to_lowercase();
     // The download keeps the name; it becomes .mp4, .m4a or .ts to match the stream.
-    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") {
+    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") || lower.ends_with(".webm") {
         return name.to_string();
     }
-    let stem = [".m3u8", ".m3u"]
+    let stem = [".m3u8", ".m3u", ".mpd"]
         .iter()
         .find_map(|ext| lower.ends_with(ext).then(|| &name[..name.len() - ext.len()]))
         .unwrap_or(name);
@@ -1775,6 +1877,10 @@ pub struct KlippoApp {
 
     // Dialogs
     pub add: AddDialog,
+    pub inspector: Option<super::video::inspector::Inspector>,
+    pub covers: super::video::covers::Covers,
+    pub preview: Option<super::video::preview::Preview>,
+    pub converter: Option<super::video::converter::Converter>,
     pub pending_adds: VecDeque<IpcMessage>,
     pub grabber: GrabberDialog,
     pub site_grabber: crate::gui::views::site_grabber_modal::SiteGrabberDialog,
@@ -1812,6 +1918,7 @@ pub struct KlippoApp {
     pub show_exit_confirm: bool,
 
     pub file_hashes: HashMap<u64, HashState>,
+    pub(super) verifications: HashMap<u64, super::safety::Verification>,
 
     // Site logins editor state
     pub site_login_edit_idx: Option<usize>,
@@ -1877,6 +1984,9 @@ pub struct KlippoApp {
     pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::gui::update::UpdateStatus>>,
     /// The running check is the weekly one: a new version shows a balloon.
     pub(crate) update_auto: bool,
+    pub(crate) update_transfer: crate::gui::update::Transfer,
+    /// An approved installer is handed to the outer GUI runner on shutdown.
+    pub(crate) install_tx: Option<std::sync::mpsc::Sender<crate::gui::update::PreparedInstaller>>,
     /// The limit for all downloads that the engine has now (bytes/sec, 0 = none).
     pub(crate) applied_limit_bps: Option<u64>,
     /// When the speed rules were last looked at.
@@ -1935,6 +2045,10 @@ impl KlippoApp {
             sort: None,
 
             add: AddDialog::default(),
+            inspector: None,
+            covers: Default::default(),
+            preview: None,
+            converter: None,
             pending_adds: VecDeque::new(),
             grabber: GrabberDialog::default(),
             site_grabber: Default::default(),
@@ -1964,6 +2078,7 @@ impl KlippoApp {
             show_exit_confirm: false,
 
             file_hashes: HashMap::new(),
+            verifications: HashMap::new(),
 
             site_login_edit_idx: None,
             site_login_url: String::new(),
@@ -2010,6 +2125,8 @@ impl KlippoApp {
             update_status: None,
             update_rx: None,
             update_auto: false,
+            update_transfer: Default::default(),
+            install_tx: None,
             applied_limit_bps: Some(limit_bps),
             speed_rules_checked: None,
             power_checked: None,
@@ -2084,12 +2201,25 @@ impl KlippoApp {
     /// Applies "Overwrite" or "use the existing download" to a duplicate link.
     /// Returns true when the existing entry handled the request.
     fn handle_duplicate(&mut self, existing: u64, action: DuplicateAction, mode: StartMode, new: &NewDownload) -> bool {
+        // Different transfer engines cannot share partial files. Also keep
+        // active verification and conversion jobs in control of their target.
+        let Some(item) = self.item(existing) else { return false };
+        if item.kind != new.kind || self.converting_item(existing) || (item.status.is_active() && !item.status.transferring()) {
+            return false;
+        }
         match action {
             DuplicateAction::Ask | DuplicateAction::Numbered => false,
             DuplicateAction::ResumeExisting => {
-                let completed = self.item(existing).is_some_and(|d| d.status == DownloadStatus::Completed);
-                if completed {
+                if item.status == DownloadStatus::Completed {
                     self.show_complete_dialog = Some(existing);
+                } else if item.status.can_start() && crate::gui::refresh::refreshable(item)
+                    && (item.url != new.url || item.youtube != new.youtube || item.audio_url != new.audio_url || item.cookies != new.cookies)
+                {
+                    self.open_refresh_dialog(existing);
+                    if let (Some(r), StartMode::Queue(q)) = (&mut self.refresh, mode) {
+                        r.queue_after = Some(q);
+                    }
+                    self.refresh_check(crate::gui::refresh::NewAddress::from_new(new));
                 } else {
                     match mode {
                         StartMode::Queue(q) => self.set_queue(&[existing], Some(q)),
@@ -2102,9 +2232,12 @@ impl KlippoApp {
             DuplicateAction::Overwrite => {
                 // Reuse the entry so the old run releases the file first.
                 if let Some(item) = self.item_mut(existing) {
-                    item.referer = new.referer.clone().or(item.referer.take());
-                    item.cookies = new.cookies.clone().or(item.cookies.take());
-                    item.user_agent = new.user_agent.clone().or(item.user_agent.take());
+                    if matches!(new.kind, DownloadKind::Http | DownloadKind::Hls | DownloadKind::Youtube) {
+                        crate::gui::refresh::apply_address(item, &crate::gui::refresh::NewAddress::from_new(new));
+                        item.total_size = new.total_size;
+                        item.subtitles.clone_from(&new.subtitles);
+                        item.server_version = None;
+                    }
                     if new.username.is_some() {
                         item.username = new.username.clone();
                         item.password = new.password.clone();
@@ -2122,7 +2255,7 @@ impl KlippoApp {
                         if let Some(item) = self.item(existing) {
                             for path in item.temp_paths().into_iter().filter(|p| *p != item.save_path) {
                                 if path.is_dir() {
-                                    let _ = fs::remove_dir_all(&path);
+                                    let _ = crate::core::video::resume::discard_directory(&path);
                                 } else {
                                     let _ = fs::remove_file(&path);
                                 }
@@ -2163,12 +2296,29 @@ impl KlippoApp {
     }
 
     pub fn open_add_dialog_with(&mut self, msg: &IpcMessage) {
+        self.prepare_add_dialog(msg);
+        if matches!(self.add.kind, DownloadKind::Http | DownloadKind::Hls) && super::video::inspector::inspect_incoming(msg) {
+            self.add.step = AddStep::Inspect;
+        } else {
+            self.start_add_early();
+        }
+    }
+
+    pub(crate) fn open_inspected_video(&mut self, msg: &IpcMessage) {
+        self.prepare_add_dialog(msg);
+    }
+
+    fn prepare_add_dialog(&mut self, msg: &IpcMessage) {
         self.reset_add_dialog();
         self.add.url = msg.url.trim().to_string();
+        self.on_add_url_changed();
         self.add.referer = msg.referer.clone();
         self.add.cookies = msg.cookies.clone();
         self.add.user_agent = msg.user_agent.clone();
-        self.on_add_url_changed();
+        self.add.media = msg.media.clone();
+        if let Some(yt) = &msg.youtube {
+            self.add.media.read_youtube(yt);
+        }
         if let Some(ref f) = msg.filename {
             let clean = http::sanitize_filename(f);
             if !clean.is_empty() {
@@ -2210,23 +2360,29 @@ impl KlippoApp {
             }
             self.add.audio_url = Some(audio.clone());
         }
+        if self.add.media.audio_only {
+            self.add.category = Category::Music;
+        }
+        self.update_add_dir_for_category();
         if let Some(ref d) = msg.dir {
             self.add.dir = PathBuf::from(d);
             self.add.dir_edited = true;
         }
         self.add.master_url = msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://"));
         self.add.from_browser = msg.from_browser;
+        self.add.private = msg.private;
         self.add.browser_proxy = msg.browser_proxy.clone();
         self.add.post_data = msg.post_data.clone();
         self.add.post_type = msg.post_type.clone();
-        // Links from the browser, the clipboard or the command line go straight to the file info.
+        // Resolved browser captures and explicit file requests go directly to file info.
         self.add.step = AddStep::Info;
         self.add.to_front = true;
         self.add.open = true;
-        self.start_add_early();
     }
 
     pub fn on_add_url_changed(&mut self) {
+        self.add.overwrite_confirmed = None;
+        self.add.media = Default::default();
         let url = self.add.url.trim().to_string();
         if !self.add.filename_edited {
             self.add.filename = http::filename_from_url(&url).unwrap_or_else(|| "download".to_string());
@@ -2248,14 +2404,10 @@ impl KlippoApp {
             self.add.category = Category::Video;
             self.update_add_dir_for_category();
         }
-        // A recorded YouTube session, audio stream or form belongs to the address it came with.
-        self.add.youtube = None;
-        self.add.audio_url = None;
-        self.add.post_data = None;
-        self.add.post_type = None;
-        self.add.master_url = None;
+        self.add.clear_capture();
         self.add.tracks = crate::gui::streams::TracksState::Idle;
         self.add.torrent = crate::gui::torrents::TorrentProbe::Idle;
+        self.add.torrent_session = Default::default();
         self.add.torrent_choice.clear();
         if self.add.kind == DownloadKind::Torrent && !self.add.filename_edited {
             self.name_add_torrent(crate::core::torrent::display_name(&url));
@@ -2266,12 +2418,12 @@ impl KlippoApp {
 
     pub fn update_add_dir_for_category(&mut self) {
         if !self.add.dir_edited {
-            self.add.dir = self.settings.category_dir(self.add.category);
+            self.add.dir = self.settings.media_directory(self.add.category, self.add.kind, &self.add.url, &self.add.media);
         }
     }
 
     pub fn add_dialog_duplicate(&self) -> Option<&DownloadItem> {
-        duplicate_in(&self.downloads, &self.add.url, self.add.started_id)
+        self.media_duplicate(&self.add.url, &self.add.media, self.add.private, self.add.started_id)
     }
 
     /// The proxy from Options > Proxy / Socks for `url`.
@@ -2351,12 +2503,13 @@ impl KlippoApp {
             Some(i) => post_body(i.post_data.as_deref(), i.post_type.as_deref()),
             None => post_body(self.add.post_data.as_deref(), self.add.post_type.as_deref()),
         };
+        options.scope_credentials(url);
         options
     }
 
     /// Sends a probe for the dialog URL once typing has paused.
     pub fn tick_add_probe(&mut self) {
-        if !self.add.open || self.add.kind != DownloadKind::Http {
+        if !self.add.open || self.inspector.is_some() || self.add.kind != DownloadKind::Http {
             return;
         }
         let url = self.add.url.trim().to_string();
@@ -2389,7 +2542,7 @@ impl KlippoApp {
                     self.add.category = Category::from_filename(&info.filename);
                     self.update_add_dir_for_category();
                 }
-                let is_playlist = info.content_type.as_deref().is_some_and(|ct| ct.to_lowercase().contains("mpegurl"));
+                let is_playlist = info.content_type.as_deref().is_some_and(crate::core::video::discover::manifest_type);
                 if is_playlist {
                     self.add.kind = DownloadKind::Hls;
                     if !self.add.filename_edited {
@@ -2436,6 +2589,10 @@ impl KlippoApp {
             filename = "download".to_string();
         }
         let mut new = NewDownload {
+            torrent_session: None,
+            private: self.add.private,
+            media: self.add.media.clone(),
+            explicit_dir: true,
             url: self.add.url.trim().to_string(),
             filename,
             // Let the server name the file if neither the user nor a probe did.
@@ -2450,7 +2607,7 @@ impl KlippoApp {
             cookies: self.add.cookies.clone(),
             user_agent: self.add.user_agent.clone(),
             description: self.add.description.clone(),
-            total_size,
+            total_size: total_size.or(self.add.media.estimate),
             resumable,
             youtube: self.add.youtube.clone(),
             audio_url: self.add.audio_url.clone(),
@@ -2476,7 +2633,7 @@ impl KlippoApp {
         }
         // Keep the "Remember this path" checkbox state for the next dialog, so it
         // opens already checked when the user left it checked last time.
-        if self.settings.remember_path_default != self.add.remember_path {
+        if !self.add.private && self.settings.remember_path_default != self.add.remember_path {
             self.settings.remember_path_default = self.add.remember_path;
             self.save_settings_only();
         }
@@ -2485,23 +2642,23 @@ impl KlippoApp {
             return;
         }
         let new = self.new_download_from_dialog();
-        if self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited) {
+        if !self.add.private && self.add.dir_edited && (self.add.remember_path || self.settings.remember_last_path) {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
-        if let Some(existing) = self.downloads.iter().find(|d| d.url == new.url).map(|d| d.id) {
-            let action = self.add.dup_action;
-            if self.add.dup_remember {
+        if let Some((existing, exact)) = self.media_duplicate(&new.url, &new.media, new.private, None).map(|d| (d.id, d.url == new.url)) {
+            let action = self.add.duplicate_choice(existing, exact);
+            if self.add.dup_remember && !new.private {
                 self.settings.duplicate_action = action;
                 self.save_settings_only();
             }
             if self.handle_duplicate(existing, action, mode, &new) {
-                self.add.open = false;
+                self.reset_add_dialog();
                 return;
             }
         }
         let id = self.add_item(new, mode);
-        self.add.open = false;
+        self.reset_add_dialog();
         if mode == StartMode::Now && self.settings.show_progress_window {
             self.show_progress_window(id);
             // Bring the progress window to the front and keep it there, so it does
@@ -2515,19 +2672,13 @@ impl KlippoApp {
         if let Some(id) = self.add.started_id.take() {
             self.delete_downloads(&[id], false);
         }
-        // The metadata that the dialog kept for a torrent nobody downloads.
-        if let crate::gui::torrents::TorrentProbe::Done(ref info) = self.add.torrent {
-            let listed = self.downloads.iter().any(|d| d.torrent.as_ref().is_some_and(|t| t.info_hash.eq_ignore_ascii_case(&info.info_hash)));
-            if let Some(path) = self.settings.torrent_settings().metadata_file(&info.info_hash).filter(|_| !listed) {
-                let _ = fs::remove_file(path);
-            }
-        }
-        self.add.open = false;
+        self.reset_add_dialog();
+        self.inspector = None;
     }
 
     /// The user answered "Download File Info" for a download that already runs.
     fn finish_early_add(&mut self, id: u64, mode: StartMode) {
-        if self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited) {
+        if !self.add.private && self.add.dir_edited && (self.add.remember_path || self.settings.remember_last_path) {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
@@ -2547,7 +2698,7 @@ impl KlippoApp {
         // A finished file cannot be queued, so the mode no longer applies.
         if let Some(path) = self.add.early_done.take() {
             self.on_download_completed(id, path);
-            self.add.open = false;
+            self.reset_add_dialog();
             self.save_downloads();
             return;
         }
@@ -2560,25 +2711,49 @@ impl KlippoApp {
             // submit_add_dialog), not behind the browser or seemingly minimized.
             self.progress_front = Some(id);
         }
-        self.add.open = false;
+        self.reset_add_dialog();
         self.save_downloads();
     }
 
     /// Adds a download to the list and starts or queues it.
     pub fn add_item(&mut self, new: NewDownload, mode: StartMode) -> u64 {
+        let id = self.insert_item(new, mode);
+        self.save_downloads();
+        if mode == StartMode::Now {
+            self.start_item(id, false);
+        }
+        id
+    }
+
+    /// A playlist can insert many items before saving the encrypted list once.
+    pub(crate) fn insert_item(&mut self, mut new: NewDownload, mode: StartMode) -> u64 {
+        if let Some(torrent) = new.torrent.as_ref().filter(|_| !new.private) {
+            if let Some(bytes) = new.torrent_session.as_ref().and_then(|s| s.torrent()) {
+                self.settings.torrent_settings().keep_metadata(torrent, &bytes, None);
+            }
+        }
+        if let Some(yt) = &new.youtube {
+            new.media.read_youtube(yt);
+        }
+        if !new.explicit_dir && new.dir == self.settings.category_dir(new.category) {
+            new.dir = self.settings.media_directory(new.category, new.kind, &new.url, &new.media);
+        }
         let id = self.next_id;
         self.next_id += 1;
 
-        let save_path = self.unique_save_path(&new.dir.join(&new.filename), None);
+        let save_path = self.new_item_path(&new.dir.join(&new.filename), new.kind);
         let filename = save_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(new.filename);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         // "Remember the speed limit for this server" in a progress window.
         let speed_limit_kbps = if new.kind == DownloadKind::Http { self.settings.remembered_limit(&new.url).unwrap_or(0) } else { 0 };
 
         let item = DownloadItem {
+            media: new.media,
+            private: new.private,
+            private_session: new.private.then(|| new.torrent_session.take().unwrap_or_default()),
             id,
             url: new.url,
-            category: if new.kind == DownloadKind::Hls { Category::Video } else { new.category },
+            category: if new.kind == DownloadKind::Hls && new.category != Category::Music { Category::Video } else { new.category },
             filename,
             save_path,
             total_size: new.total_size,
@@ -2607,6 +2782,7 @@ impl KlippoApp {
             password: new.password,
             description: new.description,
             retries_done: 0,
+            restart_requested: false,
             youtube: new.youtube,
             audio_url: new.audio_url,
             move_to: None,
@@ -2627,20 +2803,21 @@ impl KlippoApp {
         self.downloads.push(item);
         self.select_only(id);
         self.reveal_row = Some(id);
-        self.save_downloads();
-
-        if mode == StartMode::Now {
-            self.start_item(id, false);
-        }
         id
     }
 
     /// A path no other list item or unrelated file uses.
-    pub fn unique_save_path(&self, wanted: &Path, exclude: Option<u64>) -> PathBuf {
+    fn new_item_path(&self, wanted: &Path, kind: DownloadKind) -> PathBuf {
         http::unique_path(wanted, |p| {
             p.exists()
                 || ResumeManager::state_path_for(p).exists()
-                || self.downloads.iter().any(|d| Some(d.id) != exclude && d.save_path == p)
+                || self.downloads.iter().any(|d| d.save_path == p)
+                || match kind {
+                    DownloadKind::Hls => HLSGrabber::temp_dir_for(p).exists(),
+                    DownloadKind::Youtube => YoutubeGrabber::parts_dir_for(p).exists(),
+                    DownloadKind::Torrent => crate::core::torrent::TorrentGrabber::work_dir_for(p).exists(),
+                    _ => false,
+                }
         })
     }
 
@@ -2661,6 +2838,8 @@ impl KlippoApp {
         // Already in that folder (the browser saves to the same Downloads folder): it stays.
         let in_place = path.parent().is_some_and(|p| p.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\')));
         let new = NewDownload {
+            private: msg.private,
+            explicit_dir: msg.dir.is_some(),
             url: msg.url.clone(),
             filename: name,
             dir,
@@ -2729,6 +2908,9 @@ impl KlippoApp {
             spec
         });
         let new = NewDownload {
+            private: msg.private,
+            media: msg.media.clone(),
+            explicit_dir: msg.dir.is_some(),
             total_size: youtube.as_ref().and_then(YoutubeSpec::total_size),
             resumable: youtube.is_some(),
             youtube,
@@ -2756,7 +2938,8 @@ impl KlippoApp {
         } else {
             StartMode::Now
         };
-        if let Some(existing) = self.downloads.iter().find(|d| d.url == new.url).map(|d| d.id) {
+        // An approximate match must never silently replace a different address.
+        if let Some(existing) = self.media_duplicate(&new.url, &new.media, new.private, None).filter(|d| d.url == new.url).map(|d| d.id) {
             if self.handle_duplicate(existing, self.settings.duplicate_action, mode, &new) {
                 return;
             }
@@ -2773,7 +2956,8 @@ impl KlippoApp {
     // ------------------------------------------------------------------
 
     fn build_request(&self, item: &DownloadItem, fresh: bool) -> DownloadRequest {
-        let request = self.request_options_for(&item.url, Some(item));
+        let mut request = self.request_options_for(&item.url, Some(item));
+        request.private_session.clone_from(&item.private_session);
         let ftp = crate::core::ftp::FtpOptions { login: request.basic_auth.clone(), ..self.settings.ftp_options() };
         DownloadRequest {
             id: item.id,
@@ -2837,15 +3021,27 @@ impl KlippoApp {
     }
 
     pub(crate) fn start_item(&mut self, id: u64, fresh: bool) {
+        if self.converting_item(id) {
+            self.set_status("Finish the conversion before replacing this file.");
+            return;
+        }
         if self.limit_reached() {
             self.set_status("Download limits exceeded: the download starts when the limit period ends");
             return;
         }
+        if self.verifications.contains_key(&id) {
+            return;
+        }
+        self.file_hashes.remove(&id);
+        self.covers.remove(id);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let Some(item) = self.item_mut(id) else { return };
         item.status = DownloadStatus::Connecting;
+        item.verified = None;
         item.error_message = None;
         item.last_try = now;
+        let fresh = fresh || item.restart_requested;
+        item.restart_requested = false;
         if fresh {
             item.downloaded_bytes = 0;
             item.segments.clear();
@@ -2871,6 +3067,10 @@ impl KlippoApp {
     /// User-initiated start/resume.
     pub fn resume_download(&mut self, id: u64) {
         let Some(item) = self.item(id) else { return };
+        if item.status == DownloadStatus::Blocked {
+            self.retry_checks(id);
+            return;
+        }
         if !item.status.can_start() {
             return;
         }
@@ -2892,7 +3092,7 @@ impl KlippoApp {
 
     pub fn pause_download(&mut self, id: u64) {
         let Some(item) = self.item_mut(id) else { return };
-        if !item.status.is_active() {
+        if !item.status.transferring() {
             return;
         }
         let queue = item.queue;
@@ -2959,7 +3159,7 @@ impl KlippoApp {
         self.bridge.set_speed_limit(id, kbps.saturating_mul(1024));
         self.mark_dirty();
         // A remembered server keeps the new limit; no limit forgets the server.
-        let host = self.item(id).and_then(|i| server_of(&i.url));
+        let host = self.item(id).filter(|i| !i.private).and_then(|i| server_of(&i.url));
         if let Some(host) = host.filter(|h| self.settings.server_speed_limits.contains_key(h)) {
             self.remember_server_limit_for(&host, kbps);
         }
@@ -2967,7 +3167,7 @@ impl KlippoApp {
 
     /// "Remember the speed limit for this server" in the progress window of `id`.
     pub fn remember_server_limit(&mut self, id: u64, remember: bool) {
-        let Some(item) = self.item(id) else { return };
+        let Some(item) = self.item(id).filter(|i| !i.private) else { return };
         let Some(host) = server_of(&item.url) else { return };
         let kbps = if remember { item.speed_limit_kbps } else { 0 };
         self.remember_server_limit_for(&host, kbps);
@@ -2998,17 +3198,23 @@ impl KlippoApp {
 
     pub fn delete_downloads(&mut self, ids: &[u64], delete_completed_files: bool) {
         for &id in ids {
+            if self.converting_item(id) {
+                self.set_status("The file being converted was kept. Finish the conversion before removing it.");
+                continue;
+            }
             let Some(idx) = self.downloads.iter().position(|d| d.id == id) else { continue };
             let item = self.downloads.remove(idx);
             // Unfinished downloads leave no partial data behind.
-            let mut paths = if item.status == DownloadStatus::Completed { Vec::new() } else { item.temp_paths() };
-            if item.status == DownloadStatus::Completed && delete_completed_files {
+            let mut paths = if item.status.has_finished_file() { Vec::new() } else { item.temp_paths() };
+            if item.status.has_finished_file() && delete_completed_files {
                 paths.push(item.save_path.clone());
             }
             self.bridge.remove_download(id, paths);
             self.selection.remove(&id);
             self.queue_skip.remove(&id);
             self.file_hashes.remove(&id);
+            self.verifications.remove(&id);
+            self.covers.remove(id);
             self.hide_progress_window(id);
             if self.selected_id == Some(id) {
                 self.selected_id = None;
@@ -3081,9 +3287,9 @@ impl KlippoApp {
                     self.mark_dirty();
                 }
                 GuiEvent::StatusChanged { id, status, error } => {
-                    // The dialog's own early download must not look complete
-                    // before the user answers "Download File Info": hold it.
-                    if status == DownloadStatus::Completed && early_download_waits(self.add.open, self.add.started_id, id) {
+                    // The Completed event includes the actual path. Wait for it and
+                    // the configured checks before enabling any open actions.
+                    if status == DownloadStatus::Completed {
                         continue;
                     }
                     let Some(item) = self.item_mut(id) else { continue };
@@ -3095,7 +3301,7 @@ impl KlippoApp {
                     if error.is_some() {
                         item.error_message = error;
                     }
-                    if !status.is_active() {
+                    if !status.transferring() {
                         item.speed_bps = 0.0;
                         item.eta_seconds = None;
                     }
@@ -3189,13 +3395,12 @@ impl KlippoApp {
         }
         let name = self.item(id).map(|i| i.filename.clone()).unwrap_or_default();
         let err = self.item(id).and_then(|i| i.error_message.clone()).unwrap_or_default();
-        let http = self.item(id).is_some_and(|i| i.kind == DownloadKind::Http);
-        if http && crate::gui::refresh::looks_expired(&err) {
-            self.set_status(format!("{name}: {err}. If the link expired: right-click the file > Refresh download address"));
+        if self.item(id).is_some_and(crate::gui::refresh::refreshable) && crate::gui::refresh::looks_expired(&err) {
+            self.set_status(format!("{name} · Right-click and choose Refresh download address to recover this download."));
         } else {
             self.set_status(format!("{}: {}", name, err));
         }
-        if self.in_tray || self.last_minimized {
+        if (self.in_tray || self.last_minimized) && !self.item(id).is_some_and(|d| d.private) {
             self.os_notify("Download failed", &name, true);
         }
     }
@@ -3210,9 +3415,7 @@ impl KlippoApp {
                 save_path = target;
             }
         }
-        let keep_in_queue = self.is_sync_queue(self.item(id).and_then(|i| i.queue));
         if let Some(item) = self.item_mut(id) {
-            item.status = DownloadStatus::Completed;
             // Streams may end in another container than planned (.ts -> .mp4).
             if let Some(name) = save_path.file_name() {
                 item.filename = name.to_string_lossy().into_owned();
@@ -3220,31 +3423,35 @@ impl KlippoApp {
             item.save_path = save_path.clone();
             item.speed_bps = 0.0;
             item.eta_seconds = None;
-            // A synchronization queue keeps its finished files, to check them at the next start.
-            if !keep_in_queue {
-                item.queue = None;
-            }
             item.retries_done = 0;
             if let Some(total) = item.total_size {
                 item.downloaded_bytes = total;
             }
         }
-        self.queue_skip.remove(&id);
+        if !self.check_before_open(id) {
+            self.finish_checked_file(id, true);
+        }
+    }
 
+    pub(super) fn finish_checked_file(&mut self, id: u64, allow_open: bool) {
+        let keep_in_queue = self.is_sync_queue(self.item(id).and_then(|i| i.queue));
+        let Some(item) = self.item_mut(id) else { return };
+        item.status = DownloadStatus::Completed;
+        if !keep_in_queue {
+            item.queue = None;
+        }
+        let save_path = item.save_path.clone();
+        self.queue_skip.remove(&id);
         if self.settings.sound_alerts && self.settings.sound_complete {
             system::play_sound(SoundEvent::DownloadComplete, &self.settings.sound_complete_path);
         }
         // Klippo shows a notification-area balloon when it runs in the background.
-        if self.in_tray || self.last_minimized {
+        if (self.in_tray || self.last_minimized) && !self.item(id).is_some_and(|d| d.private) {
             let name = self.item(id).map(|i| i.filename.clone()).unwrap_or_default();
             self.os_notify("Download complete", &name, false);
         }
-        if self.settings.antivirus_scan {
-            if let Err(e) = system::scan_file(&self.settings.antivirus_path, &self.settings.antivirus_args, &save_path) {
-                self.set_status(format!("Virus scanner could not start: {}", e));
-            }
-        }
-        if self.settings.open_file_on_completion {
+        let auto_open = allow_open && self.settings.open_file_on_completion;
+        if auto_open {
             crate::gui::system::open_file(&save_path);
         }
 
@@ -3253,21 +3460,8 @@ impl KlippoApp {
         if had_window && (self.settings.auto_close_progress || self.settings.show_complete_window) {
             self.hide_progress_window(id);
         }
-        if self.settings.show_complete_window && !self.settings.open_file_on_completion {
+        if self.settings.show_complete_window && !auto_open {
             self.show_complete_dialog = Some(id);
-        }
-
-        // Verify the finished file if the user set a checksum to check against.
-        let verify = self
-            .item(id)
-            .filter(|i| !i.expected_hash.trim().is_empty())
-            .map(|i| (i.hash_algo, i.save_path.clone()));
-        if let Some((algo, path)) = verify {
-            if let Some(it) = self.item_mut(id) {
-                it.verified = None;
-            }
-            self.file_hashes.insert(id, HashState::Computing);
-            self.bridge.compute_hash(id, path, algo);
         }
 
         self.save_downloads();
@@ -3318,8 +3512,9 @@ impl KlippoApp {
 
     fn queue_add_request(&mut self, msg: IpcMessage) {
         // The same request twice (a double click in the browser) opens one dialog.
-        let open_same = self.add.open && self.add.url == msg.url.trim() && self.add.youtube == msg.youtube;
-        if open_same || self.pending_adds.iter().any(|m| m.url == msg.url && m.youtube == msg.youtube) {
+        let open_same = self.add.open && self.add.url == msg.url.trim() && self.add.youtube == msg.youtube
+            && self.add.private == msg.private && self.add.audio_url == msg.audio_url;
+        if open_same || self.pending_adds.iter().any(|m| m == &msg) {
             return;
         }
         if self.add.open {
@@ -3351,12 +3546,11 @@ impl KlippoApp {
 
     pub fn handle_message(&mut self, msg: IpcMessage, ctx: Option<&egui::Context>) {
         if msg.browser_ping {
-            self.browser_setup.extension_replied();
+            self.browser_setup.extension_replied(msg.browser_info);
             return;
         }
         // "Refresh download address" waits for the link that the user clicks in the browser.
         if self.refresh_take_message(&msg) {
-            self.set_status("New address from the browser: Klippo checks it");
             return;
         }
         if let Some(ref path) = msg.adopt_path {
@@ -3369,9 +3563,11 @@ impl KlippoApp {
             self.quit_when_done = true;
         }
         if !msg.batch_urls.is_empty() {
+            self.batch = BatchDialog::default();
             self.batch.mode = BatchMode::List;
             self.batch.urls_text = msg.batch_urls.join("\n");
             self.batch.from_browser = true;
+            self.batch.private = msg.private;
             self.batch.to_front = true;
             self.batch.open = true;
         }
@@ -3403,6 +3599,7 @@ impl KlippoApp {
             return;
         }
         let busy = self.downloads.iter().any(|d| d.status.is_active())
+            || self.converting()
             || self.queues_have_waiting()
             || self.add.open;
         if !busy {
@@ -3514,7 +3711,7 @@ impl KlippoApp {
             item.username = Some(prompt.username.clone());
             item.password = Some(prompt.password.clone());
         }
-        if prompt.save {
+        if prompt.save && self.item(prompt.id).is_some_and(|d| !d.private) {
             if let Some(host) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(|h| h.to_string())) {
                 self.settings.site_logins.retain(|l| !l.url.eq_ignore_ascii_case(&host));
                 self.settings.site_logins.push(SiteLogin { url: host, username: prompt.username, password: prompt.password });
@@ -3535,7 +3732,11 @@ impl KlippoApp {
 
     /// "Export": a text file (one address per line) or an export file (.ef2).
     pub fn export_list(&mut self, path: &Path, format: ExportFormat, scope: ExportScope) {
-        let items: Vec<&DownloadItem> = self.export_ids(scope).iter().filter_map(|id| self.item(*id)).collect();
+        let items: Vec<&DownloadItem> = self.export_ids(scope).into_iter().filter_map(|id| self.item(id)).filter(|d| !d.private).collect();
+        if items.is_empty() {
+            self.set_status("No downloads to export. Private entries are excluded.");
+            return;
+        }
         let text = match format {
             ExportFormat::Text => items.iter().map(|d| format!("{}\r\n", d.url)).collect::<String>(),
             ExportFormat::Ef2 => write_ef2(&items),
@@ -3589,9 +3790,14 @@ impl KlippoApp {
 
     /// Stops all downloads (saving resume data) before the process exits.
     pub fn shutdown_background(&mut self) {
+        self.converter = None;
+        self.preview = None;
+        self.covers.clear();
+        self.inspector = None;
+        self.refresh = None;
         self.bridge.shutdown(Duration::from_secs(4));
         for item in self.downloads.iter_mut().filter(|d| d.status.is_active()) {
-            item.status = DownloadStatus::Paused;
+            item.status = if item.status == DownloadStatus::Verifying { DownloadStatus::Blocked } else { DownloadStatus::Paused };
             item.speed_bps = 0.0;
         }
         self.save_downloads();
@@ -3691,16 +3897,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routine_views_remove_link_credentials_and_private_batch_state() {
+        assert_eq!(display_link("https://login:pass@site.example.org/clip?token=password#secret", false), "https://site.example.org/clip");
+        assert_eq!(display_link("https://site.example.org/clip", true), "Private download");
+        assert_eq!(display_link("magnet:?xt=urn:btih:secret", false), "Magnet link");
+        let mut dialog = BatchDialog {
+            private: true, open: true, choosing_queue: true, urls_text: "https://site.example.org/secret".into(),
+            username: "user".into(), password: "password".into(), pattern: "private".into(), ..Default::default()
+        };
+        dialog.close();
+        assert!(!dialog.open && !dialog.choosing_queue && !dialog.private);
+        assert!(dialog.urls_text.is_empty() && dialog.pattern.is_empty() && dialog.username.is_empty() && dialog.password.is_empty());
+    }
+
+    #[test]
     fn a_saved_file_keeps_the_version_before_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("downloads.json");
         assert!(read_with_backup::<Vec<u32>>(&path).is_none(), "nothing was saved yet");
 
-        write_atomic(&path, "[1]");
+        write_atomic(&path, "[1]").unwrap();
         assert!(!sibling(&path, "bak").exists(), "the first save has nothing to keep");
-        write_atomic(&path, "[1,2]");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "[1,2]");
-        assert_eq!(fs::read_to_string(sibling(&path, "bak")).unwrap(), "[1]");
+        write_atomic(&path, "[1,2]").unwrap();
+        assert_eq!(crate::gui::privacy::read(&path).unwrap(), "[1,2]");
+        assert_eq!(crate::gui::privacy::read(&sibling(&path, "bak")).unwrap(), "[1]");
         assert!(!sibling(&path, "tmp").exists());
         assert_eq!(read_with_backup::<Vec<u32>>(&path), Some((vec![1, 2], "[1,2]".to_string())));
     }
@@ -3709,8 +3929,8 @@ mod tests {
     fn a_damaged_file_gives_its_backup_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        write_atomic(&path, "[1]");
-        write_atomic(&path, "[1,2]");
+        write_atomic(&path, "[1]").unwrap();
+        write_atomic(&path, "[1,2]").unwrap();
         // The power failed before the data of the last save was on the disk.
         fs::write(&path, [0u8; 5]).unwrap();
         assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1]));
@@ -3720,8 +3940,8 @@ mod tests {
         assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1]));
 
         // The next save does not put the damaged file in the place of the good backup.
-        write_atomic(&path, "[1,3]");
-        assert_eq!(fs::read_to_string(sibling(&path, "bak")).unwrap(), "[1]");
+        write_atomic(&path, "[1,3]").unwrap();
+        assert_eq!(crate::gui::privacy::read(&sibling(&path, "bak")).unwrap(), "[1]");
         assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1, 3]));
 
         // Both files damaged: nothing, and the caller starts with its defaults.
@@ -3735,9 +3955,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut settings = AppSettings { max_connections: 7, ..Default::default() };
-        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
+        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap()).unwrap();
         settings.max_connections = 9;
-        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
+        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap()).unwrap();
         fs::write(&path, "").unwrap();
         let (restored, text) = read_with_backup::<AppSettings>(&path).expect("the backup");
         assert_eq!(restored.max_connections, 7);
@@ -3865,6 +4085,9 @@ mod tests {
 
     #[test]
     fn the_dialogs_own_download_is_no_duplicate() {
+        fn duplicate_in<'a>(list: &'a [DownloadItem], url: &str, started: Option<u64>) -> Option<&'a DownloadItem> {
+            crate::gui::video::duplicate_in(list, url, &Default::default(), false, started)
+        }
         let item = |id: u64, url: &str| -> DownloadItem {
             serde_json::from_value(serde_json::json!({
                 "id": id, "url": url, "filename": "f", "save_path": "p", "category": "General", "total_size": null,
@@ -3878,6 +4101,37 @@ mod tests {
         assert_eq!(duplicate_in(&list, "https://a.org/x.zip", Some(2)).map(|d| d.id), Some(1));
         assert!(duplicate_in(&list, "https://a.org/y.zip", Some(2)).is_none(), "the download the dialog started early");
         assert!(duplicate_in(&list, "https://a.org/z.zip", None).is_none());
+        let mut list = list;
+        list[0].private = true;
+        list[0].cookies = Some("private-secret".into());
+        let saved = serde_json::to_string(&history(&list)).unwrap();
+        assert!(saved.contains("y.zip"));
+        assert!(!saved.contains("private-secret") && !saved.contains("x.zip"));
+    }
+
+    #[test]
+    fn changing_a_captured_link_drops_its_login_form_and_session() {
+        let mut add = AddDialog {
+            step: AddStep::Info, cookies: Some("private=1".into()), referer: Some("page".into()), private: true,
+            username: "account".into(), password: "secret".into(), auth_enabled: true, from_browser: true,
+            post_data: Some("secret".into()), audio_url: Some("audio".into()), browser_proxy: Some("proxy".into()),
+            ..Default::default()
+        };
+        add.clear_capture();
+        assert!(add.cookies.is_none() && add.referer.is_none() && add.post_data.is_none());
+        assert!(add.browser_proxy.is_none() && add.audio_url.is_none() && !add.from_browser);
+        assert!(add.username.is_empty() && add.password.is_empty() && !add.auth_enabled);
+        assert!(add.private);
+    }
+
+    #[test]
+    fn a_smart_match_needs_a_new_overwrite_choice() {
+        let mut add = AddDialog { dup_action: DuplicateAction::Overwrite, ..Default::default() };
+        assert_eq!(add.duplicate_choice(5, true), DuplicateAction::Overwrite);
+        assert_eq!(add.duplicate_choice(5, false), DuplicateAction::Numbered);
+        add.overwrite_confirmed = Some(5);
+        assert_eq!(add.duplicate_choice(5, false), DuplicateAction::Overwrite);
+        assert_eq!(add.duplicate_choice(6, false), DuplicateAction::Numbered);
     }
 
     #[test]

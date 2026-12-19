@@ -77,7 +77,9 @@ impl KlippoApp {
         }
         self.probe_seq += 1;
         let probe_id = self.probe_seq;
-        let options = self.request_options_for(&url, None);
+        let mut options = self.request_options_for(&url, None);
+        // The user can still opt into privacy before confirming this dialog.
+        options.private_session = Some(self.add.torrent_session.clone());
         self.bridge.probe_torrent(probe_id, url, options, self.settings.torrent_settings());
         self.add.torrent = TorrentProbe::Pending { probe_id };
     }
@@ -115,6 +117,7 @@ impl KlippoApp {
         // The name is the torrent's (or the user's): it stays.
         new.filename_auto = false;
         new.torrent = Some(info.clone());
+        new.torrent_session = Some(self.add.torrent_session.clone());
     }
 
     /// A running torrent's metadata came: its name and size in the list.

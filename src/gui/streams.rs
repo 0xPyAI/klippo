@@ -56,7 +56,8 @@ fn with_fragment_value(url: &str, key: &str, value: &str) -> String {
 impl KlippoApp {
     /// Reads the audio and subtitle choices of an HLS or DASH stream in the dialog.
     pub fn tick_add_tracks(&mut self) {
-        if !self.add.open || self.add.kind != DownloadKind::Hls || self.add.youtube.is_some() || self.add.tracks != TracksState::Idle {
+        if !self.add.open || self.inspector.is_some() || self.add.kind != DownloadKind::Hls
+            || self.add.youtube.is_some() || self.add.tracks != TracksState::Idle {
             return;
         }
         let url = self.add.url.trim().to_string();

@@ -27,6 +27,11 @@ fn clears_state_backups_and_caches_and_can_run_again() {
         "Temp/clip.mp4.1234abcd.torrent_parts/session/test.part",
         "Temp/sample.tmp",
         "Temp/01.part",
+        "Temp/klippo-update-0123456789abcdef0123456789abcdef.msi",
+        "settings.json.0123456789abcdef.protecting",
+        "downloads.json.bak.0123456789abcdef.protecting",
+        "settings.json.bad.0123456789abcdef.protecting",
+        "downloads.json.tmp.0123456789abcdef.protecting",
     ] {
         fixture(&root, name);
     }
@@ -47,8 +52,13 @@ fn keeps_user_files_and_does_not_follow_settings_or_saved_download_paths() {
     let unrelated = [
         "movie.mp4",
         "Temp/clip.mp4",
+        "Temp/klippo-update-personal.msi",
+        "Temp/other.msi",
         "torrents/my.torrent",
         "backup-other/personal.txt",
+        "settings.json.personal.protecting",
+        "movie.mp4.0123456789abcdef.protecting",
+        "downloads.json.0123456789abcdef0.protecting",
     ];
     for name in unrelated {
         fixture(&root, name);

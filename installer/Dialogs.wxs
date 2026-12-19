@@ -2,6 +2,9 @@
   <Fragment>
     <Binary Id="KlippoMark" SourceFile="..\assets\klippo.ico" />
     <Binary Id="KlippoCleanup" SourceFile="$(var.CleanupDll)" />
+    <CustomAction Id="CheckKlippoRunning" BinaryRef="KlippoCleanup" DllEntry="CheckRunning" Return="check" />
+    <CustomAction Id="BlockRunningUpgrade"
+                  Error="Klippo is still running. Finish your downloads, choose Tasks &gt; Exit in Klippo, then run the update again." />
     <CustomAction Id="CheckKlippoProfile" BinaryRef="KlippoCleanup" DllEntry="CheckProfile" Return="check" />
     <CustomAction Id="ClearKlippoProfile" BinaryRef="KlippoCleanup" DllEntry="ClearProfile" Return="check" />
     <CustomAction Id="OpenKlippo" FileRef="KlippoExe" ExeCommand="gui"
@@ -9,6 +12,15 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Klippo" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
               Value="Open Klippo from Start. For browser downloads, go to Settings &gt; General and choose Install under Browser integration." />
+
+    <!-- Recheck before file validation even when setup is silent or the app
+         was reopened between the Update button and the installation. -->
+    <InstallExecuteSequence>
+      <Custom Action="CheckKlippoRunning" Before="BlockRunningUpgrade"
+              Condition="WIX_UPGRADE_DETECTED AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+      <Custom Action="BlockRunningUpgrade" Before="InstallValidate"
+              Condition="WIX_UPGRADE_DETECTED AND KlippoRunning AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+    </InstallExecuteSequence>
 
     <UI Id="KlippoUI">
       <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
@@ -34,6 +46,52 @@
           <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
         </Control>
         <Control Id="Cancel" Type="PushButton" X="289" Y="242" Width="70" Height="19" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="KlippoUpgrade" Width="370" Height="270" Title="Update Klippo" TrackDiskSpace="yes">
+        <Control Id="Logo" Type="Icon" Text="KlippoMark" IconSize="48" FixedSize="yes" X="19" Y="17" Width="38" Height="38" />
+        <Control Id="Heading" Type="Text" X="62" Y="15" Width="295" Height="23" Text="{\KlippoHeading}Update Klippo" />
+        <Control Id="Version" Type="Text" X="63" Y="40" Width="290" Height="16"
+                 Text="Installed [KLIPPO_INSTALLED_VERSION]   |   Update to [ProductVersion]   |   Windows x64" />
+        <Control Id="TopLine" Type="Line" X="20" Y="65" Width="330" Height="0" />
+        <Control Id="KeepData" Type="Text" X="20" Y="78" Width="330" Height="38"
+                 Text="Update without uninstalling first. Klippo will keep your downloads, history, settings and browser integration." />
+        <Control Id="Ready" Type="Text" X="20" Y="128" Width="330" Height="18"
+                 Text="{\WixUI_Font_Title}Ready to update" ShowCondition="NOT KlippoRunning" HideCondition="KlippoRunning" />
+        <Control Id="Busy" Type="Text" X="20" Y="128" Width="330" Height="18" Hidden="yes"
+                 Text="{\WixUI_Font_Title}Klippo is running" ShowCondition="KlippoRunning" HideCondition="NOT KlippoRunning" />
+        <Control Id="Path" Type="Text" X="20" Y="150" Width="330" Height="65" NoPrefix="yes"
+                 Text="[INSTALLFOLDER]" ShowCondition="NOT KlippoRunning" HideCondition="KlippoRunning" />
+        <Control Id="Instructions" Type="Text" X="20" Y="150" Width="330" Height="65" Hidden="yes"
+                 Text="Finish active downloads. Choose Tasks &gt; Exit in Klippo or right-click its system tray icon and choose Exit. Closing the window can leave Klippo running."
+                 ShowCondition="KlippoRunning" HideCondition="NOT KlippoRunning" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Update" Type="PushButton" X="211" Y="242" Width="70" Height="19" Default="yes" Text="&amp;Update">
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Order="1" Condition="OutOfDiskSpace = 1" />
+          <Publish Event="DoAction" Value="CheckKlippoRunning" Order="2" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="NewDialog" Value="KlippoWaitForExit" Order="3" Condition="OutOfDiskSpace &lt;&gt; 1 AND KlippoRunning" />
+          <Publish Event="EndDialog" Value="Return" Order="4" Condition="OutOfDiskSpace &lt;&gt; 1 AND NOT KlippoRunning" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="289" Y="242" Width="70" Height="19" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="KlippoWaitForExit" Width="330" Height="178" Title="Update Klippo" TrackDiskSpace="yes">
+        <Control Id="Title" Type="Text" X="18" Y="14" Width="294" Height="22" Text="{\KlippoHeading}Close Klippo to continue" />
+        <Control Id="Instructions" Type="Text" X="18" Y="44" Width="294" Height="55"
+                 Text="Finish your downloads, then choose Tasks &gt; Exit in Klippo or right-click its system tray icon and choose Exit. Select Retry to continue the update." />
+        <Control Id="StillRunning" Type="Text" X="18" Y="104" Width="294" Height="25" Hidden="yes"
+                 Text="{\WixUI_Font_Title}Klippo is still running. Check the system tray." ShowCondition="KlippoRetried AND KlippoRunning" />
+        <Control Id="BottomLine" Type="Line" X="18" Y="138" Width="294" Height="0" />
+        <Control Id="Retry" Type="PushButton" X="164" Y="147" Width="70" Height="19" Default="yes" Text="&amp;Retry">
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Order="1" Condition="OutOfDiskSpace = 1" />
+          <Publish Event="DoAction" Value="CheckKlippoRunning" Order="2" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Property="KlippoRetried" Value="1" Order="3" Condition="KlippoRunning" />
+          <Publish Event="EndDialog" Value="Return" Order="4" Condition="OutOfDiskSpace &lt;&gt; 1 AND NOT KlippoRunning" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="242" Y="147" Width="70" Height="19" Cancel="yes" Text="Cancel">
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
       </Dialog>
@@ -81,7 +139,13 @@
       </Dialog>
 
       <InstallUISequence>
-        <Show Dialog="KlippoSetup" Before="ProgressDlg" Condition="NOT Installed AND NOT RESUME" />
+        <Custom Action="CheckKlippoRunning" Before="KlippoUpgrade"
+                Condition="UILevel = 5 AND WIX_UPGRADE_DETECTED AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
+        <!-- The in-app Install button already confirmed the update. Keep both
+             running-app checks, the disk warning and the normal Finish dialog. -->
+        <Show Dialog="KlippoUpgrade" Before="KlippoSetup"
+              Condition="UILevel = 5 AND WIX_UPGRADE_DETECTED AND NOT Installed AND NOT (REMOVE OR UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH) AND (KLIPPO_FROM_APP &lt;&gt; 1 OR KlippoRunning OR OutOfDiskSpace = 1)" />
+        <Show Dialog="KlippoSetup" Before="ProgressDlg" Condition="NOT Installed AND NOT RESUME AND NOT WIX_UPGRADE_DETECTED" />
         <Show Dialog="KlippoRemove" Before="KlippoSetup"
               Condition="Installed AND UILevel = 5 AND REMOVE ~= &quot;ALL&quot; AND NOT (UPGRADINGPRODUCTCODE OR REINSTALL OR RESUME OR PATCH)" />
         <Show Dialog="override ResumeDlg" Before="ProgressDlg" Condition="Installed AND (RESUME OR (Preselected AND NOT (REMOVE ~= &quot;ALL&quot;)))" />
@@ -96,7 +160,6 @@
       <DialogRef Id="ErrorDlg" />
       <DialogRef Id="FatalError" />
       <DialogRef Id="FilesInUse" />
-      <DialogRef Id="MsiRMFilesInUse" />
       <DialogRef Id="PrepareDlg" />
       <DialogRef Id="ProgressDlg" />
       <DialogRef Id="UserExit" />

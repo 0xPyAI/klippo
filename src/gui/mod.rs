@@ -11,12 +11,15 @@ pub mod tray;
 #[cfg(windows)]
 pub mod dnd;
 pub mod power;
+pub mod privacy;
+mod safety;
 pub mod refresh;
 pub mod streams;
 pub mod torrents;
 pub mod speed_rules;
 pub mod sync;
 pub mod update;
+pub mod video;
 pub mod views;
 
 use std::time::Duration;
@@ -96,6 +99,7 @@ impl eframe::App for KlippoApp {
 
         // Poll background events
         self.process_background_events();
+        self.check_results();
         self.process_clipboard_events();
         self.process_dropped_urls();
         self.process_ipc_messages(ctx);
@@ -210,6 +214,8 @@ impl eframe::App for KlippoApp {
         render_add_url_modal(self, ctx);
         render_progress_windows(self, ctx);
         render_complete_modal(self, ctx);
+        video::preview::render(self, ctx);
+        video::converter::render(self, ctx);
         render_options_modal(self, ctx);
         render_scheduler_modal(self, ctx);
         render_speed_limiter_modal(self, ctx);
@@ -249,7 +255,9 @@ impl eframe::App for KlippoApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_update_exit_if_busy();
         self.shutdown_background();
+        self.hand_off_update();
     }
 }
 
@@ -432,6 +440,11 @@ impl KlippoApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        if self.cancel_update_exit_if_busy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_main_window(ctx);
+            return;
+        }
         // Klippo keeps running in the notification area when its window closes.
         if !self.exit_requested && self.settings.close_to_tray && self.has_tray() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -439,7 +452,7 @@ impl KlippoApp {
             return;
         }
         let active = self.downloads.iter().filter(|d| d.status.is_active()).count();
-        if active > 0 && self.settings.confirm_exit && !self.exit_confirmed {
+        if (active > 0 || self.converting()) && self.settings.confirm_exit && !self.exit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.show_main_window(ctx);
             self.show_exit_confirm = true;
@@ -483,8 +496,28 @@ impl KlippoApp {
         if ctrl_b {
             self.batch.open = true;
         }
-        let modal_open = self.add.open || self.delete_confirm.is_some() || self.show_options_dialog;
+        let modal_open = self.add.open || self.delete_confirm.is_some() || self.show_options_dialog
+            || self.refresh.is_some() || self.batch.open || self.preview.is_some() || self.converter.is_some();
         if modal_open {
+            return;
+        }
+        if let Some(links) = ctx.input(|i| i.events.iter().find_map(|event| match event {
+            egui::Event::Paste(text) => pasted_links(text),
+            _ => None,
+        })) {
+            // A deliberate paste always offers a review, even if browser
+            // captures normally start immediately.
+            if let [url] = links.as_slice() {
+                self.clipboard_watcher.ignore_text(url);
+                self.open_inspected_video(&IpcMessage { url: url.clone(), ..Default::default() });
+                if video::inspector::should_inspect(self) {
+                    self.add.step = state::AddStep::Inspect;
+                }
+            } else {
+                self.batch = state::BatchDialog {
+                    open: true, mode: state::BatchMode::List, urls_text: links.join("\n"), to_front: true, ..Default::default()
+                };
+            }
             return;
         }
         if del {
@@ -510,6 +543,31 @@ impl KlippoApp {
             }
         }
     }
+}
+
+/// Ignore ordinary clipboard prose and credentials. Never submit only a
+/// subset of a mixed paste without the user noticing.
+fn pasted_links(text: &str) -> Option<Vec<String>> {
+    let mut links = Vec::new();
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if links.len() >= crate::core::video::discover::MAX_ENTRIES || line.len() > 8192 || line.contains(char::is_whitespace) {
+            return None;
+        }
+        crate::core::video::web_url(line)?;
+        links.push(line.to_string());
+    }
+    (!links.is_empty()).then_some(links)
+}
+
+#[cfg(test)]
+#[test]
+fn paste_requires_a_list_of_http_links_only() {
+    assert_eq!(pasted_links(" https://site.example/watch?x=a%20b \n").unwrap(), ["https://site.example/watch?x=a%20b"]);
+    assert_eq!(pasted_links("http://example.org/1.mp4\r\n\nhttps://example.org/2.mp4").unwrap().len(), 2);
+    assert!(pasted_links("https://site.example/a\nsome other text").is_none());
+    assert!(pasted_links("https://user:pass@site.example/a").is_none());
+    assert!(pasted_links("https://site.example/a\nftp://example.org").is_none());
+    assert!(pasted_links(&"https://site.example/a\n".repeat(201)).is_none());
 }
 
 /// The number of the icon in the program file (`build.rs` puts it there).
@@ -607,7 +665,7 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
     // Two starts at the same moment both find no running instance. Only the
     // one that gets the lock becomes the main window. The other one waits
     // until the first one listens, then gives its request to it.
-    let _instance_lock = match ipc::InstanceLock::acquire() {
+    let instance_lock = match ipc::InstanceLock::acquire() {
         Some(lock) => Some(lock),
         None => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -638,11 +696,13 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
         ..Default::default()
     };
 
+    let (install_tx, install_rx) = std::sync::mpsc::channel();
     eframe::run_native(
         "Klippo",
         native_options,
         Box::new(move |cc| {
             let mut app = KlippoApp::new(start_minimized, ipc_server);
+            app.install_tx = Some(install_tx);
             {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let Ok(handle) = cc.window_handle() {
@@ -661,7 +721,21 @@ pub fn run_gui_with_message(msg: IpcMessage, start_minimized: bool) -> Result<()
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| format!("Failed to run GUI: {:?}", e).into())
+    .map_err(|e| format!("Failed to run GUI: {:?}", e))?;
+
+    // Setup checks this same mutex. Release it only once downloads and IPC
+    // have shut down. Let Windows Installer own its progress and Finish UI.
+    drop(instance_lock);
+    if let Ok(update) = install_rx.try_recv() {
+        if let Err(error) = update.launch() {
+            rfd::MessageDialog::new()
+                .set_title("Klippo update")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("Windows Installer could not start. Reopen Klippo and try again.\n\n{error}"))
+                .show();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

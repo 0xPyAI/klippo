@@ -51,6 +51,8 @@
     return {
       videoId: r.videoDetails.videoId,
       title: r.videoDetails.title || "",
+      channel: r.videoDetails.author || "",
+      poster: r.videoDetails.thumbnail?.thumbnails?.at(-1)?.url || "",
       lengthSeconds: Number(r.videoDetails.lengthSeconds) || 0,
       isLive: !!r.videoDetails.isLive,
       drm,

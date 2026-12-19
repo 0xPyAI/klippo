@@ -14,10 +14,22 @@ use serde::{Deserialize, Serialize};
 
 use super::state::app_data_dir;
 
+/// An extension report is a recent observation and is never added to the profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserInfo {
+    pub name: String,
+    pub version: String,
+    pub capture: bool,
+}
+
 /// A request from another Klippo process or the browser.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct IpcMessage {
+    #[serde(skip_serializing_if = "crate::core::video::Media::is_empty")]
+    pub media: crate::core::video::Media,
+    pub private: bool,
     /// Download address; empty means "show the window".
     pub url: String,
     pub filename: Option<String>,
@@ -37,6 +49,7 @@ pub struct IpcMessage {
     pub from_browser: bool,
     /// A toolbar connection check, never a request to open the window.
     pub browser_ping: bool,
+    pub browser_info: Option<BrowserInfo>,
     /// The link was copied to the clipboard.
     pub from_clipboard: bool,
     /// The address is an HLS playlist even if its name does not end in `.m3u8`.
@@ -125,9 +138,9 @@ pub fn send_to_running_instance(message: &IpcMessage) -> bool {
 }
 
 /// Forward only a connection signal. Opening the browser popup must never launch Klippo.
-pub fn notify_browser_ping() {
+pub fn notify_browser_ping(browser_info: Option<BrowserInfo>) {
     if let Some(info) = read_instance_file().filter(|info| info.accepts_browser_ping) {
-        let ping = IpcMessage { from_browser: true, browser_ping: true, ..Default::default() };
+        let ping = IpcMessage { from_browser: true, browser_ping: true, browser_info, ..Default::default() };
         send_to(info.port, &info.token, &ping);
     }
 }

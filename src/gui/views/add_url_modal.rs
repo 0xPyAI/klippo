@@ -16,8 +16,17 @@ pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
     if !app.add.open {
         return;
     }
+    if app.inspector.is_some() {
+        crate::gui::video::inspector::show(app, ctx);
+        return;
+    }
     match app.add.step {
         AddStep::Address => address_step(app, ctx),
+        AddStep::Inspect => {
+            app.add.step = AddStep::Info;
+            crate::gui::video::inspector::open(app, ctx, true);
+            crate::gui::video::inspector::show(app, ctx);
+        }
         AddStep::Info => info_step(app, ctx),
     }
 }
@@ -31,6 +40,7 @@ fn url_ok(url: &str) -> bool {
 fn address_step(app: &mut KlippoApp, ctx: &Context) {
     let mut is_open = true;
     let mut ok = false;
+    let mut inspect = false;
     let mut cancel = false;
     dialog_window("Enter new address to download", ctx, 466.0)
         .id(egui::Id::new("add_url_dialog"))
@@ -73,6 +83,7 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
                 ui.colored_label(look.danger, "Enter an HTTP, HTTPS, FTP or magnet link, or a torrent file.");
             }
             ui.add_space(4.);
+            privacy_choice(app, ui);
             ui.checkbox(&mut app.add.auth_enabled, "Use authorization");
             if app.add.auth_enabled {
                 ui.horizontal(|ui| {
@@ -99,6 +110,8 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
                     ok = primary_button(ui, valid, "Continue").clicked();
+                    let video = !app.add.auth_enabled && crate::core::video::web_url(&app.add.url).is_some();
+                    inspect = button(ui, video, "Find videos").clicked();
                     cancel = button(ui, true, "Cancel").clicked();
                 });
             });
@@ -110,7 +123,9 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
             }
         });
     app.add.to_front = false;
-    if ok {
+    if inspect || (ok && crate::gui::video::inspector::should_inspect(app)) {
+        crate::gui::video::inspector::open(app, ctx, true);
+    } else if ok {
         app.add.step = AddStep::Info;
     } else if cancel || !is_open {
         app.close_add_dialog();
@@ -134,8 +149,13 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             ui.spacing_mut().item_spacing.y = 8.;
             let look = theme::current(ui.ctx());
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
-                icons::file_tile(ui.painter(), rect, app.add.category, &look);
+                if let Some(texture) = app.covers.inspect(app, ui.ctx(), &app.add.media, app.add.private) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(78., 44.), Sense::hover());
+                    crate::gui::video::covers::paint(ui, rect, &texture);
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+                    icons::file_tile(ui.painter(), rect, app.add.category, &look);
+                }
                 ui.add_space(4.);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.;
@@ -152,9 +172,10 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                         (None, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
                         _ => None,
                     };
-                    let size = size.unwrap_or_else(|| "Size unknown".to_owned());
+                    let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{}", format_bytes(n))))
+                        .unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
-                        DownloadKind::Hls => "HLS stream".to_string(),
+                        DownloadKind::Hls => "Media stream".to_string(),
                         DownloadKind::Torrent => "BitTorrent".to_string(),
                         DownloadKind::Youtube => "YouTube".to_string(),
                         _ => app.add.category.name(),
@@ -164,7 +185,8 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                         (DownloadKind::Http, ProbeState::Done(_)) => "  ·  Cannot resume",
                         _ => "",
                     };
-                    note(ui, &format!("{kind}  ·  {size}{resume}"));
+                    let details = [kind, app.add.media.quality_text(), app.add.media.duration_text(), format!("{size}{resume}")];
+                    note(ui, &details.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  "));
                 });
             });
             ui.separator();
@@ -172,7 +194,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             ui.horizontal(|ui| {
                 let url = ui.add_sized([label_w, 20.0], egui::Label::new("URL"));
                 let edit = fixed_width(ui, f32::INFINITY, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut app.add.url).margin(theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+                    super::dialog_ui::address_field(ui, &mut app.add.url, &mut app.add.reveal_url, app.add.private, app.add.started_id.is_none())
                 })
                 .labelled_by(url.id);
                 if edit.changed() {
@@ -221,7 +243,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             });
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
-                ui.checkbox(&mut app.add.remember_path, format!("Remember this folder for {}", app.add.category.name()));
+                ui.add_enabled(!app.add.private, egui::Checkbox::new(&mut app.add.remember_path, format!("Remember this folder for {}", app.add.category.name())));
             });
             ui.horizontal(|ui| {
                 let description = ui.add_sized([label_w, 20.0], egui::Label::new("Description"));
@@ -235,6 +257,8 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 })
                 .labelled_by(description.id);
             });
+            privacy_choice(app, ui);
+            crate::gui::video::storage_hint(app, ui);
             tracks_rows(app, ui, label_w);
             torrent_rows(app, ui, label_w);
 
@@ -407,6 +431,16 @@ fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
 }
 
 /// Server problems, stream kinds and duplicates, under the fields.
+fn privacy_choice(app: &mut KlippoApp, ui: &mut egui::Ui) {
+    let started = app.add.started_id.is_some();
+    if ui.add_enabled(!started, egui::Checkbox::new(&mut app.add.private, "Private download"))
+        .on_hover_text("Keep this file out of saved history and exports. It cannot resume after exiting Klippo.")
+        .on_disabled_hover_text("This download already started. Turn off early start to choose privacy before downloading.").changed()
+    {
+        app.add.reveal_url = false;
+    }
+}
+
 fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
     if let ProbeState::Failed { error, .. } = &app.add.probe {
         ui.label(RichText::new(error).size(theme::LIST_FONT).color(theme::current(ui.ctx()).danger));
@@ -432,18 +466,27 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
         };
         note(ui, what);
     }
-    if app.add.referer.is_some() || app.add.cookies.is_some() {
+    if app.add.from_browser && (app.add.referer.is_some() || app.add.cookies.is_some()) {
         note(ui, "Sent by the browser (cookies and referrer are used)");
     }
     // "Duplicate download link".
-    if let Some(name) = app.add_dialog_duplicate().map(|d| d.filename.clone()) {
+    if let Some((id, name, exact)) = app.add_dialog_duplicate().map(|d| (d.id, d.filename.clone(), d.url == app.add.url.trim())) {
+        app.add.dup_action = app.add.duplicate_choice(id, exact);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(format!("This file already exists in your download list (\"{}\"). Choose what to do:", name));
-            for action in [DuplicateAction::Numbered, DuplicateAction::Overwrite, DuplicateAction::ResumeExisting] {
-                ui.radio_value(&mut app.add.dup_action, action, action.label());
+            if exact {
+                ui.label(format!("Your download list already includes “{name}”."));
+            } else {
+                ui.label(format!("This video may match “{name}” at a different address."));
             }
-            ui.checkbox(&mut app.add.dup_remember, "Remember my selection and don't show this again");
+            for action in [DuplicateAction::Numbered, DuplicateAction::Overwrite, DuplicateAction::ResumeExisting] {
+                if ui.radio_value(&mut app.add.dup_action, action, action.label()).clicked() {
+                    app.add.overwrite_confirmed = (action == DuplicateAction::Overwrite).then_some(id);
+                }
+            }
+            if !app.add.private {
+                ui.checkbox(&mut app.add.dup_remember, "Remember this choice for identical links");
+            }
         });
     }
 }

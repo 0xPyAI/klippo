@@ -327,7 +327,7 @@ pub fn hang_up_connections() {
 pub fn scan_file(scanner: &str, args: &str, file: &Path) -> std::io::Result<()> {
     let scanner = scanner.trim();
     if scanner.is_empty() {
-        return Ok(());
+        return Err(std::io::Error::other("Choose an antivirus program in Settings."));
     }
     let file_str = file.display().to_string();
     let args = if args.contains("%1") {
@@ -340,7 +340,21 @@ pub fn scan_file(scanner: &str, args: &str, file: &Path) -> std::io::Result<()> 
     cmd.raw_arg(args);
     #[cfg(not(windows))]
     cmd.args(args.split_whitespace());
-    hidden(&mut cmd).spawn().map(|_| ())
+    let mut child = hidden(&mut cmd).spawn()?;
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!("Scanner returned {status}.")))
+            };
+        }
+        if started.elapsed().as_secs() > 900 {
+            return Err(std::io::Error::other("The scanner is still running. Check the file again later."));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 }
 
 /// Attaches to the parent console so CLI output is visible from a GUI-subsystem exe.

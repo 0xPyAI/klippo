@@ -4,6 +4,7 @@ pub mod controls;
 pub mod category_sidebar;
 pub mod downloads_table;
 mod media_list;
+mod video_library;
 pub mod status_bar;
 pub mod add_url_modal;
 pub mod progress_modal;

@@ -1,6 +1,6 @@
 [package]
 name = "klippo"
-version = "1.9.2"
+version = "1.9.3"
 edition = "2021"
 authors = ["Klippo Team"]
 description = "High-performance multi-connection download accelerator in Rust"
@@ -38,6 +38,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 suppaftp = "12"
 socks = "0.3"
 getrandom = "0.3"
+tempfile = "3"
 # BitTorrent and magnet links (core/torrent.rs).
 librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"] }
 
@@ -45,6 +46,8 @@ librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"
 tray-icon = "=0.25.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Console",
     "Win32_Media_Audio",
     "Win32_System_Registry",
@@ -60,6 +63,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Memory",
     "Win32_NetworkManagement_Rras",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
@@ -71,7 +75,6 @@ windows-sys = { version = "0.59", features = [
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
-tempfile = "3"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [patch.crates-io]

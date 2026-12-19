@@ -81,7 +81,7 @@ impl Default for SiteGrabberDialog {
 }
 
 impl SiteGrabberDialog {
-    fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.progress.as_ref().is_some_and(|p| !p.finished.load(Ordering::SeqCst))
     }
 

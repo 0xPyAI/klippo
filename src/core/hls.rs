@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::Client;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
 
 use super::dash;
+use super::video::resume::{self, Revision, Source};
 use super::engine::{wait_for_true, DownloadStopped};
 use super::http::{self, RequestOptions};
 use super::tracks::{self, StreamTracks, Track};
@@ -76,6 +77,8 @@ pub struct MediaPlaylist {
 /// Live counters for progress displays.
 #[derive(Debug, Default)]
 pub struct HlsProgress {
+    /// Download, then assemble tracks, then optionally remux TS.
+    pub(crate) stage: AtomicUsize,
     pub total_parts: AtomicUsize,
     pub done_parts: AtomicUsize,
     pub bytes: AtomicU64,
@@ -84,6 +87,9 @@ pub struct HlsProgress {
 }
 
 impl HlsProgress {
+    pub(crate) const MERGING: usize = 1;
+    pub(crate) const CONVERTING: usize = 2;
+
     pub fn fraction(&self) -> f64 {
         let total = self.total_parts.load(Ordering::Relaxed);
         if total == 0 {
@@ -208,7 +214,8 @@ impl HLSGrabber {
         super::parts::parts_dir(output_path, ".hls_parts")
     }
 
-    pub fn set_request_options(&mut self, options: RequestOptions) {
+    pub fn set_request_options(&mut self, mut options: RequestOptions) {
+        options.scope_credentials(&self.m3u8_url);
         self.request = options;
     }
 
@@ -420,14 +427,23 @@ impl HLSGrabber {
         self.load_keys(&client, parts.iter().map(|(_, _, p)| p), &mut keys).await?;
         let keys = Arc::new(keys);
 
-        fs::create_dir_all(&self.temp_dir)?;
+        let mut revision = Revision::default();
+        for (stream, index, part) in &parts {
+            let key = part.key.as_ref().and_then(|k| keys.get(&k.uri));
+            revision.segment(stream.prefix(), *index, part, key);
+        }
+        revision.check(&self.temp_dir, Source::Hls, self.request.private_session.as_ref())?;
         let semaphore = Arc::new(Semaphore::new(self.connections));
         let mut tasks: JoinSet<Result<(), String>> = JoinSet::new();
 
         for (stream, idx, part) in &parts {
             let part_path = self.part_path(*stream, *idx);
             if let Ok(meta) = fs::metadata(&part_path) {
-                // Parts are renamed into place only when complete.
+                // Parts are renamed into place only when complete. Never count
+                // an empty or truncated range as successfully downloaded.
+                if meta.len() == 0 || (part.key.is_none() && part.byte_range.is_some_and(|(_, n)| meta.len() != n)) {
+                    return Err(resume::CHANGED.into());
+                }
                 self.progress.bytes.fetch_add(meta.len(), Ordering::Relaxed);
                 self.progress.done_parts.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -464,7 +480,8 @@ impl HLSGrabber {
                             progress.done_parts.fetch_add(1, Ordering::Relaxed);
                             return Ok(());
                         }
-                        Err(e) => last_err = e,
+                        Err(PartError::Stop(e)) => return Err(format!("Segment {label} failed: {e}")),
+                        Err(PartError::Retry(e)) => last_err = e,
                     }
                 }
                 Err(format!("Segment {} failed: {}", label, last_err))
@@ -495,6 +512,7 @@ impl HLSGrabber {
         }
 
         let count = |s: Stream| parts.iter().filter(|(p, ..)| *p == s).count();
+        self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         let (path, start) = self.assemble(count(Stream::Video), count(Stream::Audio)).await?;
         let chosen = match (&self.subtitles, &self.subtitle_langs) {
             (Some(list), _) => list.clone(),
@@ -551,7 +569,8 @@ impl HLSGrabber {
         }
 
         let mut start = 0.0;
-        let final_path = if mkvmux::looks_like_webm(&video_file) {
+        let staged = super::parts::stage(&self.output_path)?;
+        let ext = if mkvmux::looks_like_webm(&video_file) {
             let mut inputs = vec![video_file.clone()];
             if has_audio {
                 if !mkvmux::looks_like_webm(&audio_file) {
@@ -559,22 +578,16 @@ impl HLSGrabber {
                 }
                 inputs.push(audio_file.clone());
             }
-            let target = self.temp_dir.join("joined.mkv");
-            let staged = target.clone();
-            let ext = tokio::task::spawn_blocking(move || {
+            let target = staged.to_path_buf();
+            tokio::task::spawn_blocking(move || {
                 let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-                mkvmux::remux(&refs, &staged)
+                mkvmux::remux(&refs, &target)
             })
             .await
             .map_err(|e| format!("Internal error: {}", e))?
-            .map_err(|e| format!("Cannot join the stream into one WebM file: {}", e))?;
-            let out = free_path(&with_extension(&self.output_path, ext), &self.output_path);
-            let _ = fs::remove_file(&out);
-            fs::rename(&target, &out).or_else(|_| fs::copy(&target, &out).map(|_| ()))?;
-            out
+            .map_err(|e| format!("Cannot join the stream into one WebM file: {}", e))?
         } else if mp4mux::looks_like_mp4(&video_file) {
             start = mp4mux::start_seconds(&video_file).unwrap_or(0.0);
-            let out = free_path(&with_extension(&self.output_path, "mp4"), &self.output_path);
             let mut inputs = vec![video_file.clone()];
             if has_audio {
                 if !mp4mux::looks_like_mp4(&audio_file) {
@@ -582,7 +595,7 @@ impl HLSGrabber {
                 }
                 inputs.push(audio_file.clone());
             }
-            let target = out.clone();
+            let target = staged.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
                 mp4mux::remux(&refs, &target)
@@ -590,7 +603,7 @@ impl HLSGrabber {
             .await
             .map_err(|e| format!("Internal error: {}", e))?
             .map_err(|e| format!("Cannot join the stream into one MP4 file: {}", e))?;
-            out
+            "mp4"
         } else {
             // A separate audio stream first goes into the TS (on a thread for blocking work).
             let ts_file = if has_audio {
@@ -605,37 +618,34 @@ impl HLSGrabber {
                 video_file.clone()
             };
             start = super::ts2mp4::start_seconds(&ts_file).unwrap_or(0.0);
-            let converted = if self.ts_to_mp4 { self.ts_as_mp4(&ts_file).await } else { None };
+            let converted = if self.ts_to_mp4 {
+                self.progress.stage.store(HlsProgress::CONVERTING, Ordering::Relaxed);
+                self.ts_as_mp4(&ts_file, &staged).await
+            } else {
+                None
+            };
             match converted {
-                Some(out) => out,
+                Some(ext) => ext,
                 None => {
-                    let out = free_path(&with_extension(&self.output_path, "ts"), &self.output_path);
-                    let _ = fs::remove_file(&out);
-                    fs::rename(&ts_file, &out).or_else(|_| fs::copy(&ts_file, &out).map(|_| ()))?;
-                    out
+                    fs::rename(&ts_file, &staged).or_else(|_| fs::copy(&ts_file, &staged).map(|_| ()))?;
+                    "ts"
                 }
             }
         };
 
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        let final_path = super::parts::publish(staged, &self.output_path, &with_extension(&self.output_path, ext))?;
+        let _ = resume::clear(&self.temp_dir, Source::Hls);
         Ok((final_path, start))
     }
 
     /// Saves the TS stream as MP4 (M4A without video). None when the stream
     /// has other codecs than H.264 and AAC, or cannot be read: it stays TS.
-    async fn ts_as_mp4(&self, ts_file: &Path) -> Option<PathBuf> {
+    async fn ts_as_mp4(&self, ts_file: &Path, staged: &Path) -> Option<&'static str> {
         let input = ts_file.to_path_buf();
         let audio_only = super::ts2mp4::is_audio_only(&input).ok()?;
-        let out = free_path(&with_extension(&self.output_path, if audio_only { "m4a" } else { "mp4" }), &self.output_path);
-        let target = out.clone();
-        let result = tokio::task::spawn_blocking(move || super::ts2mp4::convert(&input, &target)).await;
-        match result {
-            Ok(Ok(())) => Some(out),
-            _ => {
-                let _ = fs::remove_file(&out);
-                None
-            }
-        }
+        let target = staged.to_path_buf();
+        tokio::task::spawn_blocking(move || super::ts2mp4::convert(&input, &target)).await.ok()?.ok()?;
+        Some(if audio_only { "m4a" } else { "mp4" })
     }
 
     /// Joins the parts of one stream in order.
@@ -674,17 +684,15 @@ fn with_extension(path: &Path, ext: &str) -> PathBuf {
     }
 }
 
-/// `wanted`, or "name (2).ext" when another file already has that name.
-fn free_path(wanted: &Path, original: &Path) -> PathBuf {
-    if wanted == original || !wanted.exists() {
-        return wanted.to_path_buf();
+enum PartError {
+    Stop(String),
+    Retry(String),
+}
+
+impl From<String> for PartError {
+    fn from(reason: String) -> Self {
+        Self::Retry(reason)
     }
-    let stem = wanted.file_stem().and_then(|s| s.to_str()).unwrap_or("video").to_string();
-    let ext = wanted.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-    (2..1000)
-        .map(|n| wanted.with_file_name(if ext.is_empty() { format!("{} ({})", stem, n) } else { format!("{} ({}).{}", stem, n, ext) }))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| wanted.to_path_buf())
 }
 
 /// Downloads one part to `path` (through a temporary name), counting bytes as
@@ -696,14 +704,27 @@ async fn fetch_part(
     path: &Path,
     progress: &HlsProgress,
     keys: &HashMap<String, [u8; 16]>,
-) -> Result<(), String> {
+) -> Result<(), PartError> {
     let mut req = request.get(client, &part.url);
-    if let Some((offset, len)) = part.byte_range {
-        req = req.header(RANGE, format!("bytes={}-{}", offset, offset + len.saturating_sub(1)));
-    }
+    let range = if let Some((start, len)) = part.byte_range {
+        let end = len.checked_sub(1).and_then(|n| start.checked_add(n)).ok_or_else(|| PartError::Stop("Invalid byte range".into()))?;
+        req = req.header(RANGE, format!("bytes={start}-{end}"));
+        Some((start, end))
+    } else {
+        None
+    };
     let resp = req.send().await.map_err(|e| http::describe_error(&e))?;
+    if matches!(resp.status().as_u16(), 401 | 403 | 410) {
+        return Err(PartError::Stop(format!("HTTP {}. Refresh the download address.", resp.status().as_u16())));
+    }
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+        return Err(PartError::Retry(format!("HTTP {}", resp.status().as_u16())));
+    }
+    if range.is_some() {
+        let actual = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range);
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT || actual.and_then(|(bytes, _)| bytes) != range {
+            return Err(PartError::Stop("Server returned a different media range".into()));
+        }
     }
     let tmp = path.with_extension("tmp");
     let mut file = io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
@@ -731,16 +752,19 @@ async fn fetch_part(
     .await;
     if let Err(e) = result {
         progress.bytes.fetch_sub(received, Ordering::Relaxed);
-        return Err(e);
+        return Err(e.into());
+    }
+    if received == 0 {
+        return Err(PartError::Retry("Empty media segment".into()));
     }
     if let Some((_, len)) = part.byte_range {
         if received != len {
             progress.bytes.fetch_sub(received, Ordering::Relaxed);
-            return Err(format!("expected {} bytes, got {}", len, received));
+            return Err(PartError::Retry(format!("expected {} bytes, got {}", len, received)));
         }
     }
     drop(file);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    fs::rename(&tmp, path).map_err(|e| PartError::Stop(e.to_string()))
 }
 
 pub(crate) enum Playlist {
@@ -758,7 +782,7 @@ pub(crate) fn media_playlist(text: &str, base: &Url) -> Result<MediaPlaylist, Bo
     }
 }
 
-fn attr_value(attrs: &str, key: &str) -> Option<String> {
+pub(crate) fn attr_value(attrs: &str, key: &str) -> Option<String> {
     // Attribute lists are KEY=VALUE pairs; quoted values may contain commas.
     let mut rest = attrs;
     while !rest.is_empty() {
@@ -781,10 +805,11 @@ fn attr_value(attrs: &str, key: &str) -> Option<String> {
 }
 
 fn parse_byte_range(spec: &str, next_offset: u64) -> Option<(u64, u64)> {
-    let (len, offset) = match spec.split_once('@') {
+    let (len, offset): (u64, u64) = match spec.split_once('@') {
         Some((l, o)) => (l.trim().parse().ok()?, o.trim().parse().ok()?),
         None => (spec.trim().parse().ok()?, next_offset),
     };
+    offset.checked_add(len.checked_sub(1)?)?;
     Some((offset, len))
 }
 
@@ -867,7 +892,7 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
             }
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             if let Some(uri) = attr_value(attrs, "URI") {
-                let byte_range = attr_value(attrs, "BYTERANGE").and_then(|r| parse_byte_range(&r, 0));
+                let byte_range = attr_value(attrs, "BYTERANGE").map(|r| parse_byte_range(&r, 0).ok_or("Invalid map range")).transpose()?;
                 media.init = Some(HlsSegment { url: base.join(&uri)?.to_string(), byte_range, key: key_for(&key, sequence) });
             }
         } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
@@ -878,12 +903,12 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
             variants.push((rank, base.join(line)?.to_string(), audio_group, subtitle_group));
         } else {
             let url = base.join(line)?.to_string();
-            let byte_range = pending_range.take().and_then(|r| parse_byte_range(&r, next_offset));
+            let byte_range = pending_range.take().map(|r| parse_byte_range(&r, next_offset).ok_or("Invalid segment range")).transpose()?;
             if let Some((offset, len)) = byte_range {
-                next_offset = offset + len;
+                next_offset = offset.checked_add(len).ok_or("Invalid segment range")?;
             }
             media.segments.push(HlsSegment { url, byte_range, key: key_for(&key, sequence) });
-            sequence += 1;
+            sequence = sequence.checked_add(1).ok_or("Invalid segment sequence")?;
         }
     }
 
@@ -949,6 +974,34 @@ mod tests {
         assert_eq!(tracks.subtitles.len(), 2);
         let Playlist::Master { tracks, .. } = parse_playlist_with(text, &base, &[], Some("https://cdn.example.com/show/high-ac3.m3u8")).unwrap() else { panic!() };
         assert_eq!((tracks.audio.len(), tracks.subtitles.len()), (1, 0), "the AC-3 variant has its own audio and no subtitles");
+    }
+
+    #[test]
+    fn invalid_ranges_do_not_turn_into_whole_segment_downloads() {
+        let base = Url::parse("https://example.org/playlist.m3u8").unwrap();
+        for spec in ["bad", "0@1", "5@18446744073709551614"] {
+            let text = format!("#EXTM3U\n#EXT-X-BYTERANGE:{spec}\ntrack.ts\n#EXT-X-ENDLIST");
+            assert!(parse_playlist(&text, &base).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_range_of_the_right_size_is_not_saved() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/clip", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/9\r\n\r\nabc").await.unwrap();
+        });
+        let part = HlsSegment { url, byte_range: Some((3, 3)), key: None };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v_00000.part");
+        let result = fetch_part(&Client::new(), &RequestOptions::default(), &part, &path, &HlsProgress::default(), &HashMap::new()).await;
+        assert!(matches!(result, Err(PartError::Stop(e)) if e.contains("different media range")));
+        assert!(!path.exists());
     }
 
     #[test]

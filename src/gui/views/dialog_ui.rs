@@ -6,6 +6,28 @@ use super::controls::focus_ring;
 use crate::gui::icons::{self, PageIcon};
 use crate::gui::theme;
 
+/// Keep credentials and signed parameters out of review screens until the
+/// user chooses to see the full value. Never write the preview back to it.
+pub fn address_field(ui: &mut Ui, value: &mut String, reveal: &mut bool, private: bool, editable: bool) -> Response {
+    let sensitive = !value.is_empty() && (private || value.contains(['?', '#', '@']));
+    let hidden = sensitive && !*reveal;
+    let toggle_width = if sensitive { 72. + ui.spacing().item_spacing.x } else { 0. };
+    let width = (ui.available_width() - toggle_width - theme::EDIT_MARGIN.sum().x).max(50.);
+    let response = if hidden {
+        let preview = crate::gui::state::display_link(value, private);
+        ui.add(egui::TextEdit::singleline(&mut preview.as_str()).interactive(false).margin(theme::EDIT_MARGIN).desired_width(width))
+    } else {
+        ui.add_enabled(editable, egui::TextEdit::singleline(value).margin(theme::EDIT_MARGIN).desired_width(width))
+    };
+    if response.changed() {
+        *reveal = true;
+    }
+    if sensitive && button(ui, true, if hidden { "Show" } else { "Hide" }).on_hover_text("Show or hide the full address").clicked() {
+        *reveal = hidden;
+    }
+    response
+}
+
 /// A tab stays in the same place when selected, including when its content changes.
 pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, choices: &[(T, &str)], selected: &mut T) {
     let look = theme::current(ui.ctx());

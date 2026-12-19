@@ -1,10 +1,47 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use super::segment::{Segment, SegmentStatus};
 
 pub const STATE_EXTENSION: &str = ".klippo.state";
+
+/// Owned by a private list entry, never global or serialized. Workers receive
+/// a clone so that a paused transfer can continue until the GUI closes.
+#[derive(Clone, Default)]
+pub struct PrivateSession {
+    record: Arc<Mutex<Option<String>>>,
+    pub(crate) revision: Arc<Mutex<Option<String>>>,
+    torrent: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl std::fmt::Debug for PrivateSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateSession")
+    }
+}
+
+impl PrivateSession {
+    pub(crate) fn save(&self, data: Option<String>) -> io::Result<()> {
+        *self.record.lock().map_err(|_| io::Error::other("Private session unavailable"))? = data;
+        Ok(())
+    }
+
+    pub(crate) fn read(&self) -> Option<String> {
+        self.record.lock().ok()?.clone()
+    }
+
+    pub(crate) fn set_torrent(&self, bytes: Option<&[u8]>) {
+        if let Ok(mut cache) = self.torrent.lock() {
+            *cache = bytes.map(<[u8]>::to_vec);
+        }
+    }
+
+    pub(crate) fn torrent(&self) -> Option<Vec<u8>> {
+        self.torrent.lock().ok()?.clone()
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DownloadState {
@@ -74,6 +111,7 @@ impl DownloadState {
 pub struct ResumeManager {
     file_path: PathBuf,
     state_file_path: PathBuf,
+    session: Option<PrivateSession>,
 }
 
 impl ResumeManager {
@@ -82,7 +120,13 @@ impl ResumeManager {
         Self {
             state_file_path: Self::state_path_for(&p),
             file_path: p,
+            session: None,
         }
+    }
+
+    pub fn with_session(mut self, session: Option<PrivateSession>) -> Self {
+        self.session = session;
+        self
     }
 
     /// Path of the sidecar state file that belongs to a download target.
@@ -93,12 +137,12 @@ impl ResumeManager {
     }
 
     pub fn exists(&self) -> bool {
-        self.state_file_path.exists()
+        self.session.as_ref().map_or_else(|| self.state_file_path.exists(), |s| s.read().is_some())
     }
 
     pub fn save_state(
         &self,
-        url: &str,
+        _url: &str,
         total_size: Option<u64>,
         etag: Option<&str>,
         last_modified: Option<&str>,
@@ -106,7 +150,8 @@ impl ResumeManager {
     ) -> io::Result<()> {
         let state = DownloadState {
             version: 1,
-            url: url.to_string(),
+            // Resume checks use validators and offsets. A URL could include credentials.
+            url: String::new(),
             output_path: self.file_path.to_string_lossy().to_string(),
             total_size,
             etag: etag.map(String::from),
@@ -115,6 +160,9 @@ impl ResumeManager {
         };
 
         let json_data = serde_json::to_string_pretty(&state).map_err(io::Error::other)?;
+        if let Some(session) = &self.session {
+            return session.save(Some(json_data));
+        }
 
         if let Some(parent) = self.state_file_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -138,6 +186,9 @@ impl ResumeManager {
     }
 
     pub fn load_state(&self) -> Option<DownloadState> {
+        if let Some(session) = &self.session {
+            return serde_json::from_str(&session.read()?).ok();
+        }
         if !self.exists() {
             return None;
         }
@@ -171,7 +222,9 @@ impl ResumeManager {
     }
 
     pub fn cleanup(&self) {
-        if self.exists() {
+        if let Some(session) = &self.session {
+            let _ = session.save(None);
+        } else if self.exists() {
             let _ = fs::remove_file(&self.state_file_path);
         }
     }
@@ -184,6 +237,22 @@ impl ResumeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_pause_and_resume_never_write_or_delete_disk_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.mp4");
+        let session = PrivateSession::default();
+        let memory = ResumeManager::new(&path).with_session(Some(session.clone()));
+        memory.save_state("https://example.org/video", Some(10), None, None, &[Segment::new(0, 0, 9)]).unwrap();
+        assert!(memory.exists() && !ResumeManager::state_path_for(&path).exists());
+        assert_eq!(ResumeManager::new(&path).with_session(Some(session)).restore_segments().len(), 1);
+        assert!(ResumeManager::new(&path).load_state().is_none());
+        std::fs::write(memory.state_file_path(), "unrelated").unwrap();
+        memory.cleanup();
+        assert!(!memory.exists());
+        assert_eq!(std::fs::read_to_string(memory.state_file_path()).unwrap(), "unrelated");
+    }
 
     fn state(total: u64, parts: &[(u64, u64, u64)]) -> DownloadState {
         DownloadState {

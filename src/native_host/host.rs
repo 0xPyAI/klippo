@@ -32,6 +32,9 @@ fn host_names() -> impl Iterator<Item = &'static str> {
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct ExtensionRequest {
+    pub media: crate::core::video::Media,
+    pub browser_info: Option<crate::gui::ipc::BrowserInfo>,
+    pub private: bool,
     pub action: Option<String>,
     pub url: String,
     pub cookies: Option<String>,
@@ -85,11 +88,13 @@ pub struct ExtensionResponse {
     /// Whether the extension sends clicked magnet links to Klippo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnet: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_quality: Option<crate::core::video::Quality>,
 }
 
 impl ExtensionResponse {
     fn new(status: &str, message: impl Into<String>) -> Self {
-        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None }
+        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None, video_quality: None }
     }
 }
 
@@ -152,6 +157,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             panel: Some(settings.panel.to_json()),
             capture_fetched: Some(settings.capture_fetched_files),
             magnet: Some(settings.torrent_capture_magnets),
+            video_quality: Some(settings.video.quality),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -159,7 +165,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             if urls.is_empty() {
                 return ExtensionResponse::new("ignored", "no links");
             }
-            let msg = IpcMessage { batch_urls: urls, from_browser: true, ..Default::default() };
+            let msg = IpcMessage { batch_urls: urls, from_browser: true, private: req.private, ..Default::default() };
             if deliver_or_launch(&msg) {
                 ExtensionResponse::new("ok", "Links handed to Klippo")
             } else {
@@ -187,11 +193,15 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             if !req.force && !captured {
                 return ExtensionResponse::new("ignored", "file type or site is not captured");
             }
+            let mut media = req.media;
+            media.normalize();
             let msg = IpcMessage {
+                media,
                 url,
                 filename: req.suggested_filename.filter(|f| !f.trim().is_empty()),
                 referer: req.referer.filter(|r| !r.is_empty()),
                 cookies: req.cookies.filter(|c| !c.is_empty()),
+                private: req.private,
                 user_agent: req.user_agent,
                 from_browser: true,
                 hls: req.media_type.as_deref() == Some("hls"),
@@ -226,6 +236,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 referer: req.referer.filter(|r| !r.is_empty()),
                 from_browser: true,
                 adopt_path: Some(path),
+                private: req.private,
                 ..Default::default()
             };
             if deliver_or_launch(&msg) {
@@ -263,8 +274,8 @@ pub fn run_native_host() -> io::Result<()> {
     while let Some(buffer) = read_message(&mut stdin)? {
         let resp = match serde_json::from_slice::<ExtensionRequest>(&buffer) {
             Ok(req) => {
-                if browser && req.action.as_deref() == Some("ping") {
-                    crate::gui::ipc::notify_browser_ping();
+                if browser && (req.action.as_deref() == Some("ping") || (req.action.as_deref() == Some("config") && req.browser_info.is_some())) {
+                    crate::gui::ipc::notify_browser_ping(req.browser_info.clone());
                 }
                 handle_request(req)
             }

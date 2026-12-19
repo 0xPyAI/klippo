@@ -1,0 +1,650 @@
+//! Media inspection is bounded and never executes page scripts. A page can
+//! describe several videos, each with independent quality and audio choices.
+use super::{extractor, html, web_url, Media, Quality};
+use crate::core::{dash, hls, http, site_grabber::url_type, RequestOptions};
+use std::collections::HashSet;
+use std::time::Duration;
+use url::Url;
+
+pub const MAX_ENTRIES: usize = 200;
+const MAX_INFO: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct Variant {
+    pub url: String,
+    pub ext: String,
+    pub height: u32,
+    pub bandwidth: u64,
+    pub bytes: Option<u64>,
+    pub audio_only: bool,
+    pub audio: Option<String>,
+    pub master: Option<String>,
+    pub stream: bool,
+    pub format_id: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Video {
+    pub info: Media,
+    pub variants: Vec<Variant>,
+    /// A flat playlist entry whose stream URLs should be resolved just before use.
+    pub deferred: bool,
+}
+
+impl Video {
+    pub fn for_page(url: &Url) -> Self {
+        Self { info: Media { page: url.to_string(), title: title(url), ..Default::default() }, ..Default::default() }
+    }
+
+    pub fn preferred(&self, quality: Quality) -> usize {
+        self.variants.iter().enumerate().max_by_key(|(_, v)| quality.rank(v.height, v.audio_only, v.bandwidth)).map_or(0, |(i, _)| i)
+    }
+
+    pub fn metadata(&self, i: usize) -> Media {
+        let mut info = self.info.clone();
+        if let Some(format) = self.variants.get(i) {
+            info.height = format.height;
+            info.audio_only = format.audio_only;
+            info.estimate = format.bytes.or_else(|| estimate(format.bandwidth, info.duration)).or(info.estimate);
+            info.format_id.clone_from(&format.format_id);
+        }
+        info.normalize();
+        info
+    }
+}
+
+pub(super) fn estimate(bps: u64, seconds: u64) -> Option<u64> {
+    bps.checked_mul(seconds).map(|bits| bits / 8).filter(|n| *n > 0)
+}
+
+pub(super) fn title(url: &Url) -> String {
+    http::filename_from_url(url.as_str())
+        .map(|name| {
+            let ext = url_type(url);
+            if media_extension(&ext) || matches!(ext.as_str(), "html" | "htm" | "m3u") {
+                name.rsplit_once('.').map_or(name.clone(), |(s, _)| s.to_owned())
+            } else {
+                name
+            }
+        })
+        .unwrap_or_else(|| url.host_str().unwrap_or("Video").to_owned())
+}
+
+pub fn media_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4"
+            | "webm"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "ts"
+            | "m4v"
+            | "mpg"
+            | "mpeg"
+            | "flv"
+            | "wmv"
+            | "3gp"
+            | "ogg"
+            | "ogv"
+            | "mp3"
+            | "m4a"
+            | "opus"
+            | "wav"
+            | "aac"
+            | "flac"
+            | "m3u8"
+            | "mpd"
+    )
+}
+
+pub(super) fn variant(url: Url, audio: bool) -> Variant {
+    let ext = url_type(&url);
+    let stream = matches!(ext.as_str(), "m3u8" | "mpd");
+    let audio_only = audio || matches!(ext.as_str(), "mp3" | "m4a" | "ogg" | "aac" | "wav" | "opus" | "flac");
+    let ext = if stream || !media_extension(&ext) {
+        if audio_only {
+            "m4a".into()
+        } else {
+            "mp4".into()
+        }
+    } else {
+        ext
+    };
+    Variant { url: url.into(), ext, stream, audio_only, ..Default::default() }
+}
+
+/// Only safe URL schemes. Without an explicit request for a local page, don't
+/// load images or follow playlist references to obvious local network addresses.
+pub fn related(base: &Url, address: &str) -> Option<Url> {
+    if address.trim().is_empty() || address.len() > 8192 {
+        return None;
+    }
+    let u = base.join(address.trim()).ok()?;
+    web_url(u.as_str())?;
+    if base.origin() != u.origin() {
+        if base.scheme() == "https" && u.scheme() != "https" {
+            return None;
+        }
+        let local = match u.host()? {
+            url::Host::Domain(s) => {
+                let s = s.trim_end_matches('.');
+                !s.contains('.') || s.ends_with(".localhost") || s.ends_with(".local")
+            }
+            url::Host::Ipv4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast(),
+            url::Host::Ipv6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.to_ipv4_mapped().is_some()
+            }
+        };
+        if local {
+            return None;
+        }
+    }
+    Some(u)
+}
+
+fn dash_video(text: &str, url: &Url) -> Result<Video, String> {
+    let mpd = dash::parse(text, url).map_err(|e| e.to_string())?;
+    let mut video = Video::for_page(url);
+    video.info.duration = mpd.duration.round() as u64;
+    let mut heights = HashSet::new();
+    for rep in mpd.representations.iter().filter(|rep| rep.is_video()).take(256) {
+        let (choice, audio) = mpd.choose(Some(rep.height), &[]).map_err(|e| e.to_string())?;
+        if !heights.insert(choice.height) {
+            continue;
+        }
+        let mut address = url.clone();
+        address.set_fragment(Some(&format!("height={}", choice.height)));
+        video.variants.push(Variant {
+            url: address.into(),
+            height: choice.height,
+            stream: true,
+            bandwidth: choice.bandwidth.saturating_add(audio.map_or(0, |a| a.bandwidth)),
+            ext: if choice.mime.contains("webm") { "webm" } else { "mp4" }.into(),
+            format_id: choice.id.clone(),
+            ..Default::default()
+        });
+    }
+    if video.variants.is_empty() {
+        return Err("This DASH manifest has no usable video.".into());
+    }
+    video.variants.sort_by_key(|v| std::cmp::Reverse(v.height));
+    Ok(video)
+}
+
+fn hls_video(text: &str, url: &Url) -> Result<Video, String> {
+    use hls::attr_value as attr;
+    let mut video = Video::for_page(url);
+    let mut audio = Vec::new();
+    let mut streams = Vec::new();
+    let mut pending = None;
+    let mut seconds = 0.;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(a) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending = Some(a);
+        } else if let Some(a) = line.strip_prefix("#EXT-X-MEDIA:") {
+            if attr(a, "TYPE").as_deref() == Some("AUDIO") && audio.len() < 80 {
+                if let Some(audio_url) = attr(a, "URI").and_then(|s| related(url, &s)) {
+                    audio.push((attr(a, "GROUP-ID"), attr(a, "DEFAULT").as_deref() == Some("YES"), audio_url));
+                }
+            }
+        } else if let Some(a) = line.strip_prefix("#EXTINF:") {
+            seconds += a.split(',').next().unwrap_or("").parse::<f64>().unwrap_or(0.).max(0.);
+        } else if let Some(a) = line.strip_prefix("#EXT-X-SESSION-KEY:").or_else(|| line.strip_prefix("#EXT-X-KEY:")) {
+            if !matches!(attr(a, "METHOD").as_deref(), Some("AES-128" | "NONE"))
+                || attr(a, "KEYFORMAT").is_some_and(|key| key != "identity")
+            {
+                return Err("Protected streams cannot be downloaded.".into());
+            }
+        } else if !line.starts_with('#') {
+            if let Some(a) = pending.take() {
+                if let Some(target) = related(url, line).filter(|_| streams.len() < 128) {
+                    streams.push((a, target));
+                }
+            }
+        }
+    }
+    video.info.duration = seconds.round() as u64;
+    if streams.is_empty() {
+        let media = hls::media_playlist(text, url).map_err(|e| e.to_string())?;
+        if media.live {
+            return Err(hls::LIVE_STREAM.into());
+        }
+        if media.segments.is_empty() {
+            return Err("The playlist has no media parts.".into());
+        }
+        video.variants.push(Variant { url: url.to_string(), stream: true, ext: "mp4".into(), ..Default::default() });
+    } else {
+        for (attrs, target) in streams {
+            let group = attr(attrs, "AUDIO");
+            let sound = audio
+                .iter()
+                .filter(|(g, _, _)| g.is_some() && *g == group)
+                .max_by_key(|(_, default, _)| default)
+                .map(|(_, _, u)| u.to_string());
+            let height = attr(attrs, "RESOLUTION").and_then(|res| res.split_once(['x', 'X'])?.1.parse().ok()).unwrap_or_default();
+            let bandwidth = attr(attrs, "AVERAGE-BANDWIDTH").or_else(|| attr(attrs, "BANDWIDTH")).and_then(|n| n.parse().ok()).unwrap_or(0);
+            video.variants.push(Variant {
+                url: target.into(),
+                stream: true,
+                ext: "mp4".into(),
+                height,
+                bandwidth,
+                audio: sound,
+                master: Some(url.to_string()),
+                ..Default::default()
+            });
+        }
+        video.variants.sort_by_key(|v| std::cmp::Reverse((v.height, v.bandwidth)));
+        if let Some((_, _, best)) = audio.iter().max_by_key(|(_, d, _)| d) {
+            video.variants.push(Variant { url: best.to_string(), stream: true, audio_only: true, ext: "m4a".into(), ..Default::default() });
+        }
+    }
+    Ok(video)
+}
+
+pub fn page_or_manifest(address: &str) -> bool {
+    web_url(address).is_some_and(|u| {
+        matches!(url_type(&u).as_str(), "" | "html" | "htm" | "shtml" | "php" | "aspx" | "jsp" | "asp" | "m3u8" | "mpd" | "m3u")
+    })
+}
+
+pub fn manifest_type(t: &str) -> bool {
+    let t = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    t.contains("mpegurl") || t == "application/dash+xml"
+}
+
+pub(super) fn client(options: &RequestOptions) -> Result<reqwest::Client, String> {
+    options
+        .client_with_redirects(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 7
+                && attempt.previous().first().is_some_and(|base| related(base, attempt.url().as_str()).is_some())
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .map_err(|_| "Could not create a connection to the site.".to_string())
+}
+
+pub(super) async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err("The media description is too large.".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "The site stopped sending data.")? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("The media description is too large.".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn fetch(client: &reqwest::Client, url: &Url, options: &RequestOptions) -> Result<reqwest::Response, String> {
+    let resp = client
+        .get(url.clone())
+        .header(reqwest::header::USER_AGENT, &options.user_agent)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| "Couldn't reach the site. Check your connection or try capturing the video in your browser.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("The site returned HTTP {}. Try capturing the video in your browser.", resp.status().as_u16()));
+    }
+    Ok(resp)
+}
+
+async fn manifest(client: &reqwest::Client, url: &Url, options: &RequestOptions) -> Result<Video, String> {
+    let resp = fetch(client, url, options).await?;
+    let base = resp.url().clone();
+    let data = read_limited(resp, MAX_INFO).await?;
+    let text = String::from_utf8_lossy(&data);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if dash::looks_like_mpd(text) {
+        dash_video(text, &base)
+    } else if text.starts_with("#EXTM3U") {
+        hls_video(text, &base)
+    } else {
+        Err("The site did not return a video playlist.".into())
+    }
+}
+
+fn m3u(text: &str, url: &Url) -> Vec<Video> {
+    let mut out = vec![];
+    let mut pending = None;
+    let mut seen = HashSet::new();
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ext) = line.strip_prefix("#EXTINF:") {
+            pending = ext.split_once(',');
+        } else if !line.starts_with('#') {
+            let tag = pending.take();
+            let Some(link) = related(url, line) else {
+                continue;
+            };
+            if !seen.insert(link.clone()) {
+                continue;
+            }
+            let mut item = Video::for_page(&link);
+            if let Some((duration, name)) = tag {
+                if !name.trim().is_empty() {
+                    item.info.title = name.trim().to_string();
+                }
+                item.info.duration = duration.parse().unwrap_or(0);
+            }
+            if page_or_manifest(link.as_str()) {
+                // A nested manifest can have multiple qualities. Resolve it
+                // only after the user has selected this entry.
+                item.deferred = true;
+            } else {
+                item.variants.push(variant(link, false));
+            }
+            out.push(item);
+            if out.len() >= MAX_ENTRIES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Best effort enrichment on small result sets. Avoid opening a request per
+/// playlist entry, and do not download any of the media bodies for file sizes.
+async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &RequestOptions, quality: Quality) -> Result<(), String> {
+    if videos.len() > 4 {
+        for item in videos {
+            if let [v] = item.variants.as_slice() {
+                if v.stream && v.master.is_none() && item.info.page != v.url {
+                    item.info.page.clone_from(&v.url);
+                    item.variants.clear();
+                    item.deferred = true;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut budget = 6;
+    let mut failed = None;
+    for item in videos.iter_mut() {
+        if item.deferred {
+            continue;
+        }
+        let mut variants = vec![];
+        let mut failure = None;
+        for mut v in std::mem::take(&mut item.variants) {
+            let Some(url) = web_url(&v.url) else { continue };
+            if budget > 0 && v.stream && item.info.page != v.url && v.master.is_none() && url.fragment().is_none() {
+                budget -= 1;
+                match manifest(client, &url, options).await {
+                    Ok(child) => {
+                        if item.info.duration == 0 {
+                            item.info.duration = child.info.duration;
+                        }
+                        for mut child_v in child.variants {
+                            if child_v.height == 0 && !child_v.audio_only {
+                                child_v.height = v.height;
+                            }
+                            variants.push(child_v);
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        continue;
+                    }
+                }
+            }
+            if !v.stream && v.bytes.is_none() && budget > 0 {
+                budget -= 1;
+                if let Ok(head) =
+                    client.head(url).header(reqwest::header::USER_AGENT, &options.user_agent).timeout(Duration::from_secs(4)).send().await
+                {
+                    if head.status().is_success() {
+                        v.bytes = head.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|s| s.to_str().ok()?.parse().ok());
+                    }
+                }
+            }
+            variants.push(v);
+        }
+        if variants.is_empty() {
+            failed = Some(failure.unwrap_or_else(|| "No downloadable video found.".into()));
+            continue;
+        }
+        item.variants = variants;
+        let choice = &item.variants[item.preferred(quality)];
+        if budget > 0 && item.info.duration == 0 && choice.master.is_some() {
+            budget -= 1;
+            if let Some(url) = web_url(&choice.url) {
+                match manifest(client, &url, options).await {
+                    Ok(child) => item.info.duration = child.info.duration,
+                    Err(error) if error == hls::LIVE_STREAM || error.contains("Protected") => {
+                        failed = Some(error);
+                        item.variants.clear();
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    // A page can include an unavailable trailer beside a valid episode.
+    videos.retain(|item| item.deferred || !item.variants.is_empty());
+    if videos.is_empty() {
+        if let Some(reason) = failed {
+            return Err(reason);
+        }
+    }
+    Ok(())
+}
+
+async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::Preferences, flat: bool) -> Result<Vec<Video>, String> {
+    let url = web_url(address).ok_or("Enter an HTTP or HTTPS link without a password.")?;
+    let client = client(options)?;
+    let extractor_ready = super::tools::locate(&prefs.extractor, "yt-dlp").is_some();
+    // Route known dynamic video pages directly to the optional site helper.
+    if extractor_ready
+        && (super::youtube_id(&url).is_some()
+            || url.host_str().is_some_and(|s| matches!(s, "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com")))
+    {
+        return extractor::inspect(&url, prefs, flat).await;
+    }
+    let resp = match fetch(&client, &url, options).await {
+        Ok(r) => r,
+        Err(_) if extractor_ready && page_or_manifest(address) => return extractor::inspect(&url, prefs, flat).await,
+        Err(e) => return Err(e),
+    };
+    let base = resp.url().clone();
+    let ext = url_type(&base);
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let html = mime.contains("html");
+    let manifest = manifest_type(&mime) || matches!(ext.as_str(), "m3u" | "m3u8" | "mpd");
+    if !manifest && !html {
+        if mime.starts_with("video/") || mime.starts_with("audio/") || media_extension(&ext) {
+            let mut video = Video::for_page(&url);
+            let mut choice = variant(url.clone(), mime.starts_with("audio/"));
+            if !media_extension(&ext) {
+                choice.ext = match mime.as_str() {
+                    "video/webm" | "audio/webm" => "webm",
+                    "video/quicktime" => "mov",
+                    "audio/mpeg" => "mp3",
+                    "audio/ogg" => "ogg",
+                    "audio/flac" => "flac",
+                    "video/x-matroska" => "mkv",
+                    "audio/wav" => "wav",
+                    _ => &choice.ext,
+                }
+                .to_string();
+            }
+            choice.bytes = resp.content_length();
+            video.variants.push(choice);
+            return Ok(vec![video]);
+        }
+        if !mime.is_empty() && !mime.starts_with("text/") {
+            return Ok(vec![]);
+        }
+    }
+    let data = read_limited(resp, MAX_INFO).await?;
+    let text = String::from_utf8_lossy(&data);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let mut page_info = None;
+    let mut videos = if dash::looks_like_mpd(text) {
+        vec![dash_video(text, &base)?]
+    } else if (text.starts_with("#EXTM3U") || ext == "m3u") && !text.contains("#EXT-X-") {
+        m3u(text, &base)
+    } else if text.starts_with("#EXTM3U") {
+        vec![hls_video(text, &base)?]
+    } else if html || text.starts_with('<') {
+        let (videos, page) = html::parse(text, &base);
+        page_info = Some(page);
+        if videos.is_empty() {
+            if extractor_ready {
+                return extractor::inspect(&url, prefs, flat).await;
+            }
+            return Err("No direct media found. Use the browser extension while the video plays, or select yt-dlp in Settings > Downloads > Video streams for supported sites.".into());
+        }
+        videos
+    } else if manifest {
+        return Err("The link did not return a supported playlist.".into());
+    } else {
+        return Ok(vec![]);
+    };
+    enrich(&mut videos, &client, options, prefs.quality).await?;
+    if let Some(page) = page_info {
+        html::apply_page(&mut videos, &page, &base);
+    }
+    for v in &mut videos {
+        if v.info.page == base.as_str() {
+            v.info.page = url.to_string();
+        }
+        v.info.normalize();
+    }
+    Ok(videos)
+}
+
+pub async fn inspect(address: &str, options: &RequestOptions, prefs: &super::Preferences, flat: bool) -> Result<Vec<Video>, String> {
+    tokio::time::timeout(Duration::from_secs(70), inspect_inner(address, options, prefs, flat))
+        .await
+        .map_err(|_| "Video inspection timed out.".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_pages_keep_quality_choices_grouped_and_scripts_inert() {
+        let url = Url::parse("https://media.example.org/clip").unwrap();
+        let (mut videos, page) = html::parse(
+            r#"
+            <script>let decoy='<video src="bad.mp4">';</script>
+            <!-- <video src="bad.mp4"> -->
+            <meta name="author" content="Studio"><title>First &amp; second</title>
+            <video poster="/cover.png"><source data-src="hd.mp4?one=1&amp;two=2" label="1080p"><source src="/sd.mp4" height=720></video>
+            <picture><source src="image.png"></picture><a href="/sd.mp4">Duplicate</a>
+            <a href="file:///D:/secret.mp4">Local</a>"#,
+            &url,
+        );
+        html::apply_page(&mut videos, &page, &url);
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].info.channel, "Studio");
+        assert_eq!(videos[0].info.title, "First & second");
+        assert_eq!(videos[0].info.poster, "https://media.example.org/cover.png");
+        assert_eq!(videos[0].variants.len(), 2);
+        assert!(videos[0].variants[0].url.ends_with("?one=1&two=2"));
+        assert_eq!(videos[0].preferred(Quality::Hd), 1);
+        let (list, _) = html::parse(
+            r#"<script type="application/ld+json">{"@type":"ItemList","itemListElement":[
+        {"item":{"@type":"VideoObject","contentUrl":"/one.mp4","name":"First","duration":"PT1M2S","author":{"name":"Pat"}}},
+        {"@type":"VideoObject","url":"/second","name":"Second"}]}</script>"#,
+            &url,
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].info.duration, 62);
+        assert_eq!(list[0].info.channel, "Pat");
+        assert!(list[1].deferred);
+    }
+
+    #[test]
+    fn discovery_blocks_private_destinations_and_bad_playlist_references() {
+        let url = Url::parse("https://media.example.org/m.m3u").unwrap();
+        for entry in [
+            "file:///bad",
+            "javascript:void(0)",
+            "//localhost/x",
+            "//127.0.0.1/x",
+            "//[::1]/x",
+            "//192.168.1.2/test",
+            "//user:password@files.org/a.mp4",
+            "http://files.org",
+        ] {
+            assert!(related(&url, entry).is_none(), "{entry}");
+        }
+        let items = m3u("#EXTM3U\n#EXTINF:96,A track\ntrack.mp3\ntrack.mp3\nhttps://media.example.org/movie.mp4\nfile:///bad", &url);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].info.title, "A track");
+        assert!(items[0].variants[0].audio_only);
+        let nested = m3u("#EXTM3U\nshow.m3u8\nshow.mpd\nshow.mp4", &url);
+        assert!(nested[0].deferred && nested[1].deferred && !nested[2].deferred);
+        let protected = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"secret\"\n#EXTINF:5,\nclip.ts\n#EXT-X-ENDLIST";
+        assert!(hls_video(protected, &url).is_err());
+        let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n";
+        assert!(hls_video(live, &url).is_err());
+    }
+
+    #[tokio::test]
+    async fn page_inspection_follows_a_master_and_estimates_bytes_without_downloading_video() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut b = [0; 4096];
+                let n = s.read(&mut b).await.unwrap();
+                let req = String::from_utf8_lossy(&b[..n]);
+                let (mime,body)=match req.split_whitespace().nth(1).unwrap(){
+                    "/watch"=>("text/html","<title>Demo</title><video src='live.m3u8'></video><video src='master.m3u8'></video>"),
+                    "/live.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n"),
+                    "/master.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"audio\"\nsmall.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1920x1080,AUDIO=\"audio\"\nlarge.m3u8\n"),
+                    "/large.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n#EXT-X-ENDLIST\n"),
+                    "/direct"=>("video/mp4","mp4"),
+                    other=>panic!("Unexpected request {other}")
+                };
+                s.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let videos =
+            inspect(&format!("{base}/watch"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
+        assert_eq!(videos.len(), 1, "skip the unavailable live stream and keep the episode");
+        let v = &videos[0];
+        assert_eq!(v.info.title, "Demo");
+        assert_eq!(v.info.duration, 5);
+        assert_eq!(v.metadata(0).estimate, Some(750000));
+        assert_eq!(v.variants.len(), 3);
+        assert_eq!(v.preferred(Quality::Audio), 2);
+        assert!(v.variants[0].audio.as_ref().unwrap().ends_with("/sound.m3u8"));
+        let direct =
+            inspect(&format!("{base}/direct"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
+        assert_eq!(direct[0].metadata(0).estimate, Some(3));
+        server.await.unwrap();
+    }
+}

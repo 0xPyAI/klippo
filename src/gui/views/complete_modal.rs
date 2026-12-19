@@ -9,7 +9,7 @@ use crate::gui::system;
 /// "Download complete".
 pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
     let Some(target_id) = app.show_complete_dialog else { return };
-    let Some(item) = app.item(target_id).cloned() else {
+    let Some(item) = app.item(target_id).filter(|i| i.status == crate::gui::state::DownloadStatus::Completed).cloned() else {
         app.show_complete_dialog = None;
         return;
     };
@@ -27,8 +27,13 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
             ui.set_width(462.0);
             ui.set_max_width(462.0);
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                icons::file_tile(ui.painter(), rect, item.category, &crate::gui::theme::current(ui.ctx()));
+                if let Some(texture) = app.covers.item(app, ui.ctx(), &item) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(78., 44.), Sense::hover());
+                    crate::gui::video::covers::paint(ui, rect, &texture);
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    icons::file_tile(ui.painter(), rect, item.category, &crate::gui::theme::current(ui.ctx()));
+                }
                 ui.vertical(|ui| {
                     ui.add(egui::Label::new(RichText::new(&item.filename).font(crate::gui::theme::semibold(16.))).truncate()).on_hover_text(&item.filename);
                     let bytes = std::fs::metadata(&item.save_path).map(|m| m.len()).ok().or(item.total_size);
@@ -41,7 +46,7 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
             });
             ui.add_space(6.0);
             ui.label("Address");
-            let mut url = item.url.clone();
+            let mut url = crate::gui::state::display_link(&item.url, item.private);
             fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut url).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY).interactive(false)));
             ui.add_space(4.0);
             ui.label("Saved to");
@@ -68,6 +73,18 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
                 });
             });
             ui.add_space(4.0);
+            if item.can_convert() {
+                ui.horizontal(|ui| {
+                    if item.can_preview() && button(ui, true, "Preview video").clicked() {
+                        app.preview_video(target_id, ctx);
+                        close = true;
+                    }
+                    if button(ui, !app.converting(), "Convert media…").clicked() {
+                        app.convert_media(target_id);
+                        close = true;
+                    }
+                });
+            }
             ui.checkbox(&mut dont_show, "Don't show this dialog again");
         });
 

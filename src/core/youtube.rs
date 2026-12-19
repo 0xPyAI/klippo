@@ -114,7 +114,7 @@ impl YoutubeSpec {
             Some(v) => v.size?,
             None => 0,
         };
-        Some(video + self.audio.size?)
+        video.checked_add(self.audio.size?)
     }
 
     pub fn watch_url(&self) -> String {
@@ -229,7 +229,6 @@ struct TrackState {
 struct SavedState {
     video: Option<TrackState>,
     audio: TrackState,
-    url: String,
 }
 
 struct Track {
@@ -424,13 +423,16 @@ impl YoutubeGrabber {
         self.parts_dir.join("state.json")
     }
 
-    fn save(&self, tracks: &[Track], url: &str) {
+    fn save(&self, tracks: &[Track]) {
         let state = SavedState {
             video: tracks.iter().find(|t| Some(&t.format) == self.spec.video.as_ref()).map(|t| t.state.clone()),
             audio: tracks.iter().find(|t| t.format == self.spec.audio).map(|t| t.state.clone()).unwrap_or_default(),
-            url: url.to_string(),
         };
         if let Ok(json) = serde_json::to_string(&state) {
+            if let Some(session) = &self.request.private_session {
+                let _ = session.save(Some(json));
+                return;
+            }
             let tmp = self.state_path().with_extension("tmp");
             if fs::write(&tmp, json).is_ok() {
                 let _ = fs::rename(&tmp, self.state_path());
@@ -647,8 +649,10 @@ impl YoutubeGrabber {
             return Err(super::hls::LIVE_STREAM.into());
         }
         let template = Template::parse(&self.spec.template_bytes()?)?;
-        fs::create_dir_all(&self.parts_dir)?;
-        let saved: SavedState = fs::read_to_string(self.state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let session = self.request.private_session.as_ref();
+        super::video::resume::Revision::youtube(&self.spec).check(&self.parts_dir, super::video::resume::Source::Youtube, session)?;
+        let record = session.map_or_else(|| fs::read_to_string(self.state_path()).ok(), |s| s.read());
+        let saved: SavedState = record.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
         let video_path = self.parts_dir.join("video.mp4");
         let audio_path = self.parts_dir.join("audio.m4a");
@@ -663,7 +667,8 @@ impl YoutubeGrabber {
         self.progress.bytes.store(tracks.iter().map(|t| t.state.bytes).sum(), Ordering::Relaxed);
 
         let client = self.request.build_client()?;
-        let mut url = if saved.url.is_empty() { self.spec.sabr_url.clone() } else { saved.url.clone() };
+        // The browser may have renewed a session. Never restore an expired session URL from disk.
+        let mut url = self.spec.sabr_url.clone();
         let mut cookie: Option<Vec<u8>> = None;
         let mut contexts: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut rn = 1u32;
@@ -671,7 +676,7 @@ impl YoutubeGrabber {
 
         while !tracks.iter().all(Track::done) {
             if *self.cancel_rx.borrow() {
-                self.save(&tracks, &url);
+                self.save(&tracks);
                 return Err(Box::new(DownloadStopped));
             }
             let body = self.body(&template, &tracks, cookie.as_deref(), &contexts);
@@ -681,7 +686,7 @@ impl YoutubeGrabber {
             if let Some(u) = redirect {
                 url = u;
             }
-            self.save(&tracks, &url);
+            self.save(&tracks);
             match result {
                 Ok(outcome) => {
                     errors = 0;
@@ -709,39 +714,36 @@ impl YoutubeGrabber {
         }
 
         drop(tracks);
+        self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         if let Some(parent) = self.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
+        let staged = super::parts::stage(&self.output_path)?;
+        let target = staged.to_path_buf();
+        let mut wanted = self.output_path.clone();
         if self.spec.video.is_some() && mkvmux::looks_like_webm(&video_path) {
             // VP9 qualities come as WebM with Opus audio.
-            let (v, a, staged) = (video_path, audio_path, self.parts_dir.join("joined.mkv"));
-            let target = staged.clone();
-            let ext = tokio::task::spawn_blocking(move || mkvmux::merge(&v, &a, &target))
+            let ext = tokio::task::spawn_blocking(move || mkvmux::merge(&video_path, &audio_path, &target))
                 .await
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot join the video and audio streams: {}", e))?;
-            let out = self.output_path.with_extension(ext);
-            let _ = fs::remove_file(&out);
-            fs::rename(&staged, &out).or_else(|_| fs::copy(&staged, &out).map(|_| ()))?;
-            let _ = fs::remove_dir_all(&self.parts_dir);
-            return Ok(out);
+            wanted.set_extension(ext);
         } else if self.spec.video.is_some() {
-            let (v, a, out) = (video_path, audio_path, self.output_path.clone());
-            tokio::task::spawn_blocking(move || mp4mux::merge(&v, &a, &out))
+            tokio::task::spawn_blocking(move || mp4mux::merge(&video_path, &audio_path, &target))
                 .await
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot join the video and audio streams: {}", e))?;
         } else {
-            let (a, out) = (audio_path, self.output_path.clone());
-            tokio::task::spawn_blocking(move || mp4mux::remux(&[a.as_path()], &out))
+            tokio::task::spawn_blocking(move || mp4mux::remux(&[audio_path.as_path()], &target))
                 .await
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot write the audio file: {}", e))?;
         }
-        let _ = fs::remove_dir_all(&self.parts_dir);
-        Ok(self.output_path.clone())
+        let path = super::parts::publish(staged, &self.output_path, &wanted)?;
+        let _ = super::video::resume::clear(&self.parts_dir, super::video::resume::Source::Youtube);
+        Ok(path)
     }
 
     async fn pause(&self, ms: u64) -> Result<(), BoxError> {

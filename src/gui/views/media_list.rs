@@ -101,9 +101,16 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     let cell = |x, end| Rect::from_min_max(row.left_top() + vec2(x, 0.), row.left_bottom() + vec2(end - 14., 0.));
     let mut name = cell(columns.name, columns.size.unwrap_or(columns.status));
     if columns.tiles {
-        let icon = Rect::from_center_size(name.left_center() + vec2(19., 0.), Vec2::splat(38.));
-        icons::file_tile(p, icon, item.category, look);
-        name.min.x += 50.;
+        if let Some(texture) = app.covers.item(app, ui.ctx(), item) {
+            let width = (name.width() - 88.).clamp(38., 66.);
+            let rect = Rect::from_center_size(name.left_center() + vec2(width / 2., 0.), vec2(width, width * 9. / 16.));
+            crate::gui::video::covers::paint(ui, rect, &texture);
+            name.min.x += width + 12.;
+        } else {
+            let icon = Rect::from_center_size(name.left_center() + vec2(19., 0.), Vec2::splat(38.));
+            icons::file_tile(p, icon, item.category, look);
+            name.min.x += 50.;
+        }
     }
     let mut metadata = source(item);
     if let Some(x) = columns.size {
@@ -134,7 +141,14 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     let button = |x| Rect::from_center_size(row.left_center() + vec2(columns.actions + x, 0.), Vec2::splat(30.));
     let (icon, label, action) = match item.status {
         DownloadStatus::Completed => (Icon::Folder, "Open folder", TableAction::OpenFolder),
+        DownloadStatus::Failed if crate::gui::refresh::refreshable(item)
+            && item.error_message.as_deref().is_some_and(crate::gui::refresh::looks_expired) =>
+        {
+            (Icon::Retry, "Refresh expired link", TableAction::RefreshAddress)
+        }
         DownloadStatus::Failed => (Icon::Retry, "Retry download", TableAction::ResumeOne),
+        DownloadStatus::Blocked => (Icon::Retry, "Check file again", TableAction::ResumeOne),
+        DownloadStatus::Verifying | DownloadStatus::Merging | DownloadStatus::Converting => (Icon::Clock, "Show progress", TableAction::ShowProgress),
         DownloadStatus::Downloading | DownloadStatus::Connecting => (Icon::Pause, "Pause download", TableAction::PauseOne),
         DownloadStatus::Queued => (Icon::Play, "Start download", TableAction::ResumeOne),
         _ => (Icon::Play, "Resume download", TableAction::ResumeOne),
@@ -147,7 +161,7 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     events.more(&more, app, item);
     let response = response.on_hover_ui(|ui| {
         ui.label(egui::RichText::new(&item.filename).font(theme::semibold(13.)));
-        ui.label(&item.url);
+        ui.label(crate::gui::state::display_link(&item.url, item.private));
         if let Some(queue) = item.queue {
             ui.label(app.queue_name(queue));
         }
@@ -174,14 +188,29 @@ pub(super) fn source(item: &DownloadItem) -> String {
     let site = item.referer.as_deref().and_then(server_of).or_else(|| server_of(&item.url));
     let kind = match item.kind {
         DownloadKind::Youtube => Some("YouTube"),
-        DownloadKind::Hls => Some("HLS"),
+        DownloadKind::Hls => {
+            let path = item.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            Some(if path.ends_with(".mpd") || item.url.contains("#height=") {
+                "DASH"
+            } else if item.audio_url.is_some() && item.master_url.is_none() && !path.ends_with(".m3u8") && !path.ends_with(".m3u") {
+                "Stream"
+            } else {
+                "HLS"
+            })
+        }
         DownloadKind::Torrent => Some("BitTorrent"),
         DownloadKind::Ftp => Some("FTP"),
         DownloadKind::Http => None,
     };
     let ext =
         std::path::Path::new(&item.filename).extension().and_then(|s| s.to_str()).filter(|s| s.len() <= 8).map(str::to_ascii_uppercase);
-    let format = kind.map(str::to_owned).or(ext).unwrap_or_else(|| item.category.name());
+    let mut format = kind.map(str::to_owned).or(ext).unwrap_or_else(|| item.category.name());
+    if item.private {
+        format = format!("Private  ·  {format}");
+    }
+    for text in [item.media.quality_text(), item.media.duration_text()] {
+        if !text.is_empty() { format.push_str(&format!("  ·  {text}")); }
+    }
     match site {
         Some(host) => format!("{format}  ·  {host}"),
         None => format,
@@ -205,7 +234,7 @@ fn status_cell(ui: &Ui, rect: Rect, item: &DownloadItem, look: &Theme) {
     } else {
         let icon = match item.status {
             Completed => Icon::Check,
-            Failed => Icon::Error,
+            Failed | Blocked => Icon::Error,
             Queued => Icon::Clock,
             Cancelled => Icon::Stop,
             Paused => Icon::Pause,
@@ -224,8 +253,11 @@ pub(super) fn empty(app: &mut KlippoApp, ui: &mut Ui) {
     let look = theme::current(ui.ctx());
     let filtered = !app.library_query.is_empty() || app.status_filter.is_some();
     let group = app.selected_category != CategoryFilter::All;
+    let library = app.selected_category == CategoryFilter::VideoLibrary;
     let (title, hint, action) = if filtered {
         ("No matching downloads", "Try a different search or status.", "Clear filters")
+    } else if library {
+        ("Your video library", "Find a video or playlist to start your collection.", "Find videos")
     } else if group {
         ("Nothing here yet", "Downloads in this group will appear here.", "View all downloads")
     } else {
@@ -257,6 +289,8 @@ pub(super) fn empty(app: &mut KlippoApp, ui: &mut Ui) {
         ui.add_space(if show_title { 12. } else { 2. });
         let icon = if filtered {
             Icon::Close
+        } else if library {
+            Icon::Stream
         } else if group {
             Icon::List
         } else {
@@ -266,6 +300,11 @@ pub(super) fn empty(app: &mut KlippoApp, ui: &mut Ui) {
             if filtered {
                 app.library_query.clear();
                 app.status_filter = None;
+            } else if library {
+                if !app.add.open {
+                    app.open_add_url_dialog();
+                    crate::gui::video::inspector::open(app, ui.ctx(), false);
+                }
             } else if group {
                 app.selected_category = CategoryFilter::All;
             } else {

@@ -18,13 +18,15 @@ function Test-KlippoPackage([string]$Path, [string]$ExpectedVersion) {
         $properties[$row.StringData(1)] = $row.StringData(2)
     }
     $view.Close()
+    # Existing Klippo clients check this product identity before launching an update.
     if ($database.SummaryInformation(0).Property(7) -notlike 'x64;*' -or
+        $properties.UpgradeCode -cne '{568DF531-4727-4631-8CE1-E9AC26B6462E}' -or
         $properties.ProductName -ne 'Klippo' -or $properties.ProductVersion -ne $ExpectedVersion -or
         $properties.ALLUSERS) {
         throw 'Expected the matching per-user Klippo x64 package.'
     }
-    if ($properties.REBOOT -ne 'ReallySuppress' -or $properties.MSIRESTARTMANAGERCONTROL -ne 'DisableShutdown') {
-        throw 'The MSI must disable automatic restarts and application shutdown.'
+    if ($properties.REBOOT -ne 'ReallySuppress' -or $properties.MSIRESTARTMANAGERCONTROL -ne 'Disable') {
+        throw 'The MSI must suppress automatic restarts and use the manual files-in-use prompt.'
     }
 }
 
@@ -65,6 +67,7 @@ try {
     )
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $msi -PathType Leaf)) { throw 'MSI build failed.' }
     Test-KlippoPackage $msi $version
+    & "$PSScriptRoot\verify-upgrade.ps1" -Path $msi
     & "$PSScriptRoot\verify-uninstall.ps1" -Path $msi
 
     # An administrative image extracts the embedded cabinet without registering the product.

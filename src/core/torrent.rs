@@ -158,28 +158,38 @@ impl TorrentSettings {
         ok.then(|| self.data_dir.join("torrents").join(format!("{}.torrent", info_hash.to_ascii_lowercase())))
     }
 
-    fn keep_metadata(&self, info: &TorrentInfo, bytes: &[u8]) {
+    pub(crate) fn keep_metadata(&self, info: &TorrentInfo, bytes: &[u8], memory: Option<&super::resume::PrivateSession>) {
+        if let Some(memory) = memory {
+            memory.set_torrent(Some(bytes));
+            return;
+        }
         if let Some(path) = self.metadata_file(&info.info_hash) {
             let _ = path.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(path, bytes);
         }
     }
 
-    fn kept_metadata(&self, info_hash: &str) -> Option<(TorrentInfo, Vec<u8>)> {
-        let bytes = std::fs::read(self.metadata_file(info_hash)?).ok()?;
+    fn kept_metadata(&self, info_hash: &str, memory: Option<&super::resume::PrivateSession>) -> Option<(TorrentInfo, Vec<u8>)> {
+        let bytes = match memory {
+            Some(cache) => cache.torrent()?,
+            None => std::fs::read(self.metadata_file(info_hash)?).ok()?,
+        };
         let info = info_from_torrent_file(&bytes).ok().filter(|i| i.info_hash.eq_ignore_ascii_case(info_hash))?;
         Some((info, bytes))
     }
 }
 
 static SESSION: OnceCell<Arc<Session>> = OnceCell::const_new();
+static PRIVATE_SESSION: OnceCell<Arc<Session>> = OnceCell::const_new();
 
-async fn session(settings: &TorrentSettings) -> Result<Arc<Session>, BoxError> {
-    let s = SESSION
+async fn session(settings: &TorrentSettings, private: bool) -> Result<Arc<Session>, BoxError> {
+    let pool = if private { &PRIVATE_SESSION } else { &SESSION };
+    let s = pool
         .get_or_try_init(|| async {
             std::fs::create_dir_all(&settings.data_dir).map_err(|e| format!("{}: {}", settings.data_dir.display(), e))?;
             let opts = SessionOptions {
                 disable_dht: !settings.dht,
+                disable_dht_persistence: private,
                 dht_config: Some(PersistentDhtConfig { config_filename: Some(settings.data_dir.join("torrent-dht.json")), dump_interval: None }),
                 // Klippo keeps its own list; librqbit keeps nothing between runs.
                 fastresume: false,
@@ -239,15 +249,15 @@ fn read_torrent_file(path: &Path) -> Result<Vec<u8>, BoxError> {
 pub async fn read_info(url: &str, request: &RequestOptions, settings: &TorrentSettings) -> Result<(TorrentInfo, Vec<u8>, Vec<SocketAddr>), BoxError> {
     if let Some(bytes) = source_bytes(url, request).await? {
         let info = info_from_torrent_file(&bytes)?;
-        settings.keep_metadata(&info, &bytes);
+        settings.keep_metadata(&info, &bytes, request.private_session.as_ref());
         return Ok((info, bytes, Vec::new()));
     }
-    let session = session(settings).await?;
+    let session = session(settings, request.private_session.is_some()).await?;
     let opts = AddTorrentOptions { list_only: true, ..Default::default() };
     match session.add_torrent(AddTorrent::Url(Cow::Owned(url.trim().to_string())), Some(opts)).await.map_err(|e| format!("{:#}", e))? {
         AddTorrentResponse::ListOnly(r) => {
             let info = TorrentInfo::from_meta(&r.info, r.info_hash.as_string())?;
-            settings.keep_metadata(&info, &r.torrent_bytes);
+            settings.keep_metadata(&info, &r.torrent_bytes, request.private_session.as_ref());
             Ok((info, r.torrent_bytes.to_vec(), r.seen_peers))
         }
         _ => Err("The torrent's files could not be read".into()),
@@ -347,7 +357,7 @@ impl TorrentGrabber {
         let mut cancel_rx = self.cancel_rx.clone();
         // A magnet link names its torrent: its metadata from an earlier start is used.
         let hash = self.info_hash.clone().or_else(|| magnet_info_hash(&self.url));
-        let kept = hash.as_deref().and_then(|h| self.settings.kept_metadata(h));
+        let kept = hash.as_deref().and_then(|h| self.settings.kept_metadata(h, self.request.private_session.as_ref()));
         let (info, bytes, peers) = match kept {
             Some((info, bytes)) => (info, bytes, Vec::new()),
             None => tokio::select! {
@@ -359,7 +369,7 @@ impl TorrentGrabber {
             f(&info);
         }
         let session = tokio::select! {
-            s = session(&self.settings) => s?,
+            s = session(&self.settings, self.request.private_session.is_some()) => s?,
             _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
         };
         let only = self.only_files.clone().map(|o| o.into_iter().filter(|i| info.files.iter().any(|f| f.index == *i)).collect::<Vec<_>>()).filter(|o| !o.is_empty());
@@ -415,7 +425,9 @@ impl TorrentGrabber {
         result?;
 
         let target = self.finish(&info, &work, only.as_deref())?;
-        if let Some(path) = self.settings.metadata_file(&info.info_hash) {
+        if let Some(memory) = &self.request.private_session {
+            memory.set_torrent(None);
+        } else if let Some(path) = self.settings.metadata_file(&info.info_hash) {
             let _ = std::fs::remove_file(path);
         }
         self.progress.done_parts.store(1, Ordering::Relaxed);
@@ -618,16 +630,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn private_metadata_uses_only_the_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = torrent_bytes("movie.mp4", &[("movie.mp4", 100)]);
+        let info = info_from_torrent_file(&bytes).unwrap();
+        let settings = TorrentSettings { data_dir: dir.path().to_owned(), ..Default::default() };
+        let session = super::super::resume::PrivateSession::default();
+        settings.keep_metadata(&info, &bytes, Some(&session));
+        assert!(settings.kept_metadata(&info.info_hash, None).is_none());
+        assert!(settings.kept_metadata(&info.info_hash, Some(&session)).is_some());
+        assert!(!dir.path().join("torrents").exists());
+    }
+
+    #[test]
     fn metadata_is_kept_by_info_hash() {
         let dir = std::env::temp_dir().join(format!("klippo-torrent-meta-{}", std::process::id()));
         let settings = TorrentSettings { data_dir: dir.clone(), ..Default::default() };
         let bytes = torrent_bytes("a.bin", &[("a.bin", 100)]);
         let info = info_from_torrent_file(&bytes).unwrap();
-        settings.keep_metadata(&info, &bytes);
-        assert_eq!(settings.kept_metadata(&info.info_hash.to_ascii_uppercase()).map(|k| k.1), Some(bytes));
+        settings.keep_metadata(&info, &bytes, None);
+        assert_eq!(settings.kept_metadata(&info.info_hash.to_ascii_uppercase(), None).map(|k| k.1), Some(bytes));
         // Only an info hash names a file (no path from the list goes into a file name).
         assert_eq!(settings.metadata_file("..\\..\\x"), None);
-        assert_eq!(settings.kept_metadata(&"0".repeat(40)), None);
+        assert_eq!(settings.kept_metadata(&"0".repeat(40), None), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

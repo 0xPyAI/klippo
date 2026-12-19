@@ -12,6 +12,8 @@ use crate::gui::system;
 struct EditBuffer {
     id: u64,
     url: String,
+    reveal_url: bool,
+    reveal_referer: bool,
     filename: String,
     description: String,
     referer: String,
@@ -22,6 +24,21 @@ struct EditBuffer {
     /// A checksum to verify the finished file against, and its algorithm.
     expected_hash: String,
     algo: HashAlgo,
+}
+
+fn different_site(previous: &str, next: &str) -> bool {
+    previous.trim() != next.trim() && !url::Url::parse(previous.trim()).ok()
+        .zip(url::Url::parse(next.trim()).ok()).is_some_and(|(a, b)| a.origin() == b.origin())
+}
+
+impl EditBuffer {
+    fn address_changed(&mut self, previous: &str) {
+        if different_site(previous, &self.url) {
+            self.username.clear();
+            self.password.clear();
+            self.referer.clear();
+        }
+    }
 }
 
 impl KlippoApp {
@@ -72,6 +89,9 @@ impl KlippoApp {
     /// Puts the file and its partial data (resume state, stream parts) at
     /// `new_path` and changes the list item.
     fn relocate(&mut self, id: u64, new_path: PathBuf) -> Result<(), String> {
+        if self.converting_item(id) {
+            return Err("Finish the conversion before renaming or moving the source file.".into());
+        }
         let Some(item) = self.item(id) else { return Err("The download is gone".to_string()) };
         let (old_path, kind) = (item.save_path.clone(), item.kind);
         if new_path.exists() {
@@ -154,6 +174,8 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
     let mut buffer: EditBuffer = ctx.data_mut(|d| d.get_temp::<EditBuffer>(buffer_id)).filter(|b| b.id == target_id).unwrap_or_else(|| EditBuffer {
         id: target_id,
         url: item.url.clone(),
+        reveal_url: false,
+        reveal_referer: false,
         filename: item.filename.clone(),
         description: item.description.clone(),
         referer: item.referer.clone().unwrap_or_default(),
@@ -210,8 +232,12 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
                 });
                 ui.end_row();
                 ui.label("Address:");
-                fixed_width(ui, 338.0, |ui| ui.add_enabled(editable, egui::TextEdit::singleline(&mut buffer.url).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)))
-                    .on_hover_text("Change this when a download link has expired");
+                let edit = fixed_width(ui, 338.0, |ui| {
+                    super::dialog_ui::address_field(ui, &mut buffer.url, &mut buffer.reveal_url, item.private, editable)
+                }).on_hover_text("Use Refresh download address to check a replacement link against saved parts.");
+                if edit.changed() {
+                    buffer.address_changed(&item.url);
+                }
                 ui.end_row();
                 ui.label("Description:");
                 fixed_width(ui, 338.0, |ui| ui.add(egui::TextEdit::singleline(&mut buffer.description).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
@@ -221,7 +247,9 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
             ui.label("The web page from which this file was obtained:");
             egui::Grid::new("prop_grid2").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                 ui.label("Referer:");
-                fixed_width(ui, 338.0, |ui| ui.add(egui::TextEdit::singleline(&mut buffer.referer).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY)));
+                fixed_width(ui, 338.0, |ui| {
+                    super::dialog_ui::address_field(ui, &mut buffer.referer, &mut buffer.reveal_referer, item.private, true)
+                });
                 ui.end_row();
                 ui.label("Login");
                 ui.horizontal(|ui| {
@@ -342,6 +370,17 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
         if let Some(it) = app.item_mut(target_id) {
             let url = buffer.url.trim().to_string();
             if !url.is_empty() && url != it.url && !it.status.is_active() {
+                if different_site(&it.url, &url) {
+                    it.cookies = None;
+                    it.user_agent = None;
+                    it.browser_proxy = None;
+                    it.via_browser_proxy = false;
+                }
+                it.post_data = None;
+                it.post_type = None;
+                it.audio_url = None;
+                it.master_url = None;
+                it.subtitles = None;
                 it.url = url;
             }
             it.description = buffer.description.clone();
@@ -368,6 +407,20 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_different_site_does_not_inherit_login_fields() {
+        let mut buffer = EditBuffer {
+            url: "https://example.org/new".into(), username: "me".into(), password: "hidden".into(),
+            referer: "https://example.org/watch".into(), ..Default::default()
+        };
+        buffer.address_changed("https://example.org:443/old");
+        assert_eq!(buffer.password, "hidden");
+        buffer.address_changed("https://other.example.org/old");
+        assert!(buffer.password.is_empty() && buffer.username.is_empty() && buffer.referer.is_empty());
+        assert!(different_site("https://example.org/new", "http://example.org/new"));
+        assert!(different_site("https://example.org/new", "https://example.org:9999/new"));
+    }
 
     #[test]
     fn files_and_folders_move() {

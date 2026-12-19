@@ -58,7 +58,8 @@ async function cookieHeader(url, incognito) {
       // Chromium names its private store "1", Firefox "firefox-private".
       const stores = await api.cookies.getAllCookieStores();
       const store = stores.find((s) => s.incognito) || stores.find((s) => s.id === "1" || s.id === "firefox-private");
-      if (store) query.storeId = store.id;
+      if (!store) return "";
+      query.storeId = store.id;
     }
     const cookies = await api.cookies.getAll(query);
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
@@ -67,7 +68,27 @@ async function cookieHeader(url, incognito) {
   }
 }
 
-function sendToHost(message) {
+// Report only the browser family, extension version and capture switch.
+// No browsing addresses or profile identifiers go into connection diagnostics.
+async function connectionInfo() {
+  const ua = navigator.userAgent || "";
+  let name = "Chrome";
+  if (/Firefox\//.test(ua)) name = "Firefox";
+  else if (/Edg\//.test(ua)) name = "Edge";
+  else if (/OPR\//.test(ua)) name = "Opera";
+  else if (/Vivaldi\//.test(ua)) name = "Vivaldi";
+  else {
+    try {
+      if (await navigator.brave?.isBrave?.()) name = "Brave";
+    } catch {}
+  }
+  return { name, version: api.runtime.getManifest()?.version || "", capture: await isEnabled() };
+}
+
+async function sendToHost(message) {
+  if (message.action === "ping" || message.action === "config") {
+    message = { ...message, browser_info: await connectionInfo() };
+  }
   return api.runtime.sendNativeMessage(HOST, message);
 }
 
@@ -85,6 +106,7 @@ function loadConfig(force) {
       const r = await sendToHost({ action: "config" });
       if (!r || r.status !== "ok") return;
       hostConfig.keys = r.keys || null;
+      hostConfig.quality = r.video_quality || "Best";
       hostConfig.panel = r.panel || null;
       hostConfig.captureFetched = r.capture_fetched === true;
       // An older Klippo sends no "magnet": magnet links then stay with the browser.
@@ -284,7 +306,7 @@ async function offer(item) {
   if (pageMade) {
     // A data: address holds the whole file; Klippo needs only its type.
     const shown = /^data:/i.test(url) ? url.slice(0, Math.min(80, (url.indexOf(",") + 1 || 80) - 1)) : url;
-    adopting.set(item.id, { url: shown, referer: item.referrer || "", force: keys === "force", mime: item.mime || "" });
+    adopting.set(item.id, { private: !!item.incognito, url: shown, referer: item.referrer || "", force: keys === "force", mime: item.mime || "" });
     // A small file can be complete already.
     const [now] = await api.downloads.search({ id: item.id });
     if (now && now.state === "complete") adopt(item.id);
@@ -303,6 +325,7 @@ async function offer(item) {
       browser_proxy: (await browserProxy()) || null,
       url,
       referer: item.referrer || "",
+      private: !!item.incognito,
       cookies: await cookieHeader(url, item.incognito),
       user_agent: navigator.userAgent,
       filename: baseName(item.filename),
@@ -1065,11 +1088,26 @@ function describe(item, tabId) {
   };
 }
 
+// Preserve the order of distinct videos. The user's preference only orders
+// representations of the same video, and every quality stays selectable.
+function preferredFirst(items, preference = hostConfig.quality) {
+  if (items.length < 2 || !preference || preference === "Best") return items;
+  const cap = { UltraHd: 2160, FullHd: 1080, Hd: 720 }[preference] || Infinity;
+  function score(item) {
+    if (item.disabled) return -1;
+    if (item.audioOnly) return preference === "Audio" ? 1e8 : 0;
+    const height = parseInt(item.quality || item.qualityHint || "", 10) || 0;
+    if (!height) return 1;
+    return height <= cap ? 1e6 + height : 1e5 - height;
+  }
+  return [...items].sort((a,b) => score(b) - score(a));
+}
+
 function visibleItems(tabId) {
   // The newest video first; the qualities of one video best first.
   let first = [];
   // klippo:youtube-start
-  first = youtubeItems(tabId); // YouTube qualities come before the other videos
+  first = preferredFirst(youtubeItems(tabId)); // YouTube qualities come before the other videos
   // klippo:youtube-end
   const groups = new Map();
   // Files that are parts of an HLS stream are offered through the stream.
@@ -1086,7 +1124,7 @@ function visibleItems(tabId) {
       const audio = g.filter((m) => m.audioOnly).sort((a, b) => (b.audioRank || 0) - (a.audioRank || 0));
       const videos = g.filter((m) => !m.audioOnly).sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
       // A video's audio renditions differ only in bitrate: offer the best one.
-      return videos.concat(videos.length ? audio.slice(0, 1) : audio);
+      return preferredFirst(videos.concat(videos.length ? audio.slice(0, 1) : audio));
     })
     .map((m) => describe(m, tabId));
   return first.concat(found);
@@ -1190,13 +1228,15 @@ async function maybeCaptureAttachment(details) {
     } catch (e) {}
   }
   try {
+    const privateTab = !!details.incognito || await isIncognitoTab(details.tabId);
     await sendToHost({
       action: "download",
       force: false,
       browser_proxy: (await browserProxy()) || null,
       url: details.url,
       referer: details.documentUrl || details.originUrl || details.initiator || "",
-      cookies: await cookieHeader(details.url, await isIncognitoTab(details.tabId)),
+      private: privateTab,
+      cookies: await cookieHeader(details.url, privateTab),
       user_agent: navigator.userAgent,
       filename: baseName(name) || "download",
       file_size: cl ? Number(cl.value) || null : null,
@@ -1435,6 +1475,7 @@ function youtubeItems(tabId) {
   const url = `https://www.youtube.com/watch?v=${info.videoId}`;
   const items = pickVideos(info.formats).map((v) => ({
     key: `yt:${info.videoId}:${v.itag}`,
+    quality: v.height,
     kind: "youtube",
     url,
     text: [v.quality || `${v.height}p`, isWebm(v) ? "WebM" : "MP4", videoCodecLabel(v), formatBytes(streamSize(v, info.lengthSeconds) + streamSize(audioFor(info.formats, v), info.lengthSeconds))]
@@ -1447,6 +1488,7 @@ function youtubeItems(tabId) {
   }));
   items.push({
     key: `yt:${info.videoId}:audio`,
+    audioOnly: true,
     kind: "youtube",
     url,
     text: ["Audio only", "M4A", formatBytes(streamSize(audio, info.lengthSeconds))].filter(Boolean).join(" · "),
@@ -1523,9 +1565,11 @@ async function downloadYoutube(tabId, key) {
       force: true,
       url,
       referer: url,
+      private: await isIncognitoTab(tabId),
       user_agent: navigator.userAgent,
       filename: `${name}.${!video ? "m4a" : isWebm(video) ? "webm" : "mp4"}`,
       media_type: "youtube",
+      media: { page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "", height: video?.height || 0, audio_only: !video },
       youtube: spec,
     });
   } catch (e) {
@@ -1596,7 +1640,7 @@ function mediaFileName(item, title) {
 const recentSends = new Map();
 const REPEAT_MS = 4000;
 
-async function downloadMedia(tabId, key, frameUrl) {
+async function downloadMedia(tabId, key, frameUrl, poster) {
   const id = `${tabId}|${key}`;
   if (Date.now() - (recentSends.get(id) || 0) < REPEAT_MS) return { ok: true };
   recentSends.set(id, Date.now());
@@ -1612,6 +1656,7 @@ async function downloadMedia(tabId, key, frameUrl) {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
+  const privateTab = tab ? !!tab.incognito : await isIncognitoTab(tabId);
   let resp;
   try {
     resp = await sendToHost({
@@ -1619,9 +1664,19 @@ async function downloadMedia(tabId, key, frameUrl) {
       force: true,
       url: item.url,
       referer: item.referer || frameUrl || (tab && tab.url) || "",
-      cookies: await cookieHeader(item.url, tab ? !!tab.incognito : await isIncognitoTab(tabId)),
+      private: privateTab,
+      cookies: await cookieHeader(item.url, privateTab),
       user_agent: navigator.userAgent,
       filename,
+      media: {
+        page: tab?.url || frameUrl || item.referer || "",
+        title: tab?.title || filename,
+        poster: /^https?:/i.test(poster || "") ? poster : "",
+        height: parseInt(item.quality || item.qualityHint || "", 10) || 0,
+        duration: Math.max(0, Math.round(item.duration || 0)),
+        estimate: Math.round(item.size || ((item.bandwidth || 0) * (item.duration || 0)) / 8) || null,
+        audio_only: !!item.audioOnly || isAudioFile(item),
+      },
       file_size: item.size || null,
       mime: item.mime || "",
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
@@ -1653,7 +1708,7 @@ async function handleMessage(msg, sender) {
       // A clicked magnet link: Klippo downloads the torrent.
       if (!/^magnet:\?/i.test(msg.url || "")) return { ok: false };
       try {
-        const r = await sendToHost({ action: "download", url: msg.url, referer: (sender.tab && sender.tab.url) || "" });
+        const r = await sendToHost({ action: "download", private: !!sender.tab?.incognito, url: msg.url, referer: (sender.tab && sender.tab.url) || "" });
         return { ok: !!r && r.status === "ok" };
       } catch (e) {
         return { ok: false };
@@ -1664,7 +1719,7 @@ async function handleMessage(msg, sender) {
       const urls = (Array.isArray(msg.urls) ? msg.urls : []).filter((u) => /^(https?|ftp):/i.test(u));
       if (!urls.length) return { ok: false, error: "No links" };
       try {
-        const r = await sendToHost({ action: "batch", urls });
+        const r = await sendToHost({ action: "batch", urls, private: !!sender.tab?.incognito });
         return r && r.status === "ok" ? { ok: true } : { ok: false, error: (r && r.message) || "Klippo did not take the links" };
       } catch (e) {
         return { ok: false, error: "Klippo is not reachable" };
@@ -1704,7 +1759,7 @@ async function handleMessage(msg, sender) {
         await addElementMedia(tabId, { url: msg.url, pageUrl: msg.frameUrl });
         return downloadMedia(tabId, mediaKey(msg.url), msg.frameUrl);
       }
-      return downloadMedia(tabId, msg.key, msg.frameUrl);
+      return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster);
     case "status": {
       let host;
       try {
@@ -1717,6 +1772,7 @@ async function handleMessage(msg, sender) {
     }
     case "set-enabled":
       await api.storage.local.set({ enabled: !!msg.enabled });
+      sendToHost({ action: "ping" }).catch(() => {});
       await refreshAllBadges();
       return { ok: true };
     default:
@@ -1845,7 +1901,7 @@ async function downloadAllLinks(tabId) {
   } catch (e) {}
   if (!links.length) return;
   try {
-    await sendToHost({ action: "batch", urls: links });
+    await sendToHost({ action: "batch", urls: links, private: await isIncognitoTab(tabId) });
   } catch (e) {
     console.warn("Klippo native host is not available.", e);
   }
@@ -1872,6 +1928,7 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
       force: true,
       url,
       referer: info.frameUrl || info.pageUrl || (tab && tab.url) || "",
+      private: !!tab?.incognito,
       cookies: await cookieHeader(url, !!(tab && tab.incognito)),
       user_agent: navigator.userAgent,
       media_type: extOf(url) === "m3u8" ? "hls" : "",
