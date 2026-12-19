@@ -34,6 +34,19 @@ Klippo uses the data only to download the file that you chose, from the
 server that serves it. Klippo keeps its download list and settings on your
 computer (`%APPDATA%\Klippo`). Nothing is sold or given to anyone.
 
+Starting with 1.9.3 on Windows, Klippo protects its settings, download
+history and rotating backups with the current user's Windows Data
+Protection API. On the first start it migrates the old files in place.
+Use the same Windows account to read them. Earlier Klippo versions cannot
+read the protected format. Separate copies you made before upgrading and
+explicit EF2 exports can still contain unprotected logins and cookies.
+
+**Private download** keeps a download visible for this session and excludes
+it from saved history and list exports. The updated extension selects it
+for downloads from private windows. Private downloads cannot resume after
+Klippo exits. Files you save, partial media, torrent metadata and activity
+recorded by your browser, operating system or network can remain.
+
 Uninstalling keeps this profile by default. Select **Delete all Klippo app
 data** during an interactive uninstall to clear your history, settings,
 saved logins, backups and temporary data for this Windows account. Downloaded

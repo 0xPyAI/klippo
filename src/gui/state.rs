@@ -307,6 +307,8 @@ impl SegmentSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadItem {
+    #[serde(skip)]
+    pub private: bool,
     pub id: u64,
     pub url: String,
     pub filename: String,
@@ -1303,6 +1305,8 @@ pub fn load_settings() -> AppSettings {
 pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
     let dir = app_data_dir();
     let _ = fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    super::privacy::upgrade(&dir);
     let settings = load_settings();
 
     let downloads = {
@@ -1347,15 +1351,14 @@ pub(crate) fn replace_file(path: &Path, data: &str) -> std::io::Result<()> {
 /// When the power fails, the data of the new file can still be in memory, and
 /// the file is then empty or damaged after the restart. The backup was written
 /// at the save before, so it is complete: `read_with_backup` uses it then.
-fn write_atomic(path: &Path, data: &str) {
+fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
+    let protected = super::privacy::encode(data)?;
     let tmp = sibling(path, "tmp");
-    if fs::write(&tmp, data).is_err() {
-        return;
-    }
+    fs::write(&tmp, protected)?;
     if path.exists() {
-        let _ = fs::rename(path, sibling(path, "bak"));
+        fs::rename(path, sibling(path, "bak"))?;
     }
-    let _ = fs::rename(&tmp, path);
+    fs::rename(&tmp, path)
 }
 
 /// Reads a JSON file that `write_atomic` wrote: the value and the text. When
@@ -1364,14 +1367,14 @@ fn write_atomic(path: &Path, data: &str) {
 /// next save does not put it in the place of the good backup.
 fn read_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(T, String)> {
     let read = |file: &Path| -> Option<(T, String)> {
-        let data = fs::read_to_string(file).ok()?;
+        let data = super::privacy::read(file).ok()?;
         let value = serde_json::from_str(&data).ok()?;
         Some((value, data))
     };
     if let Some(found) = read(path) {
         return Some(found);
     }
-    if path.exists() {
+    if path.exists() && !super::privacy::locked() {
         let _ = fs::rename(path, sibling(path, "bad"));
     }
     read(&sibling(path, "bak"))
@@ -1387,15 +1390,17 @@ fn settings_for_disk(settings: &AppSettings) -> std::borrow::Cow<'_, AppSettings
     std::borrow::Cow::Owned(copy)
 }
 
+fn history(downloads: &[DownloadItem]) -> Vec<&DownloadItem> {
+    downloads.iter().filter(|item| !item.private).collect()
+}
+
 pub fn save_state_to_disk(downloads: &[DownloadItem], settings: &AppSettings) {
-    let dir = app_data_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string_pretty(settings_for_disk(settings).as_ref()) {
-        write_atomic(&dir.join("settings.json"), &json);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(downloads) {
-        write_atomic(&dir.join("downloads.json"), &json);
-    }
+    super::privacy::save(|| {
+        let dir = app_data_dir();
+        fs::create_dir_all(&dir)?;
+        write_atomic(&dir.join("settings.json"), &serde_json::to_string(settings_for_disk(settings).as_ref())?)?;
+        write_atomic(&dir.join("downloads.json"), &serde_json::to_string(&history(downloads))?)
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1431,6 +1436,7 @@ pub enum AddStep {
 /// State of the "Enter new address to download" / "Download File Info" dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
+    pub private: bool,
     pub open: bool,
     pub step: AddStep,
     /// The download that started while the dialog is open (an early start).
@@ -1510,6 +1516,7 @@ pub enum BatchMode {
 
 #[derive(Debug, Clone)]
 pub struct BatchDialog {
+    pub private: bool,
     pub open: bool,
     pub mode: BatchMode,
     pub urls_text: String,
@@ -1536,6 +1543,7 @@ impl Default for BatchDialog {
     fn default() -> Self {
         Self {
             open: false,
+            private: false,
             mode: BatchMode::Pattern,
             urls_text: String::new(),
             pattern: String::new(),
@@ -1676,6 +1684,7 @@ impl HashAlgo {
 /// What a new download needs, from any source (dialog, batch, browser).
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {
+    pub private: bool,
     pub url: String,
     pub filename: String,
     pub filename_auto: bool,
@@ -2221,6 +2230,7 @@ impl KlippoApp {
         }
         self.add.master_url = msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://"));
         self.add.from_browser = msg.from_browser;
+        self.add.private = msg.private;
         self.add.browser_proxy = msg.browser_proxy.clone();
         self.add.post_data = msg.post_data.clone();
         self.add.post_type = msg.post_type.clone();
@@ -2276,7 +2286,7 @@ impl KlippoApp {
     }
 
     pub fn add_dialog_duplicate(&self) -> Option<&DownloadItem> {
-        duplicate_in(&self.downloads, &self.add.url, self.add.started_id)
+        duplicate_in(&self.downloads, &self.add.url, self.add.started_id).filter(|d| d.private == self.add.private)
     }
 
     /// The proxy from Options > Proxy / Socks for `url`.
@@ -2441,6 +2451,7 @@ impl KlippoApp {
             filename = "download".to_string();
         }
         let mut new = NewDownload {
+            private: self.add.private,
             url: self.add.url.trim().to_string(),
             filename,
             // Let the server name the file if neither the user nor a probe did.
@@ -2481,7 +2492,7 @@ impl KlippoApp {
         }
         // Keep the "Remember this path" checkbox state for the next dialog, so it
         // opens already checked when the user left it checked last time.
-        if self.settings.remember_path_default != self.add.remember_path {
+        if !self.add.private && self.settings.remember_path_default != self.add.remember_path {
             self.settings.remember_path_default = self.add.remember_path;
             self.save_settings_only();
         }
@@ -2490,11 +2501,11 @@ impl KlippoApp {
             return;
         }
         let new = self.new_download_from_dialog();
-        if self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited) {
+        if !self.add.private && (self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited)) {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
-        if let Some(existing) = self.downloads.iter().find(|d| d.url == new.url).map(|d| d.id) {
+        if let Some(existing) = self.downloads.iter().find(|d| d.private == new.private && d.url == new.url).map(|d| d.id) {
             let action = self.add.dup_action;
             if self.add.dup_remember {
                 self.settings.duplicate_action = action;
@@ -2532,7 +2543,7 @@ impl KlippoApp {
 
     /// The user answered "Download File Info" for a download that already runs.
     fn finish_early_add(&mut self, id: u64, mode: StartMode) {
-        if self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited) {
+        if !self.add.private && (self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited)) {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
@@ -2581,6 +2592,7 @@ impl KlippoApp {
         let speed_limit_kbps = if new.kind == DownloadKind::Http { self.settings.remembered_limit(&new.url).unwrap_or(0) } else { 0 };
 
         let item = DownloadItem {
+            private: new.private,
             id,
             url: new.url,
             category: if new.kind == DownloadKind::Hls { Category::Video } else { new.category },
@@ -2666,6 +2678,7 @@ impl KlippoApp {
         // Already in that folder (the browser saves to the same Downloads folder): it stays.
         let in_place = path.parent().is_some_and(|p| p.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\')));
         let new = NewDownload {
+            private: msg.private,
             url: msg.url.clone(),
             filename: name,
             dir,
@@ -2734,6 +2747,7 @@ impl KlippoApp {
             spec
         });
         let new = NewDownload {
+            private: msg.private,
             total_size: youtube.as_ref().and_then(YoutubeSpec::total_size),
             resumable: youtube.is_some(),
             youtube,
@@ -2761,7 +2775,7 @@ impl KlippoApp {
         } else {
             StartMode::Now
         };
-        if let Some(existing) = self.downloads.iter().find(|d| d.url == new.url).map(|d| d.id) {
+        if let Some(existing) = self.downloads.iter().find(|d| d.private == new.private && d.url == new.url).map(|d| d.id) {
             if self.handle_duplicate(existing, self.settings.duplicate_action, mode, &new) {
                 return;
             }
@@ -3200,7 +3214,7 @@ impl KlippoApp {
         } else {
             self.set_status(format!("{}: {}", name, err));
         }
-        if self.in_tray || self.last_minimized {
+        if (self.in_tray || self.last_minimized) && !self.item(id).is_some_and(|d| d.private) {
             self.os_notify("Download failed", &name, true);
         }
     }
@@ -3240,7 +3254,7 @@ impl KlippoApp {
             system::play_sound(SoundEvent::DownloadComplete, &self.settings.sound_complete_path);
         }
         // Klippo shows a notification-area balloon when it runs in the background.
-        if self.in_tray || self.last_minimized {
+        if (self.in_tray || self.last_minimized) && !self.item(id).is_some_and(|d| d.private) {
             let name = self.item(id).map(|i| i.filename.clone()).unwrap_or_default();
             self.os_notify("Download complete", &name, false);
         }
@@ -3377,6 +3391,7 @@ impl KlippoApp {
             self.batch.mode = BatchMode::List;
             self.batch.urls_text = msg.batch_urls.join("\n");
             self.batch.from_browser = true;
+            self.batch.private = msg.private;
             self.batch.to_front = true;
             self.batch.open = true;
         }
@@ -3519,7 +3534,7 @@ impl KlippoApp {
             item.username = Some(prompt.username.clone());
             item.password = Some(prompt.password.clone());
         }
-        if prompt.save {
+        if prompt.save && self.item(prompt.id).is_some_and(|d| !d.private) {
             if let Some(host) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(|h| h.to_string())) {
                 self.settings.site_logins.retain(|l| !l.url.eq_ignore_ascii_case(&host));
                 self.settings.site_logins.push(SiteLogin { url: host, username: prompt.username, password: prompt.password });
@@ -3540,7 +3555,11 @@ impl KlippoApp {
 
     /// "Export": a text file (one address per line) or an export file (.ef2).
     pub fn export_list(&mut self, path: &Path, format: ExportFormat, scope: ExportScope) {
-        let items: Vec<&DownloadItem> = self.export_ids(scope).iter().filter_map(|id| self.item(*id)).collect();
+        let items: Vec<&DownloadItem> = self.export_ids(scope).into_iter().filter_map(|id| self.item(id)).filter(|d| !d.private).collect();
+        if items.is_empty() {
+            self.set_status("No downloads to export. Private entries are excluded.");
+            return;
+        }
         let text = match format {
             ExportFormat::Text => items.iter().map(|d| format!("{}\r\n", d.url)).collect::<String>(),
             ExportFormat::Ef2 => write_ef2(&items),
@@ -3701,11 +3720,11 @@ mod tests {
         let path = dir.path().join("downloads.json");
         assert!(read_with_backup::<Vec<u32>>(&path).is_none(), "nothing was saved yet");
 
-        write_atomic(&path, "[1]");
+        write_atomic(&path, "[1]").unwrap();
         assert!(!sibling(&path, "bak").exists(), "the first save has nothing to keep");
-        write_atomic(&path, "[1,2]");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "[1,2]");
-        assert_eq!(fs::read_to_string(sibling(&path, "bak")).unwrap(), "[1]");
+        write_atomic(&path, "[1,2]").unwrap();
+        assert_eq!(crate::gui::privacy::read(&path).unwrap(), "[1,2]");
+        assert_eq!(crate::gui::privacy::read(&sibling(&path, "bak")).unwrap(), "[1]");
         assert!(!sibling(&path, "tmp").exists());
         assert_eq!(read_with_backup::<Vec<u32>>(&path), Some((vec![1, 2], "[1,2]".to_string())));
     }
@@ -3714,8 +3733,8 @@ mod tests {
     fn a_damaged_file_gives_its_backup_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        write_atomic(&path, "[1]");
-        write_atomic(&path, "[1,2]");
+        write_atomic(&path, "[1]").unwrap();
+        write_atomic(&path, "[1,2]").unwrap();
         // The power failed before the data of the last save was on the disk.
         fs::write(&path, [0u8; 5]).unwrap();
         assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1]));
@@ -3725,8 +3744,8 @@ mod tests {
         assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1]));
 
         // The next save does not put the damaged file in the place of the good backup.
-        write_atomic(&path, "[1,3]");
-        assert_eq!(fs::read_to_string(sibling(&path, "bak")).unwrap(), "[1]");
+        write_atomic(&path, "[1,3]").unwrap();
+        assert_eq!(crate::gui::privacy::read(&sibling(&path, "bak")).unwrap(), "[1]");
         assert_eq!(read_with_backup::<Vec<u32>>(&path).map(|(list, _)| list), Some(vec![1, 3]));
 
         // Both files damaged: nothing, and the caller starts with its defaults.
@@ -3740,9 +3759,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut settings = AppSettings { max_connections: 7, ..Default::default() };
-        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
+        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap()).unwrap();
         settings.max_connections = 9;
-        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap());
+        write_atomic(&path, &serde_json::to_string_pretty(&settings).unwrap()).unwrap();
         fs::write(&path, "").unwrap();
         let (restored, text) = read_with_backup::<AppSettings>(&path).expect("the backup");
         assert_eq!(restored.max_connections, 7);
@@ -3883,6 +3902,12 @@ mod tests {
         assert_eq!(duplicate_in(&list, "https://a.org/x.zip", Some(2)).map(|d| d.id), Some(1));
         assert!(duplicate_in(&list, "https://a.org/y.zip", Some(2)).is_none(), "the download the dialog started early");
         assert!(duplicate_in(&list, "https://a.org/z.zip", None).is_none());
+        let mut list = list;
+        list[0].private = true;
+        list[0].cookies = Some("private-secret".into());
+        let saved = serde_json::to_string(&history(&list)).unwrap();
+        assert!(saved.contains("y.zip"));
+        assert!(!saved.contains("private-secret") && !saved.contains("x.zip"));
     }
 
     #[test]

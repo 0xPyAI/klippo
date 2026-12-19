@@ -234,7 +234,9 @@ pub fn render_login_prompt(app: &mut KlippoApp, ctx: &Context) {
                 ui.add(egui::TextEdit::singleline(&mut prompt.password).margin(crate::gui::theme::EDIT_MARGIN).password(true).desired_width(240.0));
                 ui.end_row();
             });
-            ui.checkbox(&mut prompt.save, "Save this password in the site logins list");
+            if !app.downloads.iter().any(|d| d.id == prompt.id && d.private) {
+                ui.checkbox(&mut prompt.save, "Save this password in the site logins list");
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

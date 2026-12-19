@@ -181,7 +181,10 @@ pub(super) fn source(item: &DownloadItem) -> String {
     };
     let ext =
         std::path::Path::new(&item.filename).extension().and_then(|s| s.to_str()).filter(|s| s.len() <= 8).map(str::to_ascii_uppercase);
-    let format = kind.map(str::to_owned).or(ext).unwrap_or_else(|| item.category.name());
+    let mut format = kind.map(str::to_owned).or(ext).unwrap_or_else(|| item.category.name());
+    if item.private {
+        format = format!("Private  ·  {format}");
+    }
     match site {
         Some(host) => format!("{format}  ·  {host}"),
         None => format,

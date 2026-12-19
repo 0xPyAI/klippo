@@ -21,7 +21,7 @@ pub(crate) fn check_root(root: &Path) -> io::Result<()> {
 }
 
 fn state_file(name: &str) -> bool {
-    let base = [".bak", ".bad", ".tmp"]
+    let base = [".bak", ".bad", ".tmp", ".protecting"]
         .iter()
         .find_map(|s| name.strip_suffix(s))
         .unwrap_or(name);

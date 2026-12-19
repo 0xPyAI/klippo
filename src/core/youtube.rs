@@ -229,7 +229,6 @@ struct TrackState {
 struct SavedState {
     video: Option<TrackState>,
     audio: TrackState,
-    url: String,
 }
 
 struct Track {
@@ -424,11 +423,10 @@ impl YoutubeGrabber {
         self.parts_dir.join("state.json")
     }
 
-    fn save(&self, tracks: &[Track], url: &str) {
+    fn save(&self, tracks: &[Track]) {
         let state = SavedState {
             video: tracks.iter().find(|t| Some(&t.format) == self.spec.video.as_ref()).map(|t| t.state.clone()),
             audio: tracks.iter().find(|t| t.format == self.spec.audio).map(|t| t.state.clone()).unwrap_or_default(),
-            url: url.to_string(),
         };
         if let Ok(json) = serde_json::to_string(&state) {
             let tmp = self.state_path().with_extension("tmp");
@@ -663,7 +661,8 @@ impl YoutubeGrabber {
         self.progress.bytes.store(tracks.iter().map(|t| t.state.bytes).sum(), Ordering::Relaxed);
 
         let client = self.request.build_client()?;
-        let mut url = if saved.url.is_empty() { self.spec.sabr_url.clone() } else { saved.url.clone() };
+        // The browser may have renewed a session. Never restore an expired session URL from disk.
+        let mut url = self.spec.sabr_url.clone();
         let mut cookie: Option<Vec<u8>> = None;
         let mut contexts: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut rn = 1u32;
@@ -671,7 +670,7 @@ impl YoutubeGrabber {
 
         while !tracks.iter().all(Track::done) {
             if *self.cancel_rx.borrow() {
-                self.save(&tracks, &url);
+                self.save(&tracks);
                 return Err(Box::new(DownloadStopped));
             }
             let body = self.body(&template, &tracks, cookie.as_deref(), &contexts);
@@ -681,7 +680,7 @@ impl YoutubeGrabber {
             if let Some(u) = redirect {
                 url = u;
             }
-            self.save(&tracks, &url);
+            self.save(&tracks);
             match result {
                 Ok(outcome) => {
                     errors = 0;

@@ -48,6 +48,7 @@ pub fn render_batch_download_modal(app: &mut KlippoApp, ctx: &Context) {
                     check_group(ui, &mut app.batch.auth_enabled, "Use authorization", |ui| auth_row((&mut app.batch.username, &mut app.batch.password), ui));
                 }
             }
+            ui.checkbox(&mut app.batch.private, "Private downloads · exclude from history and exports");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
@@ -193,6 +194,7 @@ fn add_all(app: &mut KlippoApp, queue: u32, start: bool) {
         let kind = if is_hls_url(url) { DownloadKind::Hls } else { DownloadKind::Http };
         let category = Category::from_filename(&filename);
         let new = NewDownload {
+            private: app.batch.private,
             url: url.clone(),
             category,
             filename,

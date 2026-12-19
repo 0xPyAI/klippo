@@ -35,6 +35,7 @@ test("a video of a private window goes to Klippo with the private window's cooki
   assert.deepEqual(answer, { ok: true });
   const download = sentToHost.find((msg) => msg.action === "download");
   assert.equal(download.cookies, "who=private");
+  assert.equal(download.private, true);
 });
 
 test("a video of a normal window goes with the normal cookies", async () => {
@@ -43,6 +44,7 @@ test("a video of a normal window goes with the normal cookies", async () => {
   await bg.context.addMedia(5, { key: url, url, kind: "file", mime: "video/mp4", size: 5e6, referer: "", name: "", time: Date.now() });
   await bg.context.downloadMedia(5, url, "https://www.example.com/watch");
   assert.equal(sentToHost.find((msg) => msg.action === "download").cookies, "who=normal");
+  assert.equal(sentToHost.find((msg) => msg.action === "download").private, false);
 });
 
 test("the playlist of a private window is read without cookies", async () => {

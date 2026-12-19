@@ -73,6 +73,7 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
                 ui.colored_label(look.danger, "Enter an HTTP, HTTPS, FTP or magnet link, or a torrent file.");
             }
             ui.add_space(4.);
+            privacy_choice(app, ui);
             ui.checkbox(&mut app.add.auth_enabled, "Use authorization");
             if app.add.auth_enabled {
                 ui.horizontal(|ui| {
@@ -221,7 +222,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             });
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
-                ui.checkbox(&mut app.add.remember_path, format!("Remember this folder for {}", app.add.category.name()));
+                ui.add_enabled(!app.add.private, egui::Checkbox::new(&mut app.add.remember_path, format!("Remember this folder for {}", app.add.category.name())));
             });
             ui.horizontal(|ui| {
                 let description = ui.add_sized([label_w, 20.0], egui::Label::new("Description"));
@@ -235,6 +236,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 })
                 .labelled_by(description.id);
             });
+            privacy_choice(app, ui);
             tracks_rows(app, ui, label_w);
             torrent_rows(app, ui, label_w);
 
@@ -407,6 +409,13 @@ fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
 }
 
 /// Server problems, stream kinds and duplicates, under the fields.
+fn privacy_choice(app: &mut KlippoApp, ui: &mut egui::Ui) {
+    let started = app.add.started_id.is_some();
+    ui.add_enabled(!started, egui::Checkbox::new(&mut app.add.private, "Private download"))
+        .on_hover_text("Keep this file out of saved history and exports. It cannot resume after exiting Klippo.")
+        .on_disabled_hover_text("This download already started. Turn off early start to choose privacy before downloading.");
+}
+
 fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
     if let ProbeState::Failed { error, .. } = &app.add.probe {
         ui.label(RichText::new(error).size(theme::LIST_FONT).color(theme::current(ui.ctx()).danger));

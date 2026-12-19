@@ -20,7 +20,9 @@ pub fn render_status_bar(app: &mut KlippoApp, ui: &mut Ui) {
         let completed = app.downloads.iter().filter(|d| d.status == DownloadStatus::Completed).count();
         let summary = format!("{} total   ·   {active} active   ·   {completed} completed", app.downloads.len());
         ui.label(RichText::new(summary).size(12.).color(look.text_secondary));
-        if let Some((ref message, _)) = app.status_message {
+        if let Some(message) = crate::gui::privacy::warning() {
+            ui.colored_label(look.warning, message);
+        } else if let Some((ref message, _)) = app.status_message {
             ui.label(RichText::new(message).size(12.).color(look.accent));
         } else if app.any_queue_running() {
             let running: Vec<_> = app.running_queues.iter().map(|q| app.queue_name(*q)).collect();

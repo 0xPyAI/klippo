@@ -284,7 +284,7 @@ async function offer(item) {
   if (pageMade) {
     // A data: address holds the whole file; Klippo needs only its type.
     const shown = /^data:/i.test(url) ? url.slice(0, Math.min(80, (url.indexOf(",") + 1 || 80) - 1)) : url;
-    adopting.set(item.id, { url: shown, referer: item.referrer || "", force: keys === "force", mime: item.mime || "" });
+    adopting.set(item.id, { private: !!item.incognito, url: shown, referer: item.referrer || "", force: keys === "force", mime: item.mime || "" });
     // A small file can be complete already.
     const [now] = await api.downloads.search({ id: item.id });
     if (now && now.state === "complete") adopt(item.id);
@@ -303,6 +303,7 @@ async function offer(item) {
       browser_proxy: (await browserProxy()) || null,
       url,
       referer: item.referrer || "",
+      private: !!item.incognito,
       cookies: await cookieHeader(url, item.incognito),
       user_agent: navigator.userAgent,
       filename: baseName(item.filename),
@@ -1190,13 +1191,15 @@ async function maybeCaptureAttachment(details) {
     } catch (e) {}
   }
   try {
+    const privateTab = !!details.incognito || await isIncognitoTab(details.tabId);
     await sendToHost({
       action: "download",
       force: false,
       browser_proxy: (await browserProxy()) || null,
       url: details.url,
       referer: details.documentUrl || details.originUrl || details.initiator || "",
-      cookies: await cookieHeader(details.url, await isIncognitoTab(details.tabId)),
+      private: privateTab,
+      cookies: await cookieHeader(details.url, privateTab),
       user_agent: navigator.userAgent,
       filename: baseName(name) || "download",
       file_size: cl ? Number(cl.value) || null : null,
@@ -1523,6 +1526,7 @@ async function downloadYoutube(tabId, key) {
       force: true,
       url,
       referer: url,
+      private: await isIncognitoTab(tabId),
       user_agent: navigator.userAgent,
       filename: `${name}.${!video ? "m4a" : isWebm(video) ? "webm" : "mp4"}`,
       media_type: "youtube",
@@ -1612,6 +1616,7 @@ async function downloadMedia(tabId, key, frameUrl) {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
+  const privateTab = tab ? !!tab.incognito : await isIncognitoTab(tabId);
   let resp;
   try {
     resp = await sendToHost({
@@ -1619,7 +1624,8 @@ async function downloadMedia(tabId, key, frameUrl) {
       force: true,
       url: item.url,
       referer: item.referer || frameUrl || (tab && tab.url) || "",
-      cookies: await cookieHeader(item.url, tab ? !!tab.incognito : await isIncognitoTab(tabId)),
+      private: privateTab,
+      cookies: await cookieHeader(item.url, privateTab),
       user_agent: navigator.userAgent,
       filename,
       file_size: item.size || null,
@@ -1653,7 +1659,7 @@ async function handleMessage(msg, sender) {
       // A clicked magnet link: Klippo downloads the torrent.
       if (!/^magnet:\?/i.test(msg.url || "")) return { ok: false };
       try {
-        const r = await sendToHost({ action: "download", url: msg.url, referer: (sender.tab && sender.tab.url) || "" });
+        const r = await sendToHost({ action: "download", private: !!sender.tab?.incognito, url: msg.url, referer: (sender.tab && sender.tab.url) || "" });
         return { ok: !!r && r.status === "ok" };
       } catch (e) {
         return { ok: false };
@@ -1664,7 +1670,7 @@ async function handleMessage(msg, sender) {
       const urls = (Array.isArray(msg.urls) ? msg.urls : []).filter((u) => /^(https?|ftp):/i.test(u));
       if (!urls.length) return { ok: false, error: "No links" };
       try {
-        const r = await sendToHost({ action: "batch", urls });
+        const r = await sendToHost({ action: "batch", urls, private: !!sender.tab?.incognito });
         return r && r.status === "ok" ? { ok: true } : { ok: false, error: (r && r.message) || "Klippo did not take the links" };
       } catch (e) {
         return { ok: false, error: "Klippo is not reachable" };
@@ -1845,7 +1851,7 @@ async function downloadAllLinks(tabId) {
   } catch (e) {}
   if (!links.length) return;
   try {
-    await sendToHost({ action: "batch", urls: links });
+    await sendToHost({ action: "batch", urls: links, private: await isIncognitoTab(tabId) });
   } catch (e) {
     console.warn("Klippo native host is not available.", e);
   }
@@ -1872,6 +1878,7 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
       force: true,
       url,
       referer: info.frameUrl || info.pageUrl || (tab && tab.url) || "",
+      private: !!tab?.incognito,
       cookies: await cookieHeader(url, !!(tab && tab.incognito)),
       user_agent: navigator.userAgent,
       media_type: extOf(url) === "m3u8" ? "hls" : "",

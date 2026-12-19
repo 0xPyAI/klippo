@@ -98,7 +98,7 @@ impl ResumeManager {
 
     pub fn save_state(
         &self,
-        url: &str,
+        _url: &str,
         total_size: Option<u64>,
         etag: Option<&str>,
         last_modified: Option<&str>,
@@ -106,7 +106,8 @@ impl ResumeManager {
     ) -> io::Result<()> {
         let state = DownloadState {
             version: 1,
-            url: url.to_string(),
+            // Resume checks use validators and offsets. A URL could include credentials.
+            url: String::new(),
             output_path: self.file_path.to_string_lossy().to_string(),
             total_size,
             etag: etag.map(String::from),

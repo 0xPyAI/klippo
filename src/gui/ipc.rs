@@ -18,6 +18,7 @@ use super::state::app_data_dir;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct IpcMessage {
+    pub private: bool,
     /// Download address; empty means "show the window".
     pub url: String,
     pub filename: Option<String>,

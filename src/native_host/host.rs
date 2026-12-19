@@ -32,6 +32,7 @@ fn host_names() -> impl Iterator<Item = &'static str> {
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct ExtensionRequest {
+    pub private: bool,
     pub action: Option<String>,
     pub url: String,
     pub cookies: Option<String>,
@@ -159,7 +160,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             if urls.is_empty() {
                 return ExtensionResponse::new("ignored", "no links");
             }
-            let msg = IpcMessage { batch_urls: urls, from_browser: true, ..Default::default() };
+            let msg = IpcMessage { batch_urls: urls, from_browser: true, private: req.private, ..Default::default() };
             if deliver_or_launch(&msg) {
                 ExtensionResponse::new("ok", "Links handed to Klippo")
             } else {
@@ -192,6 +193,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 filename: req.suggested_filename.filter(|f| !f.trim().is_empty()),
                 referer: req.referer.filter(|r| !r.is_empty()),
                 cookies: req.cookies.filter(|c| !c.is_empty()),
+                private: req.private,
                 user_agent: req.user_agent,
                 from_browser: true,
                 hls: req.media_type.as_deref() == Some("hls"),
@@ -226,6 +228,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 referer: req.referer.filter(|r| !r.is_empty()),
                 from_browser: true,
                 adopt_path: Some(path),
+                private: req.private,
                 ..Default::default()
             };
             if deliver_or_launch(&msg) {

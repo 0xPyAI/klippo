@@ -11,6 +11,7 @@ pub mod tray;
 #[cfg(windows)]
 pub mod dnd;
 pub mod power;
+pub mod privacy;
 pub mod refresh;
 pub mod streams;
 pub mod torrents;

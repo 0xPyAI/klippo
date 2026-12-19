@@ -99,7 +99,9 @@ impl KlippoApp {
     /// Takes a link that the browser sent while the dialog waits. False when
     /// the message is not for the dialog.
     pub(crate) fn refresh_take_message(&mut self, msg: &IpcMessage) -> bool {
-        let waiting = self.refresh.as_ref().is_some_and(|r| r.checking.is_none() && r.mismatch.is_none());
+        let waiting = self.refresh.as_ref().is_some_and(|r| {
+            r.checking.is_none() && r.mismatch.is_none() && self.item(r.id).is_some_and(|i| i.private == msg.private)
+        });
         if !waiting || !msg.from_browser || msg.url.trim().is_empty() || !msg.batch_urls.is_empty() || msg.adopt_path.is_some() {
             return false;
         }
