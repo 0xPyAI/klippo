@@ -7,6 +7,8 @@ use crate::gui::state::{format_bytes, DownloadKind, DownloadStatus, KlippoApp};
 use crate::gui::{icons, theme};
 
 enum ProgressAction {
+    Preview(u64),
+    Refresh(u64),
     Pause(u64),
     Resume(u64),
     Cancel(u64),
@@ -148,6 +150,14 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                     if button(ui, true, label).clicked() {
                         details = !details;
                     }
+                    if item.can_preview() && button(ui, true, "Preview").clicked() {
+                        actions.push(ProgressAction::Preview(id));
+                    }
+                    if item.status == DownloadStatus::Failed && crate::gui::refresh::refreshable(item)
+                        && button(ui, true, "Refresh link").clicked()
+                    {
+                        actions.push(ProgressAction::Refresh(id));
+                    }
                     right_buttons(ui, |ui| {
                         if button(ui, item.status.transferring(), "Cancel")
                             .on_hover_text("Stop the download (it can be resumed later)")
@@ -233,6 +243,8 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
     for action in actions {
         match action {
             ProgressAction::Pause(id) => app.pause_download(id),
+            ProgressAction::Preview(id) => app.preview_video(id, ctx),
+            ProgressAction::Refresh(id) => app.open_refresh_dialog(id),
             ProgressAction::Resume(id) => app.resume_download(id),
             ProgressAction::Cancel(id) => {
                 app.pause_download(id);

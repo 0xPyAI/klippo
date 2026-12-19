@@ -1809,6 +1809,8 @@ pub struct KlippoApp {
     pub add: AddDialog,
     pub inspector: Option<super::video::inspector::Inspector>,
     pub covers: super::video::covers::Covers,
+    pub preview: Option<super::video::preview::Preview>,
+    pub converter: Option<super::video::converter::Converter>,
     pub pending_adds: VecDeque<IpcMessage>,
     pub grabber: GrabberDialog,
     pub site_grabber: crate::gui::views::site_grabber_modal::SiteGrabberDialog,
@@ -1975,6 +1977,8 @@ impl KlippoApp {
             add: AddDialog::default(),
             inspector: None,
             covers: Default::default(),
+            preview: None,
+            converter: None,
             pending_adds: VecDeque::new(),
             grabber: GrabberDialog::default(),
             site_grabber: Default::default(),
@@ -2130,7 +2134,7 @@ impl KlippoApp {
         // Different transfer engines cannot share partial files. Also keep
         // active verification and conversion jobs in control of their target.
         let Some(item) = self.item(existing) else { return false };
-        if item.kind != new.kind || (item.status.is_active() && !item.status.transferring()) {
+        if item.kind != new.kind || self.converting_item(existing) || (item.status.is_active() && !item.status.transferring()) {
             return false;
         }
         match action {
@@ -2938,6 +2942,10 @@ impl KlippoApp {
     }
 
     pub(crate) fn start_item(&mut self, id: u64, fresh: bool) {
+        if self.converting_item(id) {
+            self.set_status("Finish the conversion before replacing this file.");
+            return;
+        }
         if self.limit_reached() {
             self.set_status("Download limits exceeded: the download starts when the limit period ends");
             return;
@@ -3111,6 +3119,10 @@ impl KlippoApp {
 
     pub fn delete_downloads(&mut self, ids: &[u64], delete_completed_files: bool) {
         for &id in ids {
+            if self.converting_item(id) {
+                self.set_status("The file being converted was kept. Finish the conversion before removing it.");
+                continue;
+            }
             let Some(idx) = self.downloads.iter().position(|d| d.id == id) else { continue };
             let item = self.downloads.remove(idx);
             // Unfinished downloads leave no partial data behind.
@@ -3506,6 +3518,7 @@ impl KlippoApp {
             return;
         }
         let busy = self.downloads.iter().any(|d| d.status.is_active())
+            || self.converting()
             || self.queues_have_waiting()
             || self.add.open;
         if !busy {
@@ -3696,6 +3709,8 @@ impl KlippoApp {
 
     /// Stops all downloads (saving resume data) before the process exits.
     pub fn shutdown_background(&mut self) {
+        self.converter = None;
+        self.preview = None;
         self.covers.clear();
         self.inspector = None;
         self.refresh = None;

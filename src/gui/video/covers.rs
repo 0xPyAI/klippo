@@ -199,3 +199,28 @@ impl Covers {
 pub fn paint(ui: &Ui, rect: Rect, texture: &TextureHandle) {
     egui::Image::new(texture).rounding(6.).paint_at(ui, rect);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn previews_allow_available_video_parts_and_respect_completion_checks() {
+        let mut item: DownloadItem = serde_json::from_value(serde_json::json!({
+            "id":5, "filename":"clip.mp4","url":"https://site.example/clip.mp4","save_path":"clip.mp4","category":"Video",
+            "downloaded_bytes":0,"status":"Downloading","speed_bps":0.0,"date_added":"","resumable":true,"connections":4,"segments":[]
+        }))
+        .unwrap();
+        assert!(!item.can_preview());
+        item.downloaded_bytes = 128;
+        assert!(item.can_preview());
+        assert!(!item.can_convert());
+        for status in [DownloadStatus::Verifying, DownloadStatus::Blocked, DownloadStatus::Merging] {
+            item.status = status;
+            assert!(!item.can_preview() && !item.can_convert());
+        }
+        item.status = DownloadStatus::Completed;
+        assert!(item.can_preview() && item.can_convert());
+        item.media.audio_only = true;
+        assert!(!item.can_preview() && item.can_convert());
+    }
+}

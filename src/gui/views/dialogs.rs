@@ -102,8 +102,13 @@ pub fn render_exit_confirm(app: &mut KlippoApp, ctx: &Context) {
         .show(ctx, |ui| {
             ui.set_width(380.0);
             ui.set_max_width(380.0);
-            ui.label(RichText::new(format!("{} download(s) are in progress.", active)));
-            ui.label("You can resume supported downloads the next time. Private entries will be forgotten.");
+            if active > 0 {
+                ui.label(RichText::new(format!("{} download(s) are in progress.", active)));
+                ui.label("You can resume supported downloads the next time. Private entries will be forgotten.");
+            }
+            if app.converting() {
+                ui.label("Exiting will cancel the current media conversion. Your original file will be kept.");
+            }
             ui.add_space(4.0);
             let mut ask = app.settings.confirm_exit;
             if ui.checkbox(&mut ask, "Ask me before exit").changed() {

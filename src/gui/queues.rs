@@ -276,7 +276,8 @@ impl KlippoApp {
                     && d.retries_done < cfg.retries
                     && !self.queue_skip.contains(&d.id)
             });
-            if active == 0 && waiting.is_empty() && !pending_retry && !self.sync_checks_pending(queue) {
+            let recovering = self.refresh.as_ref().and_then(|r| self.item(r.id)).is_some_and(|d| d.queue == Some(queue));
+            if active == 0 && waiting.is_empty() && !pending_retry && !recovering && !self.sync_checks_pending(queue) {
                 let did_work = self.queue_did_work.remove(&queue);
                 if cfg.stop_when_done || !did_work {
                     self.running_queues.remove(&queue);
@@ -306,7 +307,9 @@ impl KlippoApp {
         if cfg.hangup_when_done || self.settings.hangup_when_done {
             system::hang_up_connections();
         }
-        if cfg.exit_when_done {
+        if cfg.exit_when_done && self.converting() {
+            self.quit_when_done = true;
+        } else if cfg.exit_when_done {
             self.exit_confirmed = true;
             self.pending_exit = true;
         }

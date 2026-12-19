@@ -214,6 +214,8 @@ impl eframe::App for KlippoApp {
         render_add_url_modal(self, ctx);
         render_progress_windows(self, ctx);
         render_complete_modal(self, ctx);
+        video::preview::render(self, ctx);
+        video::converter::render(self, ctx);
         render_options_modal(self, ctx);
         render_scheduler_modal(self, ctx);
         render_speed_limiter_modal(self, ctx);
@@ -450,7 +452,7 @@ impl KlippoApp {
             return;
         }
         let active = self.downloads.iter().filter(|d| d.status.is_active()).count();
-        if active > 0 && self.settings.confirm_exit && !self.exit_confirmed {
+        if (active > 0 || self.converting()) && self.settings.confirm_exit && !self.exit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.show_main_window(ctx);
             self.show_exit_confirm = true;

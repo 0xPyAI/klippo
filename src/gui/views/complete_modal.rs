@@ -73,6 +73,18 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
                 });
             });
             ui.add_space(4.0);
+            if item.can_convert() {
+                ui.horizontal(|ui| {
+                    if item.can_preview() && button(ui, true, "Preview video").clicked() {
+                        app.preview_video(target_id, ctx);
+                        close = true;
+                    }
+                    if button(ui, !app.converting(), "Convert media…").clicked() {
+                        app.convert_media(target_id);
+                        close = true;
+                    }
+                });
+            }
             ui.checkbox(&mut dont_show, "Don't show this dialog again");
         });
 

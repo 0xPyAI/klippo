@@ -158,6 +158,8 @@ impl KlippoApp {
     pub(crate) fn update_blocker(&self) -> Option<&'static str> {
         if self.downloads.iter().any(|d| d.status.is_active()) || self.any_queue_running() {
             Some("Finish or pause active downloads and stop running queues before installing.")
+        } else if self.converting() || self.preview.is_some() {
+            Some("Finish the media conversion and close the video preview before installing.")
         } else if self.site_grabber.running() {
             Some("Finish or stop Site Grabber before installing.")
         } else if self.show_options_dialog || self.add.open || self.batch.open || !self.pending_adds.is_empty() {
