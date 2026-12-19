@@ -565,18 +565,18 @@ older version, upgrade first to use this option.
   BitTorrent), and a .torrent download becomes a torrent download (TORRENT
   is in the default file types). Download with Klippo works on a magnet
   link too. With an older Klippo, magnet links stay with the browser.
-- **Download this video** button over playing videos: it lists the
-  direct files and HLS qualities the page loads (size, height, length) and
-  sends the chosen one to the "Download File Info" dialog. The toolbar popup
-  shows the connection status and capture switch. Enable **Show media** to
-  see the tab's video and audio choices in the popup. It is off by default.
-- **Settings > General > Download panels** lets you customize the
-  panel on web players (full or mini mode, the file
-  types it shows for, a minimum size, sites without the panel, protected
-  content, "Don't capture downloads from web-players automatically") and the
-  **panel for selected links**: select text with links on a page and a
-  "Download N links with Klippo" button sends them to the "Download all
-  links" list (for any page, no page, or only the listed sites).
+- The **Download this video** bar sits near the player's top-right corner.
+  In 1.9.3 the bar is 26 pixels tall at normal zoom. Click it to send a
+  single stream to **Download File Info** or choose from the available
+  qualities. The [extension guide](extension/README.md#use) covers the controls.
+- Open **Settings > General > Download panels > Web players**. Choose
+  **Full mode** for the label and close button or **Mini mode** to hide
+  both and keep the Klippo icon. You can also filter file types, set a
+  minimum size, exclude sites and adjust automatic capture.
+- The **Selected links** tab controls a separate bar. Highlight links on a
+  page and click **Download N links with Klippo** to review them together.
+- The toolbar popup shows connection status and the capture switch. Enable
+  **Show media** to see the tab's video and audio choices. It is off by default.
 - **Separate audio**: HLS qualities with their own audio playlist,
   DASH manifests (`.mpd`) and split DASH-style files are downloaded together
   with their audio and joined into one file (`core/hls.rs`, `core/dash.rs`,
