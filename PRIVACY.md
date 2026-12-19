@@ -35,9 +35,9 @@ All of this goes only to the Klippo program on the same computer, through
 the browser's native messaging. The extension sends nothing to the developer
 or to any other server, and it has no analytics or advertising.
 
-Klippo uses the data only to download the file that you chose, from the
-server that serves it. Klippo keeps its download list and settings on your
-computer (`%APPDATA%\Klippo`). Nothing is sold or given to anyone.
+Klippo uses these details to inspect the media you selected, download it
+and resume it when possible. Klippo keeps its download list and settings
+on your computer (`%APPDATA%\Klippo`).
 
 Starting with 1.9.3 on Windows, Klippo protects its settings, download
 history and rotating backups with the current user's Windows Data
@@ -48,9 +48,11 @@ explicit EF2 exports can still contain unprotected logins and cookies.
 
 **Private download** keeps a download visible for this session and excludes
 it from saved history and list exports. The updated extension selects it
-for downloads from private windows. Private downloads cannot resume after
-Klippo exits. Files you save, partial media, torrent metadata and activity
-recorded by your browser, operating system or network can remain.
+for downloads from private windows. Klippo keeps private resume information
+and private torrent metadata in memory. Private downloads cannot resume
+after Klippo exits. Saved files, partial media and activity recorded by
+your browser, operating system or network can remain. Private mode does
+not encrypt the media files or conceal network activity.
 
 Uninstalling keeps this profile by default. Select **Delete all Klippo app
 data** during an interactive uninstall to clear your history, settings,
@@ -61,6 +63,21 @@ files are kept. Manage the extension itself in your browser.
 
 - The servers of the files that you download (and of the sites that you give
   to the Site Grabber).
+- **Find videos** can contact the page, media hosts and playlist URLs to
+  find titles, formats, durations and sizes. Inspection uses the configured
+  proxy and user agent without sending saved site passwords or browser
+  cookies. The download itself can use credentials for the original site.
+- When you inspect or add a video, Klippo may fetch a poster from the
+  page's image host. Selecting **Private download** disables new poster
+  requests. The list can also generate thumbnails from local media.
+  Klippo keeps thumbnails in memory.
+- If yt-dlp is available, Klippo may pass it the page URL, including any
+  query parameters, to look up supported videos or playlists. The helper
+  makes its own network requests. Klippo disables its saved configuration,
+  plugins, remote components and cache for these lookups.
+- FFmpeg and FFprobe, when available, process local media for thumbnails,
+  previews, duration and conversion. A configured antivirus scanner also
+  receives the downloaded file path. Its own privacy settings apply.
 - `api.github.com` for manual and optional weekly update checks. Selecting
   **Download update** retrieves the Windows installer from `github.com` and
   GitHub's release asset servers. GitHub sees your IP address and Klippo

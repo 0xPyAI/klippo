@@ -14,6 +14,65 @@ torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
+## Video tools in the 1.9.3 source
+
+These changes are in the source tree. The 1.9.2 Windows installer still
+contains the earlier feature set.
+
+**Before the first launch**, exit Klippo and back up `%APPDATA%\Klippo`
+if you might return to 1.9.2. On Windows the new desktop app protects the
+existing settings, download history and backups in place using the current
+Windows account. Older versions cannot read the protected files. Keep any
+backup you make secure because it may contain cookies or passwords.
+
+### Find a video or playlist
+
+1. Choose **Find videos** and paste an HTTP or HTTPS link. You can also
+   press **Ctrl+V** in the main window, drop a link, or use **Add link >
+   Continue**. Pasting multiple file links, one per line, opens the batch
+   dialog for review. Choose **File info** for a regular file.
+2. Pick the videos you want. Klippo reads up to 200 entries and shows the
+   title, thumbnail, duration, available qualities and estimated file size
+   when the source supplies them. For a playlist that lists only pages,
+   select the entries first and choose **Load formats**.
+3. For one item, choose **Continue** and review the name, destination and
+   estimated space for both the final file and temporary tracks. For a
+   selection, choose a queue, then **Add to queue** or **Add and start
+   queue**. A selection skips matching downloads already in the list.
+4. Use **Video library** in the sidebar to search and browse videos.
+   Progress distinguishes downloading, merging, converting and verifying.
+   When the same video has a different signed link, Klippo can suggest a
+   match. Overwriting a match at another address requires your choice.
+
+In **Settings > Downloads > Video streams**, choose **Best available**,
+4K, 1080p, 720p or **Audio only**. Klippo prefers the highest available
+quality within the limit, then the nearest higher one. If an audio-only
+track is unavailable, the picker warns you before you proceed with video.
+Use **Group videos by** to create folders by website, channel, date added
+or resolution. The default keeps your existing category folders.
+
+### Supported sources, previews and conversion
+
+- Klippo can read direct media links, video sources embedded in HTML,
+  M3U lists, finished HLS streams and supported static DASH manifests.
+  Dynamic or signed-in pages may require the browser extension. Live
+  recording and DRM-protected media are unsupported.
+- Optional **yt-dlp** can inspect additional video pages and playlists.
+  **FFmpeg** provides local thumbnails, previews and conversion. Klippo
+  looks for these programs on `PATH`. You can also select their installed
+  locations in **Settings > Downloads > Video streams**. An available
+  FFprobe helps estimate conversion progress.
+- Choose **Preview video** for up to six seconds of muted playback. Preview
+  can work during a transfer once the first frames are readable. Some
+  formats need the complete file.
+- Choose **Convert media** on a finished video or audio file. Select MP4,
+  WebM, MP3, M4A or WAV and a destination. Klippo keeps the original,
+  refuses to replace an existing output and lets you cancel the conversion.
+
+**Private download** keeps the item out of saved history and exports.
+Pause and resume work within the same Klippo session. Closing Klippo drops
+the session. Files you saved and unfinished media parts can remain on disk.
+
 ## Install on Windows
 
 Download the **Windows x64 MSI** from [GitHub Releases](https://github.com/0xPyAI/klippo/releases/latest).
@@ -33,7 +92,8 @@ browser integration.
    and checks the package name, version and upgrade identifier. These
    checks do not provide a publisher signature.
 3. Select **Update ready** in the main window. Finish or pause downloads
-   and stop any running queues or Site Grabber jobs. Choose **Install update**
+   and stop any running queues or Site Grabber jobs. Finish or cancel any
+   conversion. Choose **Install update**
    when ready. Klippo saves your list and exits before Windows Installer
    takes over. Leave **Launch Klippo** selected and choose **Finish** to
    reopen the app.
@@ -51,7 +111,11 @@ For browser capture, open **Settings > General > Browser integration**.
 Select your browsers and click **Install** to register Klippo with Windows.
 Choose **Download extension** to save a ZIP for your browser, or **Open folder**
 to use the unpacked files. Follow the [browser instructions](extension/README.md)
-to load the extension and check the connection.
+to load the extension. Click **Test connection**, then open the **Klippo
+Integration** popup in Brave or the browser you want to check. Klippo
+reports the browser name, extension version and capture status. If the
+version differs after an update, reload the bundled extension or extract
+the new ZIP and reload it in the browser.
 
 ### Uninstall or start fresh
 
@@ -173,8 +237,11 @@ older version, upgrade first to use this option.
 - If the remote file changed (size or ETag; optionally Last-Modified) the
   download restarts instead of mixing two versions.
 - **Drag a link** from the browser onto the window to download it.
-- **Checksum verify** after a download: CRC32, MD5, SHA-1 or SHA-256, checked
-  against an expected value in File Properties.
+- **File checks** compare CRC32, MD5, SHA-1 or SHA-256 against the expected
+  value in File Properties and run your configured virus scanner when
+  enabled. Automatic opening waits for all requested checks to succeed.
+  If a check fails, the file stays closed. Review the error and choose
+  **Check again** in the progress window.
 - **Speed limiter**: one shared limit for all downloads, plus a per-file limit
   from the progress window. Both change while the download runs. "Remember
   the speed limit for this server" gives new downloads from that server the
@@ -321,14 +388,15 @@ older version, upgrade first to use this option.
   hibernated (not shut down), and Windows must allow wake timers (Power
   Options > Sleep > Allow wake timers: Enable); the Scheduler shows a warning
   when the power plan does not allow them.
-- **Refresh download address** (the list's context menu, for a download
-  that is not finished): when a link expired (HTTP 403, 404 or 410), open
-  the web page of the download and click the download link again. The link
-  that the browser sends goes to the waiting download, with its cookies and
-  referer, instead of a new download. A new address can also be pasted.
-  Klippo first asks the server for the size: the same size continues where
-  the download stopped; another size (or no size) asks before the download
-  starts again. The file name stays the same.
+- **Refresh download address** in the context menu can recover an expired
+  file or video link. Paste a replacement, use **Check source again** when
+  available, or reopen the original page and capture the same video and
+  quality in your browser. Use a private window for a private item.
+  For a partial file, Klippo checks the size, resume support and available
+  server version information. For a stream it checks the saved segment
+  order, ranges or track identity before reusing parts. If they do not
+  match, choose the original format or confirm **Start over** to discard
+  the old parts. Older partial streams may need this one-time restart.
 - **Duplicate download link**: add with a numbered name, overwrite the
   existing file, or show/resume the existing download; "remember my selection".
 - **Connecting to the site**: an HTTP 401 opens a login prompt with the
@@ -390,9 +458,9 @@ older version, upgrade first to use this option.
   Chrome, Edge, Opera or Vivaldi, or choose **Firefox**. Both ZIPs match the
   installed version of Klippo. **Show in folder** selects the saved ZIP.
 - **Windows registration ready** means Windows knows where to find Klippo.
-  **Repair** refreshes this registration. Open **Klippo Integration** in your
-  browser and check for **Connected**. With Klippo running, the settings
-  panel also confirms that it heard from the extension for one minute.
+  **Repair** refreshes this registration. Each browser shows **Connected**
+  for one minute after the extension replies. **Connected · capture off**
+  means the extension can communicate with Klippo and capture is disabled.
 - Native messaging host `org.klippo.downloader` for Chrome, Edge, Brave,
   Chromium-based browsers and Firefox.
 - Extension in `extension/` (Chromium MV3 and Firefox): takes over the
@@ -546,8 +614,9 @@ instead of doing them.
   at the first request), 404 message,
   Content-Disposition naming, explicit name priority, pause + resume with
   state check, fresh start, changed remote file, live speed-limit change,
-  shared global limiter, oversized chunks in the limiter, HLS end to end, a
-  live HLS playlist refused before any segment is fetched.
+   shared global limiter, oversized chunks in the limiter, private resume
+   without a sidecar, HLS renewal after a rejected request and refusal of
+   live streams before any segment is fetched.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS.
@@ -562,6 +631,12 @@ instead of doing them.
 - Unit tests for header parsing, file names, wildcards, playlists, batch
   patterns, settings compatibility, capture rules, site logins, command-line
   switches and native-message framing.
+- Video tests cover inspection against a local web server, playlist and
+  format selection, duplicate matching, stream recovery and file checks.
+  With FFmpeg on `PATH`, they also generate a sample video and exercise
+  all five conversion formats and previews of incomplete media.
+- Run the browser extension tests with Node.js as described in the
+  [extension test guide](extension/README.md#tests).
 
 ## Project layout
 
@@ -576,6 +651,7 @@ src/
     resume.rs             atomic .klippo.state files (older ones from earlier versions are renamed)
     rate_limiter.rs       token bucket (per file and shared)
     hls.rs                M3U8 grabber
+    video/                link inspection, format selection, stream revisions and local media processing
     ftp.rs                FTP download (passive/active, REST resume, SOCKS5)
     torrent.rs            BitTorrent (librqbit): magnet links, .torrent files, work folder, resume
     parts.rs              temporary directory for stream parts
@@ -591,6 +667,10 @@ src/
     state.rs              data model, settings, queue, scheduler, events, persistence
     manager.rs            download supervisor thread (start/stop/remove/probe/hash)
     ipc.rs                single-instance hand-off over loopback TCP
+    video/                video picker, thumbnails, disk estimates, preview and conversion
+    refresh.rs            replacement link checks and session renewal
+    privacy.rs            Windows profile protection and migration
+    safety.rs             completion checks before automatic file opening
     tray.rs               notification-area icon and menu
     system.rs             sounds, Explorer, autostart, virus scan,
                           Windows theme, PAC lookup, dial-up
@@ -612,9 +692,9 @@ tests/                    integration tests
 - YouTube videos saved by the first YouTube builds (1.3.0 before the
   regular-MP4 joiner) were fragmented MP4: VLC played them without sound and
   froze after a seek. Download them again.
-- A YouTube download needs a fresh browser session: play the video for a
-  moment before you choose a quality, and restart an expired download from
-  the video page.
+- A YouTube download captured with the extension needs a fresh browser
+  session. If it expires, use **Refresh download address**, play the video
+  again and choose the original quality and audio in the video button.
 - FTP downloads use one connection, and FTPS (FTP over TLS) is not
   supported.
 - BitTorrent: Klippo does not seed a complete torrent and accepts no
@@ -634,4 +714,3 @@ tests/                    integration tests
 - Not applicable: registration (Klippo is free and needs no serial number)
   and Internet Explorer integration (Windows 11 has no Internet Explorer;
   Chrome, Edge, Brave and Firefox use the Klippo extension).
-```
