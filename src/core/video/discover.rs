@@ -488,17 +488,22 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
 async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::Preferences, flat: bool) -> Result<Vec<Video>, String> {
     let url = web_url(address).ok_or("Enter an HTTP or HTTPS link without a password.")?;
     let client = client(options)?;
-    let extractor_ready = super::tools::locate(&prefs.extractor, "yt-dlp").is_some();
-    // Route known dynamic video pages directly to the optional site helper.
-    if extractor_ready
-        && (super::youtube_id(&url).is_some()
-            || url.host_str().is_some_and(|s| matches!(s, "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com")))
-    {
-        return extractor::inspect(&url, prefs, flat).await;
+    // Only look up the helper when needed. Pass the resolved command through to
+    // the extractor so a second search cannot pick a different installation.
+    let helper = || super::tools::command(&prefs.extractor, "yt-dlp");
+    let youtube = super::youtube_id(&url).is_some()
+        || url.host_str().is_some_and(|s| matches!(s, "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com"));
+    if youtube {
+        if let Ok(cmd) = helper() {
+            return extractor::inspect(&url, cmd, flat).await;
+        }
     }
     let resp = match fetch(&client, &url, options).await {
         Ok(r) => r,
-        Err(_) if extractor_ready && page_or_manifest(address) => return extractor::inspect(&url, prefs, flat).await,
+        Err(e) if !youtube && page_or_manifest(address) => {
+            let cmd = helper().map_err(|_| e)?;
+            return extractor::inspect(&url, cmd, flat).await;
+        }
         Err(e) => return Err(e),
     };
     let base = resp.url().clone();
@@ -554,8 +559,10 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         let (videos, page) = html::parse(text, &base);
         page_info = Some(page);
         if videos.is_empty() {
-            if extractor_ready {
-                return extractor::inspect(&url, prefs, flat).await;
+            if !youtube {
+                if let Ok(cmd) = helper() {
+                    return extractor::inspect(&url, cmd, flat).await;
+                }
             }
             return Err("No direct media found. Use the browser extension while the video plays, or select yt-dlp in Settings > Downloads > Video streams for supported sites.".into());
         }

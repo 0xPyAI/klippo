@@ -1,5 +1,6 @@
 //! Helpers are opt-in local programs. Never resolve an executable relative to a
 //! download directory or use a shell to interpret a media name.
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -8,15 +9,38 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub fn locate(configured: &str, name: &str) -> Option<PathBuf> {
+    locate_with(configured, name, |key| std::env::var_os(key))
+}
+
+// Use the same search order in Settings and when starting an inspection.
+fn locate_with(configured: &str, name: &str, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let configured = configured.trim().trim_matches('"');
-    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let valid =
         |p: &PathBuf| p.is_absolute() && (!cfg!(windows) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))) && p.is_file();
+    // A missing manual choice must never silently run a different program.
     if !configured.is_empty() {
         let p = PathBuf::from(configured);
         return valid(&p).then_some(p);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).filter(|p| p.is_absolute()).map(|dir| dir.join(&executable)).find(valid)
+    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = env("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path).filter(|dir| dir.is_absolute()).map(|dir| dir.join(&executable)).find(valid);
+    if found.is_some() || !cfg!(windows) || name != "yt-dlp" {
+        return found;
+    }
+
+    // GUI processes can inherit an old PATH after a per-user installation.
+    [
+        ("LOCALAPPDATA", r"Programs\yt-dlp"),
+        ("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
+        ("ProgramFiles", "yt-dlp"),
+        ("USERPROFILE", r".local\bin"),
+        ("USERPROFILE", r"scoop\shims"),
+        ("ProgramData", r"chocolatey\bin"),
+    ]
+    .into_iter()
+    .filter_map(|(key, subdir)| env(key).map(|root| PathBuf::from(root).join(subdir).join(&executable)))
+    .find(valid)
 }
 
 pub fn command(configured: &str, name: &str) -> Result<Command, String> {
@@ -51,10 +75,43 @@ pub async fn capture(cmd: &mut Command, limit: usize, timeout: u64, label: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn configured_helpers_must_be_absolute_local_programs() {
         assert!(locate("ffmpeg.exe", "ffmpeg").is_none());
         assert!(locate("..\\Downloads\\test.exe", "ffmpeg").is_none());
         assert!(locate("https://example.org/ffmpeg.exe", "ffmpeg").is_none());
+    }
+
+    #[test]
+    fn explicit_helper_takes_priority_even_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = dir.path().join("my helper.exe");
+        let automatic = dir.path().join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&manual, []).unwrap();
+        std::fs::write(&automatic, []).unwrap();
+        let env = |key: &str| (key == "PATH").then(|| dir.path().as_os_str().to_owned());
+        let quoted = format!(" \"{}\" ", manual.display());
+        assert_eq!(locate_with(&quoted, "yt-dlp", env), Some(manual.clone()));
+        std::fs::remove_file(&manual).unwrap();
+        assert_eq!(locate_with(&quoted, "yt-dlp", env), None);
+        assert_eq!(locate_with("", "yt-dlp", env), Some(automatic));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_yt_dlp_falls_back_to_install_folders_only_after_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(r"Programs\yt-dlp\yt-dlp.exe");
+        let on_path = dir.path().join("yt-dlp.exe");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, []).unwrap();
+        std::fs::write(&on_path, []).unwrap();
+        std::fs::write(local.with_file_name("ffmpeg.exe"), []).unwrap();
+        let env = |key: &str| (key == "LOCALAPPDATA").then(|| dir.path().as_os_str().to_owned());
+        assert_eq!(locate_with("", "yt-dlp", env), Some(local));
+        assert_eq!(locate_with("", "ffmpeg", env), None);
+        let both = |key: &str| (key == "PATH").then(|| dir.path().as_os_str().to_owned()).or_else(|| env(key));
+        assert_eq!(locate_with("", "yt-dlp", both), Some(on_path));
     }
 }

@@ -2,10 +2,11 @@
 //! user configuration, plugins and remote components disabled. Klippo retains
 //! control of file names, transfers, privacy and any completion actions.
 use serde_json::Value;
+use tokio::process::Command;
 use url::Url;
 
 use super::discover::{estimate, media_extension, related, track_bandwidth, Variant, Video, MAX_ENTRIES};
-use super::{tools, Preferences};
+use super::tools;
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("").trim()
@@ -161,8 +162,7 @@ fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
     Ok(videos)
 }
 
-pub(super) async fn inspect(url: &Url, prefs: &Preferences, flat: bool) -> Result<Vec<Video>, String> {
-    let mut cmd = tools::command(&prefs.extractor, "yt-dlp")?;
+pub(super) async fn inspect(url: &Url, mut cmd: Command, flat: bool) -> Result<Vec<Video>, String> {
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
