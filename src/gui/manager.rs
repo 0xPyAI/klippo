@@ -401,7 +401,7 @@ async fn probe(url: &str, dir: &Path, request: RequestOptions) -> Result<ProbeIn
 
 /// Hashes a file with the chosen algorithm and returns a lowercase hex string.
 /// The "Check Sum" dialog offers the same four: CRC32, MD5, SHA-1 and SHA-256.
-fn hash_file(path: &Path, algo: HashAlgo) -> std::io::Result<String> {
+pub(super) fn hash_file(path: &Path, algo: HashAlgo) -> std::io::Result<String> {
     // One streaming pass; each RustCrypto hasher shares the `Digest` trait.
     fn digest<D: sha2::Digest>(mut file: std::fs::File) -> std::io::Result<String> {
         use std::io::Read;
@@ -670,16 +670,24 @@ where
         let mut last_bytes = 0u64;
         let mut last_time = Instant::now();
         let mut speed_bps = 0.0;
-        let mut downloading_sent = false;
+        let mut last_status = DownloadStatus::Connecting;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let total_parts = mon_progress.total_parts.load(Ordering::Relaxed);
             if total_parts == 0 {
                 continue;
             }
-            if !downloading_sent {
-                downloading_sent = true;
-                mon_sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Downloading, error: None });
+            let status = match mon_progress.stage.load(Ordering::Relaxed) {
+                HlsProgress::MERGING => DownloadStatus::Merging,
+                HlsProgress::CONVERTING => DownloadStatus::Converting,
+                _ => DownloadStatus::Downloading,
+            };
+            if status != last_status {
+                last_status = status;
+                mon_sink.send(GuiEvent::StatusChanged { id, status, error: None });
+            }
+            if status != DownloadStatus::Downloading {
+                continue;
             }
             let bytes = mon_progress.bytes.load(Ordering::Relaxed);
             let dt = last_time.elapsed().as_secs_f64();

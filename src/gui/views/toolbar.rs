@@ -150,6 +150,7 @@ fn status_filter(app: &mut KlippoApp, ui: &mut Ui, small: bool) {
         (Some(Paused), "Paused"),
         (Some(Completed), "Completed"),
         (Some(Failed), "Failed"),
+        (Some(Blocked), "Check failed"),
         (Some(Cancelled), "Stopped"),
     ];
     let filtered = app.status_filter.is_some();
@@ -193,7 +194,7 @@ fn transfer_commands(app: &mut KlippoApp, ui: &mut Ui, width: f32, small: bool) 
     }
     let compact = small || width < 760.;
     let selected = |d: &&crate::gui::state::DownloadItem| app.selection.contains(&d.id);
-    let can_stop = app.downloads.iter().filter(selected).any(|d| d.status.is_active());
+    let can_stop = app.downloads.iter().filter(selected).any(|d| d.status.transferring());
     let can_resume = app.downloads.iter().filter(selected).any(|d| d.status.can_start());
     if can_stop && action_button(ui, Icon::Pause, "Pause", ButtonStyle::Outline, compact).clicked() {
         app.pause_selected();

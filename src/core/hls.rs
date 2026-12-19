@@ -76,6 +76,8 @@ pub struct MediaPlaylist {
 /// Live counters for progress displays.
 #[derive(Debug, Default)]
 pub struct HlsProgress {
+    /// Download, then assemble tracks, then optionally remux TS.
+    pub(crate) stage: AtomicUsize,
     pub total_parts: AtomicUsize,
     pub done_parts: AtomicUsize,
     pub bytes: AtomicU64,
@@ -84,6 +86,9 @@ pub struct HlsProgress {
 }
 
 impl HlsProgress {
+    pub(crate) const MERGING: usize = 1;
+    pub(crate) const CONVERTING: usize = 2;
+
     pub fn fraction(&self) -> f64 {
         let total = self.total_parts.load(Ordering::Relaxed);
         if total == 0 {
@@ -495,6 +500,7 @@ impl HLSGrabber {
         }
 
         let count = |s: Stream| parts.iter().filter(|(p, ..)| *p == s).count();
+        self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         let (path, start) = self.assemble(count(Stream::Video), count(Stream::Audio)).await?;
         let chosen = match (&self.subtitles, &self.subtitle_langs) {
             (Some(list), _) => list.clone(),
@@ -605,7 +611,12 @@ impl HLSGrabber {
                 video_file.clone()
             };
             start = super::ts2mp4::start_seconds(&ts_file).unwrap_or(0.0);
-            let converted = if self.ts_to_mp4 { self.ts_as_mp4(&ts_file).await } else { None };
+            let converted = if self.ts_to_mp4 {
+                self.progress.stage.store(HlsProgress::CONVERTING, Ordering::Relaxed);
+                self.ts_as_mp4(&ts_file).await
+            } else {
+                None
+            };
             match converted {
                 Some(out) => out,
                 None => {

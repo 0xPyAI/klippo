@@ -288,6 +288,10 @@ impl KlippoApp {
     }
 
     fn on_queue_complete(&mut self, cfg: &QueueConfig) {
+        if self.downloads.iter().any(|d| d.queue == Some(cfg.id) && d.status == DownloadStatus::Blocked) {
+            self.set_status(format!("{} has files that failed verification. Check them before continuing.", cfg.name));
+            return;
+        }
         self.set_status(format!("{}: processing is complete", cfg.name));
         if self.settings.sound_alerts && self.settings.sound_queue_done {
             system::play_sound(SoundEvent::QueueComplete, &self.settings.sound_queue_done_path);

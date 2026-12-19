@@ -451,10 +451,14 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
     }
     pick(ui, action, id, true, "Open folder", TableAction::OpenFolder);
     ui.separator();
-    pick(ui, action, id, item.status.can_start(), "Resume download", TableAction::Resume);
-    pick(ui, action, id, item.status.is_active(), "Stop download", TableAction::Stop);
-    pick(ui, action, id, true, "Redownload", TableAction::Redownload);
-    let refreshable = item.kind == crate::gui::state::DownloadKind::Http && !completed;
+    if item.status == DownloadStatus::Blocked {
+        pick(ui, action, id, true, "Check file again", TableAction::ResumeOne);
+    } else {
+        pick(ui, action, id, item.status.can_start(), "Resume download", TableAction::Resume);
+    }
+    pick(ui, action, id, item.status.transferring(), "Stop download", TableAction::Stop);
+    pick(ui, action, id, !item.status.is_active(), "Redownload", TableAction::Redownload);
+    let refreshable = item.kind == crate::gui::state::DownloadKind::Http && !item.status.has_finished_file();
     pick(ui, action, id, refreshable, "Refresh download address...", TableAction::RefreshAddress);
     ui.separator();
     pick(ui, action, id, true, "Copy download link", TableAction::CopyLink);

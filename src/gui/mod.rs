@@ -12,6 +12,7 @@ pub mod tray;
 pub mod dnd;
 pub mod power;
 pub mod privacy;
+mod safety;
 pub mod refresh;
 pub mod streams;
 pub mod torrents;
@@ -97,6 +98,7 @@ impl eframe::App for KlippoApp {
 
         // Poll background events
         self.process_background_events();
+        self.check_results();
         self.process_clipboard_events();
         self.process_dropped_urls();
         self.process_ipc_messages(ctx);

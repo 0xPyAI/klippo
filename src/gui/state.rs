@@ -226,6 +226,10 @@ pub enum DownloadStatus {
     Queued,
     Connecting,
     Downloading,
+    Merging,
+    Converting,
+    Verifying,
+    Blocked,
     Paused,
     Completed,
     Failed,
@@ -238,6 +242,10 @@ impl DownloadStatus {
             DownloadStatus::Queued => "Queued",
             DownloadStatus::Connecting => "Connecting",
             DownloadStatus::Downloading => "Downloading",
+            DownloadStatus::Merging => "Merging",
+            DownloadStatus::Converting => "Converting",
+            DownloadStatus::Verifying => "Verifying",
+            DownloadStatus::Blocked => "Check failed",
             DownloadStatus::Paused => "Paused",
             DownloadStatus::Completed => "Completed",
             DownloadStatus::Failed => "Failed",
@@ -246,7 +254,15 @@ impl DownloadStatus {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self, DownloadStatus::Connecting | DownloadStatus::Downloading)
+        matches!(self, Self::Connecting | Self::Downloading | Self::Merging | Self::Converting | Self::Verifying)
+    }
+
+    pub fn has_finished_file(&self) -> bool {
+        matches!(self, Self::Completed | Self::Blocked | Self::Verifying)
+    }
+
+    pub fn transferring(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Downloading)
     }
 
     /// Can be started or resumed.
@@ -1319,7 +1335,10 @@ pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
             if item.legacy_in_queue && item.queue.is_none() {
                 item.queue = Some(MAIN_QUEUE);
             }
-            if item.status.is_active() {
+            if item.status == DownloadStatus::Verifying {
+                item.status = DownloadStatus::Blocked;
+                item.error_message = Some("Verification was interrupted. Check the file again.".into());
+            } else if item.status.is_active() {
                 item.status = DownloadStatus::Paused;
             }
             item.speed_bps = 0.0;
@@ -1821,6 +1840,7 @@ pub struct KlippoApp {
     pub show_exit_confirm: bool,
 
     pub file_hashes: HashMap<u64, HashState>,
+    pub(super) verifications: HashMap<u64, super::safety::Verification>,
 
     // Site logins editor state
     pub site_login_edit_idx: Option<usize>,
@@ -1976,6 +1996,7 @@ impl KlippoApp {
             show_exit_confirm: false,
 
             file_hashes: HashMap::new(),
+            verifications: HashMap::new(),
 
             site_login_edit_idx: None,
             site_login_url: String::new(),
@@ -2860,9 +2881,14 @@ impl KlippoApp {
             self.set_status("Download limits exceeded: the download starts when the limit period ends");
             return;
         }
+        if self.verifications.contains_key(&id) {
+            return;
+        }
+        self.file_hashes.remove(&id);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let Some(item) = self.item_mut(id) else { return };
         item.status = DownloadStatus::Connecting;
+        item.verified = None;
         item.error_message = None;
         item.last_try = now;
         if fresh {
@@ -2890,6 +2916,10 @@ impl KlippoApp {
     /// User-initiated start/resume.
     pub fn resume_download(&mut self, id: u64) {
         let Some(item) = self.item(id) else { return };
+        if item.status == DownloadStatus::Blocked {
+            self.retry_checks(id);
+            return;
+        }
         if !item.status.can_start() {
             return;
         }
@@ -2911,7 +2941,7 @@ impl KlippoApp {
 
     pub fn pause_download(&mut self, id: u64) {
         let Some(item) = self.item_mut(id) else { return };
-        if !item.status.is_active() {
+        if !item.status.transferring() {
             return;
         }
         let queue = item.queue;
@@ -2978,7 +3008,7 @@ impl KlippoApp {
         self.bridge.set_speed_limit(id, kbps.saturating_mul(1024));
         self.mark_dirty();
         // A remembered server keeps the new limit; no limit forgets the server.
-        let host = self.item(id).and_then(|i| server_of(&i.url));
+        let host = self.item(id).filter(|i| !i.private).and_then(|i| server_of(&i.url));
         if let Some(host) = host.filter(|h| self.settings.server_speed_limits.contains_key(h)) {
             self.remember_server_limit_for(&host, kbps);
         }
@@ -2986,7 +3016,7 @@ impl KlippoApp {
 
     /// "Remember the speed limit for this server" in the progress window of `id`.
     pub fn remember_server_limit(&mut self, id: u64, remember: bool) {
-        let Some(item) = self.item(id) else { return };
+        let Some(item) = self.item(id).filter(|i| !i.private) else { return };
         let Some(host) = server_of(&item.url) else { return };
         let kbps = if remember { item.speed_limit_kbps } else { 0 };
         self.remember_server_limit_for(&host, kbps);
@@ -3020,14 +3050,15 @@ impl KlippoApp {
             let Some(idx) = self.downloads.iter().position(|d| d.id == id) else { continue };
             let item = self.downloads.remove(idx);
             // Unfinished downloads leave no partial data behind.
-            let mut paths = if item.status == DownloadStatus::Completed { Vec::new() } else { item.temp_paths() };
-            if item.status == DownloadStatus::Completed && delete_completed_files {
+            let mut paths = if item.status.has_finished_file() { Vec::new() } else { item.temp_paths() };
+            if item.status.has_finished_file() && delete_completed_files {
                 paths.push(item.save_path.clone());
             }
             self.bridge.remove_download(id, paths);
             self.selection.remove(&id);
             self.queue_skip.remove(&id);
             self.file_hashes.remove(&id);
+            self.verifications.remove(&id);
             self.hide_progress_window(id);
             if self.selected_id == Some(id) {
                 self.selected_id = None;
@@ -3100,9 +3131,9 @@ impl KlippoApp {
                     self.mark_dirty();
                 }
                 GuiEvent::StatusChanged { id, status, error } => {
-                    // The dialog's own early download must not look complete
-                    // before the user answers "Download File Info": hold it.
-                    if status == DownloadStatus::Completed && early_download_waits(self.add.open, self.add.started_id, id) {
+                    // The Completed event includes the actual path. Wait for it and
+                    // the configured checks before enabling any open actions.
+                    if status == DownloadStatus::Completed {
                         continue;
                     }
                     let Some(item) = self.item_mut(id) else { continue };
@@ -3114,7 +3145,7 @@ impl KlippoApp {
                     if error.is_some() {
                         item.error_message = error;
                     }
-                    if !status.is_active() {
+                    if !status.transferring() {
                         item.speed_bps = 0.0;
                         item.eta_seconds = None;
                     }
@@ -3229,9 +3260,7 @@ impl KlippoApp {
                 save_path = target;
             }
         }
-        let keep_in_queue = self.is_sync_queue(self.item(id).and_then(|i| i.queue));
         if let Some(item) = self.item_mut(id) {
-            item.status = DownloadStatus::Completed;
             // Streams may end in another container than planned (.ts -> .mp4).
             if let Some(name) = save_path.file_name() {
                 item.filename = name.to_string_lossy().into_owned();
@@ -3239,17 +3268,25 @@ impl KlippoApp {
             item.save_path = save_path.clone();
             item.speed_bps = 0.0;
             item.eta_seconds = None;
-            // A synchronization queue keeps its finished files, to check them at the next start.
-            if !keep_in_queue {
-                item.queue = None;
-            }
             item.retries_done = 0;
             if let Some(total) = item.total_size {
                 item.downloaded_bytes = total;
             }
         }
-        self.queue_skip.remove(&id);
+        if !self.check_before_open(id) {
+            self.finish_checked_file(id, true);
+        }
+    }
 
+    pub(super) fn finish_checked_file(&mut self, id: u64, allow_open: bool) {
+        let keep_in_queue = self.is_sync_queue(self.item(id).and_then(|i| i.queue));
+        let Some(item) = self.item_mut(id) else { return };
+        item.status = DownloadStatus::Completed;
+        if !keep_in_queue {
+            item.queue = None;
+        }
+        let save_path = item.save_path.clone();
+        self.queue_skip.remove(&id);
         if self.settings.sound_alerts && self.settings.sound_complete {
             system::play_sound(SoundEvent::DownloadComplete, &self.settings.sound_complete_path);
         }
@@ -3258,12 +3295,8 @@ impl KlippoApp {
             let name = self.item(id).map(|i| i.filename.clone()).unwrap_or_default();
             self.os_notify("Download complete", &name, false);
         }
-        if self.settings.antivirus_scan {
-            if let Err(e) = system::scan_file(&self.settings.antivirus_path, &self.settings.antivirus_args, &save_path) {
-                self.set_status(format!("Virus scanner could not start: {}", e));
-            }
-        }
-        if self.settings.open_file_on_completion {
+        let auto_open = allow_open && self.settings.open_file_on_completion;
+        if auto_open {
             crate::gui::system::open_file(&save_path);
         }
 
@@ -3272,21 +3305,8 @@ impl KlippoApp {
         if had_window && (self.settings.auto_close_progress || self.settings.show_complete_window) {
             self.hide_progress_window(id);
         }
-        if self.settings.show_complete_window && !self.settings.open_file_on_completion {
+        if self.settings.show_complete_window && !auto_open {
             self.show_complete_dialog = Some(id);
-        }
-
-        // Verify the finished file if the user set a checksum to check against.
-        let verify = self
-            .item(id)
-            .filter(|i| !i.expected_hash.trim().is_empty())
-            .map(|i| (i.hash_algo, i.save_path.clone()));
-        if let Some((algo, path)) = verify {
-            if let Some(it) = self.item_mut(id) {
-                it.verified = None;
-            }
-            self.file_hashes.insert(id, HashState::Computing);
-            self.bridge.compute_hash(id, path, algo);
         }
 
         self.save_downloads();
@@ -3615,7 +3635,7 @@ impl KlippoApp {
     pub fn shutdown_background(&mut self) {
         self.bridge.shutdown(Duration::from_secs(4));
         for item in self.downloads.iter_mut().filter(|d| d.status.is_active()) {
-            item.status = DownloadStatus::Paused;
+            item.status = if item.status == DownloadStatus::Verifying { DownloadStatus::Blocked } else { DownloadStatus::Paused };
             item.speed_bps = 0.0;
         }
         self.save_downloads();

@@ -9,7 +9,7 @@ use crate::gui::system;
 /// "Download complete".
 pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
     let Some(target_id) = app.show_complete_dialog else { return };
-    let Some(item) = app.item(target_id).cloned() else {
+    let Some(item) = app.item(target_id).filter(|i| i.status == crate::gui::state::DownloadStatus::Completed).cloned() else {
         app.show_complete_dialog = None;
         return;
     };

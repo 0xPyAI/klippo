@@ -4,7 +4,7 @@
 
 use crate::gui::ipc::IpcMessage;
 use crate::gui::manager::ProbeInfo;
-use crate::gui::state::{format_bytes, DownloadKind, DownloadStatus, KlippoApp};
+use crate::gui::state::{format_bytes, DownloadKind, KlippoApp};
 
 /// A new address with the browser's data for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl KlippoApp {
     /// Opens the dialog for a download from a web address (not for streams).
     pub fn open_refresh_dialog(&mut self, id: u64) {
         let Some(item) = self.item(id) else { return };
-        if item.kind != DownloadKind::Http || item.status == DownloadStatus::Completed {
+        if item.kind != DownloadKind::Http || item.status.has_finished_file() {
             return;
         }
         if item.status.is_active() {

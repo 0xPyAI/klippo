@@ -103,7 +103,7 @@ pub fn render_exit_confirm(app: &mut KlippoApp, ctx: &Context) {
             ui.set_width(380.0);
             ui.set_max_width(380.0);
             ui.label(RichText::new(format!("{} download(s) are in progress.", active)));
-            ui.label("They stop now and you can resume them the next time.");
+            ui.label("You can resume supported downloads the next time. Private entries will be forgotten.");
             ui.add_space(4.0);
             let mut ask = app.settings.confirm_exit;
             if ui.checkbox(&mut ask, "Ask me before exit").changed() {

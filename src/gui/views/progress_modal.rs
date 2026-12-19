@@ -81,7 +81,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 });
                 let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.), Sense::hover());
                 progress_track(ui.painter(), bar, frac, color, look.progress_bg);
-                if let Some(error) = item.error_message.as_deref().filter(|_| item.status == DownloadStatus::Failed) {
+                if let Some(error) = item.error_message.as_deref().filter(|_| matches!(item.status, DownloadStatus::Failed | DownloadStatus::Blocked)) {
                     ui.colored_label(look.danger, error);
                 }
                 ui.add_space(10.);
@@ -119,7 +119,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                             let tip = format!("New downloads from {} get this limit", server.as_deref().unwrap_or("this server"));
                             if ui
                                 .add_enabled(
-                                    limit_on && server.is_some(),
+                                    limit_on && server.is_some() && !item.private,
                                     egui::Checkbox::new(&mut remember, "Remember the speed limit for this server"),
                                 )
                                 .on_hover_text(tip)
@@ -149,17 +149,21 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                         details = !details;
                     }
                     right_buttons(ui, |ui| {
-                        if button(ui, item.status != DownloadStatus::Completed, "Cancel")
+                        if button(ui, item.status.transferring(), "Cancel")
                             .on_hover_text("Stop the download (it can be resumed later)")
                             .clicked()
                         {
                             actions.push(ProgressAction::Cancel(id));
                         }
-                        if item.status.is_active() {
+                        if item.status.transferring() {
                             if primary_button(ui, true, "Pause").clicked() {
                                 actions.push(ProgressAction::Pause(id));
                             }
-                        } else if primary_button(ui, item.status.can_start(), "Resume").clicked() {
+                        } else if item.status == DownloadStatus::Blocked {
+                            if primary_button(ui, true, "Check again").clicked() {
+                                actions.push(ProgressAction::Resume(id));
+                            }
+                        } else if item.status.can_start() && primary_button(ui, true, "Resume").clicked() {
                             actions.push(ProgressAction::Resume(id));
                         }
                     });

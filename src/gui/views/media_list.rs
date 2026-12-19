@@ -135,6 +135,8 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     let (icon, label, action) = match item.status {
         DownloadStatus::Completed => (Icon::Folder, "Open folder", TableAction::OpenFolder),
         DownloadStatus::Failed => (Icon::Retry, "Retry download", TableAction::ResumeOne),
+        DownloadStatus::Blocked => (Icon::Retry, "Check file again", TableAction::ResumeOne),
+        DownloadStatus::Verifying | DownloadStatus::Merging | DownloadStatus::Converting => (Icon::Clock, "Show progress", TableAction::ShowProgress),
         DownloadStatus::Downloading | DownloadStatus::Connecting => (Icon::Pause, "Pause download", TableAction::PauseOne),
         DownloadStatus::Queued => (Icon::Play, "Start download", TableAction::ResumeOne),
         _ => (Icon::Play, "Resume download", TableAction::ResumeOne),
@@ -208,7 +210,7 @@ fn status_cell(ui: &Ui, rect: Rect, item: &DownloadItem, look: &Theme) {
     } else {
         let icon = match item.status {
             Completed => Icon::Check,
-            Failed => Icon::Error,
+            Failed | Blocked => Icon::Error,
             Queued => Icon::Clock,
             Cancelled => Icon::Stop,
             Paused => Icon::Pause,

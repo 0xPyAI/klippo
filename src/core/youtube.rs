@@ -708,6 +708,7 @@ impl YoutubeGrabber {
         }
 
         drop(tracks);
+        self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         if let Some(parent) = self.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
