@@ -164,6 +164,7 @@ pub(super) enum TableAction {
     OpenWith,
     OpenFolder,
     Preview,
+    CheckVideo,
     Convert,
     Resume,
     Stop,
@@ -279,6 +280,7 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
             TableAction::PauseOne => app.pause_download(id),
             TableAction::ResumeOne => app.resume_download(id),
             TableAction::Preview => app.preview_video(id, ui.ctx()),
+            TableAction::CheckVideo => app.check_saved_video(id),
             TableAction::Convert => app.convert_media(id),
             TableAction::Open => {
                 if let Some(item) = app.item(id).filter(|i| i.status == DownloadStatus::Completed) {
@@ -457,6 +459,9 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
 
     if item.is_video() {
         pick(ui, action, id, item.can_preview(), "Preview video...", TableAction::Preview);
+        if completed && item.checkable_video() {
+            pick(ui, action, id, true, "Check video", TableAction::CheckVideo);
+        }
     }
     if item.can_convert() {
         pick(ui, action, id, true, "Convert media...", TableAction::Convert);

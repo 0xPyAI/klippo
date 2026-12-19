@@ -50,8 +50,7 @@ pub(super) fn check_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn duration(configured: &str, path: &Path) -> Option<u64> {
-    check_file(path).ok()?;
+pub(super) fn probe(configured: &str) -> Option<Command> {
     let mut tool = tools::locate(configured, "ffmpeg")?;
     tool.set_file_name(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
     let mut cmd = tools::command(tool.to_str()?, "ffprobe").ok()?;
@@ -62,12 +61,14 @@ pub async fn duration(configured: &str, path: &Path) -> Option<u64> {
         "file,pipe",
         "-format_whitelist",
         DEMUXERS,
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=nk=1:nw=1",
-    ])
-    .arg(path);
+    ]);
+    Some(cmd)
+}
+
+pub async fn duration(configured: &str, path: &Path) -> Option<u64> {
+    check_file(path).ok()?;
+    let mut cmd = probe(configured)?;
+    cmd.args(["-show_entries", "format=duration", "-of", "default=nk=1:nw=1"]).arg(path);
     let bytes = tools::capture(&mut cmd, 512, 8, "ffprobe").await.ok()?;
     let s = std::str::from_utf8(&bytes).ok()?.trim().parse::<f64>().ok()?;
     (s.is_finite() && s > 0.).then_some(s.ceil() as u64)

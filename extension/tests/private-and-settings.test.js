@@ -19,7 +19,8 @@ test("diagnostics identify Brave and report the extension version and capture sw
   bg.context.navigator.brave = { isBrave: async () => true };
   await bg.context.handleMessage({ type: "status" }, {});
   const diagnostic = sentToHost.find((message) => message.action === "ping");
-  assert.deepEqual(plain(diagnostic), { action: "ping", browser_info: { name: "Brave", version: "1.9.3", capture: false } });
+  assert.deepEqual(plain(diagnostic), { action: "ping", browser_info: { name: "Brave", version: "1.9.3", capture: false, build: bg.get("EXTENSION_BUILD") } });
+  assert.ok(diagnostic.browser_info.build > 0);
   delete bg.context.navigator.brave;
   for (const [ua, expected] of [["Firefox/130", "Firefox"], ["Chrome/131 Edg/131", "Edge"], ["OPR/95", "Opera"], ["Vivaldi/8", "Vivaldi"]]) {
     bg.context.navigator.userAgent = ua;

@@ -8,9 +8,11 @@
 //   toolbar. Both send the chosen stream to Klippo.
 
 // media_head.js reads the details of video files (Firefox loads it from the manifest).
-if (typeof importScripts === "function") importScripts("media_head.js");
+if (typeof importScripts === "function") importScripts("media_head.js", "transfers.js");
 
 const HOST = "org.klippo.downloader";
+// Independent of the store version. Increment for every new extension distribution.
+const EXTENSION_BUILD = 2026121901;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -68,7 +70,7 @@ async function cookieHeader(url, incognito) {
   }
 }
 
-// Report only the browser family, extension version and capture switch.
+// Report the browser family, extension version, build and capture switch.
 // No browsing addresses or profile identifiers go into connection diagnostics.
 async function connectionInfo() {
   const ua = navigator.userAgent || "";
@@ -82,18 +84,19 @@ async function connectionInfo() {
       if (await navigator.brave?.isBrave?.()) name = "Brave";
     } catch {}
   }
-  return { name, version: api.runtime.getManifest()?.version || "", capture: await isEnabled() };
+  return { name, version: api.runtime.getManifest()?.version || "", build: EXTENSION_BUILD, capture: await isEnabled() };
 }
 
 async function sendToHost(message) {
   if (message.action === "ping" || message.action === "config") {
     message = { ...message, browser_info: await connectionInfo() };
+    hostConfig.browser = message.browser_info.name;
   }
   return api.runtime.sendNativeMessage(HOST, message);
 }
 
 /** Options > General of Klippo: special keys and context menu items. */
-const hostConfig = { keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, magnet: false, at: 0 };
+const hostConfig = { build: 0, browser: "", keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, magnet: false, at: 0 };
 
 let configLoading = null;
 /** Reads the settings from Klippo (at most once a minute). A caller during a read gets that read's answer. */
@@ -105,6 +108,9 @@ function loadConfig(force) {
     try {
       const r = await sendToHost({ action: "config" });
       if (!r || r.status !== "ok") return;
+      hostConfig.build = r.extension_build || 0;
+      hostConfig.sites = new Map(Object.entries(r.site_presets || {}));
+      restored.then(scheduleProgress);
       hostConfig.keys = r.keys || null;
       hostConfig.quality = r.video_quality || "Best";
       hostConfig.audioLanguages = Array.isArray(r.audio_languages) ? r.audio_languages : [];
@@ -219,150 +225,29 @@ function isSavedPage(item) {
     || /\.(?:[sx]?html?|mht(?:ml)?)$/i.test(item.filename || "");
 }
 
-// Forms that answer with a file (a POST): the form's body is kept for a while,
-// so Klippo can send the same POST again for the file.
-const FORM_KEEP_MS = 120000;
-/** Request id -> body, until its headers tell the body's type. */
-const formBodies = new Map();
-/** Form address -> { data (base64), type, time }. */
-const formPosts = new Map();
+registerTransfers();
 
-/** The body of a POST as the browser reports it: raw bytes, or the form's fields. */
-function formBody(requestBody) {
-  if (!requestBody) return null;
-  if (requestBody.raw && requestBody.raw.length && requestBody.raw.every((p) => p.bytes)) {
-    const parts = requestBody.raw.map((p) => new Uint8Array(p.bytes));
-    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-    let at = 0;
-    for (const p of parts) {
-      all.set(p, at);
-      at += p.length;
-    }
-    return { raw: all };
-  }
-  if (requestBody.formData) return { fields: requestBody.formData };
-  return null;
-}
-
-/** The fields again, in the encoding the form used. */
-function encodeForm(body, type) {
-  if (body.raw) return { data: toBase64(body.raw), type };
-  const pairs = Object.entries(body.fields).flatMap(([k, vs]) => vs.map((v) => [k, v]));
-  if (/^multipart\/form-data/i.test(type)) {
-    // The browser does not report a file field's contents; only text fields go again.
-    const boundary = "----KlippoForm" + Math.random().toString(16).slice(2);
-    const text = pairs.map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${k.replace(/"/g, "%22")}"\r\n\r\n${v}\r\n`).join("") + `--${boundary}--\r\n`;
-    return { data: toBase64(new TextEncoder().encode(text)), type: `multipart/form-data; boundary=${boundary}` };
-  }
-  return { data: toBase64(new TextEncoder().encode(new URLSearchParams(pairs).toString())), type: "application/x-www-form-urlencoded" };
-}
-
-const PAGE_REQUESTS = { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] };
-// Firefox can report a download (downloads.onCreated) before it has delivered
-// the request events of the same form. Listeners that hold the request
-// (Firefox only; Chromium has no blocking listeners in MV3, and holds the
-// download in onDeterminingFilename instead) see the form before its answer.
-const HOLD_REQUEST = api.downloads.onDeterminingFilename ? [] : ["blocking"];
-api.webRequest.onBeforeRequest.addListener(
-  (details) => {
-    if (details.method !== "POST" || torUploadRequest(details)) return;
-    const body = formBody(details.requestBody);
-    if (!body) return;
-    if (formBodies.size > 50) formBodies.delete(formBodies.keys().next().value); // a request that never sent its headers
-    formBodies.set(details.requestId, { url: details.url, body });
-  },
-  PAGE_REQUESTS,
-  ["requestBody", ...HOLD_REQUEST]
-);
-api.webRequest.onBeforeSendHeaders.addListener(
-  (details) => {
-    const pending = formBodies.get(details.requestId);
-    if (!pending) return;
-    formBodies.delete(details.requestId);
-    const header = (details.requestHeaders || []).find((h) => h.name.toLowerCase() === "content-type");
-    const now = Date.now();
-    for (const [url, post] of formPosts) if (now - post.time > FORM_KEEP_MS) formPosts.delete(url);
-    formPosts.set(pending.url, { ...encodeForm(pending.body, (header && header.value) || "application/x-www-form-urlencoded"), time: now });
-  },
-  PAGE_REQUESTS,
-  ["requestHeaders", ...HOLD_REQUEST]
-);
-
-// Browser-only transfers can outlive a Manifest V3 worker. Store just the
-// download ID and capture decision in session memory, never paths or URLs.
-const adopting = new Map();
-
-async function saveAdoptions() {
-  if (sessionStore) await sessionStore.set({ browserImports: Object.fromEntries(adopting) }).catch(() => {});
-}
-
-async function finishAdoption(id, state) {
-  await restored;
-  const intent = adopting.get(id);
-  if (!intent) return;
-  adopting.delete(id); // onChanged and the fast-completion check can race.
-  await saveAdoptions();
-  if (state !== "complete" || !(await isEnabled())) return;
-  const [item] = await api.downloads.search({ id });
-  if (!item || item.state !== "complete" || !item.filename || item.exists === false) return;
-  if (intent.start && intent.start !== item.startTime) return;
-  // Some browsers omit the original referrer on the completed item.
-  const source = torUploadSource(item) || (intent.torUpload ? "https://torupload.com/" : "");
-  const address = item.finalUrl || item.url || "";
-  if (!source && !/^(blob|data):/i.test(address)) return;
-  const filename = baseName(item.filename);
-  const mime = item.mime || "";
-  if (source && isSavedPage(item)) return;
-  // A data URL contains the whole file. Keep only its media type.
-  const shown = /^data:/i.test(address) ? address.split(",", 1)[0].slice(0, 80) : address;
-  try {
-    const resp = await sendToHost({
-      action: "adopt", path: item.filename, filename, mime, force: intent.force,
-      private: intent.private || !!item.incognito, url: source || shown, referer: source || item.referrer || "",
-    });
-    if (resp?.status === "ok") await api.downloads.erase({ id });
-  } catch {
-    // The browser still has its file if the native host is unavailable.
-  }
-}
-
-api.downloads.onChanged.addListener(({ id, state }) => {
-  if (state?.current === "complete" || state?.current === "interrupted") {
-    return finishAdoption(id, state.current).catch(() => {}); // unavailable host: keep the browser copy
-  }
-});
-api.downloads.onErased.addListener((id) => finishAdoption(id, "erased").catch(() => {}));
-
-/** Offers a new browser download to Klippo; true when Klippo took it (the browser's is cancelled). */
+/** True when the browser should cancel its original transfer. */
 async function offer(item) {
-  if (!(await isEnabled())) return false;
+  await restored;
+  function skip(reason) {
+    logCapture(reason, item.incognito);
+    return false;
+  }
+  if (!(await isEnabled())) return skip("off");
   const url = item.finalUrl || item.url;
-  if (!/^(https?|ftp|blob|data):/i.test(url)) return false; // local files stay local
-  const torUpload = !!torUploadSource(item);
-  if (torUpload && isSavedPage(item)) return false;
-  const browserSaves = /^(blob|data):/i.test(url) || torUpload;
-  if (item.state && item.state !== "in_progress" && !(browserSaves && item.state === "complete")) return false;
+  if (!/^(https?|ftp|blob|data):/i.test(url)) return false;
+  const mode = transferMode(item) || (await wantsBrowser(item.referrer, item.url, item.finalUrl) ? "chosen" : "");
+  if (isSavedPage(item)) return skip("page");
+  if (item.state && item.state !== "in_progress" && !(mode && item.state === "complete")) return false;
   await loadConfig(false);
   const keys = keyDecision(item, url);
-  if (keys === "prevent") return false; // the user held the "prevent" key: the browser keeps it
-  // Download panels: "Don't capture downloads from web-players automatically" leaves
-  // video and audio files to the browser; the panel still offers them.
-  const panel = hostConfig.panel;
-  if (panel && panel.no_auto_capture && keys !== "force" && /^(video|audio)\//i.test(item.mime || "")) return false;
-
-  if (browserSaves) {
-    await restored;
-    adopting.set(item.id, { torUpload, private: !!item.incognito, force: keys === "force", start: item.startTime || "" });
-    await saveAdoptions();
-    // Firefox may finish before the listener has read the capture settings.
-    const [now] = await api.downloads.search({ id: item.id });
-    if (now?.state === "complete" || now?.state === "interrupted") await finishAdoption(item.id, now.state);
-    return false; // keep the original browser transfer
+  if (keys === "prevent") return skip("prevented");
+  if (hostConfig.panel?.no_auto_capture && keys !== "force" && /^(video|audio)\//i.test(item.mime || "")) return skip("player");
+  if (mode) {
+    await trackBrowserDownload(item, mode, keys === "force");
+    return false;
   }
-
-  // A form's POST, unless a redirect turned it into a plain address.
-  const form = formPosts.get(item.url);
-  const post = form && sameUrl(url, item.url) ? form : null;
 
   let resp;
   try {
@@ -378,30 +263,29 @@ async function offer(item) {
       filename: baseName(item.filename),
       file_size: item.fileSize > 0 ? item.fileSize : null,
       mime: item.mime || "",
-      post_data: post ? post.data : null,
-      post_type: post ? post.type : null,
     });
   } catch (e) {
-    console.warn("Klippo native host is not available; the browser keeps the download.", e);
-    return false;
+    return skip("offline");
   }
 
   if (resp && resp.status === "ok") {
     try {
       await api.downloads.cancel(item.id);
     } catch (e) {}
-    // Without onDeterminingFilename (Firefox) a quick file can be complete
-    // already: Klippo downloads it, so the browser's copy goes.
+    // Firefox can finish a short download during handoff. A queue
+    // acknowledgement is not permission to discard that completed file.
     try {
       const [now] = await api.downloads.search({ id: item.id });
-      if (now && now.state === "complete" && now.exists !== false) await api.downloads.removeFile(item.id);
+      if (now?.state === "complete") {
+        logCapture("kept", item.incognito);
+        return true;
+      }
+      if (now && (!item.startTime || now.startTime === item.startTime)) await api.downloads.erase({ id: item.id });
     } catch (e) {}
-    try {
-      await api.downloads.erase({ id: item.id });
-    } catch (e) {}
+    logCapture("handed", item.incognito);
     return true;
   }
-  return false;
+  return skip(resp?.status === "ignored" ? "ignored" : "rejected");
 }
 
 if (api.downloads.onDeterminingFilename) {
@@ -446,9 +330,9 @@ const sessionStore = api.storage.session;
 let menuSignature = null;
 const restored = sessionStore
   ? sessionStore
-      .get([...Object.keys(savedLists), "menuSig", "browserImports"])
+      .get([...Object.keys(savedLists), "menuSig", "browserImports", "browserRecovery", "captureLog"])
       .then((saved) => {
-        for (const [id, intent] of Object.entries(saved.browserImports || {})) adopting.set(Number(id), intent);
+        restoreTransfers(saved);
         if (typeof saved.menuSig === "string") menuSignature = saved.menuSig;
         for (const [name, list] of Object.entries(savedLists)) {
           for (const [tabId, value] of Object.entries(saved[name] || {})) {
@@ -732,9 +616,9 @@ async function inspectPlaylist(tabId, key) {
         url, isDefault: attr(a, "DEFAULT") === "YES", lang: attr(a, "LANGUAGE"), name: attr(a, "NAME"),
       });
     }
-    if ([...audioByGroup.values()].some(group => group.length > 1)) await loadConfig(false);
+    if ([...audioByGroup.values()].some(group => group.length > 1)) await loadAudioPreferences(tabId);
     const selectedAudio = new Map();
-    for (const [group, tracks] of audioByGroup) selectedAudio.set(group, preferredAudio(tracks) || tracks[0]);
+    for (const [group, tracks] of audioByGroup) selectedAudio.set(group, preferredAudio(tracks, audioLanguages(tabId)) || tracks[0]);
     // The larger number in an audio playlist's name is usually its bitrate (AUDIO_128 > AUDIO_64).
     const audioScore = (url) => Math.max(0, ...(withoutQuery(url).split("/").pop().match(/\d+/g) || ["0"]).map(Number));
     const variants = [];
@@ -749,7 +633,8 @@ async function inspectPlaylist(tabId, key) {
       // Name by the short side, so a portrait 720x1280 video is "720p".
       const [w, h] = resolution.split("x").map(Number);
       const height = w && h ? Math.min(w, h) : 0;
-      const audio = selectedAudio.get(attr(attrs, "AUDIO"));
+      const audioGroup = attr(attrs, "AUDIO");
+      const audio = selectedAudio.get(audioGroup);
       // AAC joins into MP4 and TS alike; AC-3/E-AC-3 copies of a quality come second.
       const codecs = attr(attrs, "CODECS").toLowerCase();
       const aac = !/(^|,)\s*(ac-3|ec-3)/.test(codecs) || codecs.includes("mp4a");
@@ -760,13 +645,14 @@ async function inspectPlaylist(tabId, key) {
       if (known) {
         // The same quality listed for another audio group: keep the better audio.
         if (audio && rank(audio, aac) > rank(known.audioUrl, known.aac)) {
-          Object.assign(known, { audioUrl: audio.url, aac, bandwidth, averageBandwidth });
+          Object.assign(known, { audioUrl: audio.url, audioGroup, aac, bandwidth, averageBandwidth });
         }
         continue;
       }
       const hasAudioCodec = /mp4a|ac-3|ec-3|opus|vorbis|flac|alac/.test(codecs);
       const variant = {
         key: vkey,
+        withAudio: hasAudioCodec,
         noAudio: !audio && codecs !== "" && !hasAudioCodec,
         bandwidth,
         averageBandwidth,
@@ -774,6 +660,7 @@ async function inspectPlaylist(tabId, key) {
         codec: codecName(attr(attrs, "CODECS")),
         resolution,
         audioUrl: audio ? audio.url : "",
+        audioGroup,
         aac,
       };
       seen.set(vkey, variant);
@@ -781,7 +668,12 @@ async function inspectPlaylist(tabId, key) {
     }
     const list = media.get(tabId) || [];
     const master = list.find((m) => m.key === key);
-    if (master) master.hidden = true; // the qualities below replace it
+    if (master) {
+      master.hidden = true; // the qualities below replace it
+      // Keep alternatives once per master so a preset change applies to
+      // the very next click, even if the manifest cannot be fetched again.
+      master.audioGroups = Object.fromEntries([...audioByGroup].filter(([, tracks]) => tracks.length > 1));
+    }
     for (const m of list) markAudio(tabId, m);
     // Preloaded media playlists can finish inspection before their master.
     const loaded = list.find(m => seen.has(m.key) && !m.audioOnly && m.duration && !m.live);
@@ -804,6 +696,8 @@ async function inspectPlaylist(tabId, key) {
         duration: existing?.live || broadcasting ? null : existing?.duration || loaded?.duration,
         fmp4: existing?.fmp4 ?? loaded?.fmp4,
         audioUrl: v.audioUrl,
+        audioGroup: v.audioGroup,
+        withAudio: v.withAudio,
         noAudio: v.noAudio,
         parent: key,
         referer: master ? master.referer : "",
@@ -903,8 +797,8 @@ function languageScore(lang, wanted, name = "") {
   return nameMatch;
 }
 
-function preferredAudio(tracks) {
-  for (const wanted of hostConfig.audioLanguages || []) {
+function preferredAudio(tracks, languages = hostConfig.audioLanguages || []) {
+  for (const wanted of languages) {
     let best, score = 0;
     for (const track of tracks) {
       const fit = languageScore(track.lang, wanted, track.name);
@@ -920,10 +814,10 @@ function preferredAudio(tracks) {
 
 // Same order as Mpd::choose: language preference, otherwise the main role,
 // then a supported codec and the best bitrate within that group.
-function chooseDashAudio(audios) {
+function chooseDashAudio(audios, languages = hostConfig.audioLanguages || []) {
   const good = r => r.codecs.startsWith("mp4a") || r.codecs.startsWith("opus");
   const best = list => list.sort((a, b) => good(b) - good(a) || b.bandwidth - a.bandwidth)[0];
-  for (const wanted of hostConfig.audioLanguages || []) {
+  for (const wanted of languages) {
     const [lang, role] = wanted.toLowerCase().split(":");
     const ranked = audios.filter(r => role === undefined || r.role === role)
       .map(r => ({ audio: r, score: languageScore(r.lang || "und", lang) }));
@@ -972,41 +866,54 @@ async function inspectManifest(tabId, key) {
       });
     }
   }
-  // MP4 first; a WebM-only manifest gives WebM video with WebM (Opus) audio, as Klippo joins it.
-  const mp4 = (r) => !r.mime || r.mime.endsWith("/mp4");
-  const webm = (r) => r.mime.endsWith("/webm");
-  const isVideo = (r) => r.mime.startsWith("video/") || r.height > 0;
-  const family = reps.some((r) => isVideo(r) && mp4(r)) ? mp4 : webm;
-  const videos = reps.filter((r) => isVideo(r) && family(r));
-  const audios = reps.filter((r) => r.mime.startsWith("audio/") && family(r));
-  if (audios.length > 1) await loadConfig(false);
-  const audio = chooseDashAudio(audios);
-  const best = new Map();
-  for (const v of videos) {
-    if (!best.has(v.height) || best.get(v.height).bandwidth < v.bandwidth) best.set(v.height, v);
-  }
   const list = media.get(tabId) || [];
-  const manifest = list.find((m) => m.key === key);
-  if (manifest && best.size) manifest.hidden = true; // the heights below replace it
-  for (const v of [...best.values()].sort((a, b) => b.height - a.height)) {
-    const short = v.width && v.height ? Math.min(v.width, v.height) : v.height;
-    const url = `${key}#height=${v.height}`;
-    await addMedia(tabId, {
-      key: url,
-      url,
-      kind: "dash",
-      mime: "application/dash+xml",
-      quality: short ? `${short}p` : "",
-      codec: codecName(v.codecs),
-      bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
-      duration: duration || null,
-      withAudio: !!audio,
-      encrypted: drm,
-      parent: key,
-      referer: manifest ? manifest.referer : "",
-      name: manifest ? manifest.name : "",
-      time: Date.now(),
-    });
+  const manifest = list.find(m => m.key === key);
+  const isVideo = r => r.mime.startsWith("video/") || r.height > 0;
+  const isMp4 = r => !r.mime || r.mime.endsWith("/mp4");
+  const isWebm = r => r.mime.endsWith("/webm");
+  const hasMp4 = reps.some(r => isVideo(r) && isMp4(r));
+  const hasMp4Audio = reps.some(r => r.mime === "audio/mp4");
+  if (hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
+  const audioGroups = {};
+  for (const container of ["mp4", "webm"]) {
+    const family = container === "webm" ? isWebm : isMp4;
+    const videos = reps.filter(r => isVideo(r) && family(r));
+    if (!videos.length) continue;
+    const audios = reps.filter(r => r.mime.startsWith("audio/") && family(r));
+    // Older hosts do not recognize the container selection. A WebM
+    // alternative must also preserve sound when the MP4 offers audio.
+    if (container === "webm" && hasMp4 && (!hostConfig.build || (hasMp4Audio && !audios.length))) continue;
+    if (audios.length > 1) {
+      await loadAudioPreferences(tabId);
+      audioGroups[container] = audios;
+    }
+    const audio = chooseDashAudio(audios, audioLanguages(tabId));
+    const best = new Map();
+    for (const v of videos) {
+      if (!best.has(v.height) || best.get(v.height).bandwidth < v.bandwidth) best.set(v.height, v);
+    }
+    if (manifest) {
+      manifest.hidden = true;
+      manifest.dashAudio = audioGroups;
+    }
+    for (const v of [...best.values()].sort((a, b) => b.height - a.height)) {
+      const short = v.width && v.height ? Math.min(v.width, v.height) : v.height;
+      const url = key + "#height=" + v.height + (container === "webm" ? "&format=webm" : "");
+      await addMedia(tabId, {
+        key: url, url, kind: "dash", mime: "application/dash+xml", container,
+        quality: short ? short + "p" : "",
+        codec: codecName(v.codecs),
+        videoBandwidth: v.bandwidth,
+        bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
+        duration: duration || null,
+        withAudio: !!audio,
+        encrypted: drm,
+        parent: key,
+        referer: manifest?.referer || "",
+        name: manifest?.name || "",
+        time: Date.now(),
+      });
+    }
   }
 }
 
@@ -1179,7 +1086,7 @@ function formatDuration(s) {
 
 function formatName(item) {
   if (item.kind === "hls") return "HLS";
-  if (item.kind === "dash") return "DASH";
+  if (item.kind === "dash") return item.container === "webm" ? "DASH · WebM" : item.container === "mp4" ? "DASH · MP4" : "DASH";
   const ext = MEDIA_EXTS[extOf(item.url)] ? extOf(item.url) : MIME_EXTS[item.mime] || item.mime.split("/")[1] || "";
   return ext.toUpperCase();
 }
@@ -1231,7 +1138,10 @@ function bitrateSize(rate, seconds) {
 // Use the same tracks and byte count for the panel, popup and native request.
 // A stream may be remuxed, so even a complete sum of its input bytes is an estimate.
 function mediaSize(item, tabId) {
-  const audioUrl = item.audioUrl || pairedAudio(tabId, item)?.url || "";
+  const parent = item.parent && media.get(tabId)?.find(m => m.key === item.parent);
+  const choices = parent?.audioGroups?.[item.audioGroup];
+  const preferred = Array.isArray(choices) && (preferredAudio(choices, audioLanguages(tabId)) || choices[0]);
+  const audioUrl = preferred?.url || item.audioUrl || pairedAudio(tabId, item)?.url || "";
   if (item.live) return { bytes: null, estimated: true, audioUrl };
   const audio = audioUrl && (media.get(tabId) || []).find(m => m.url === audioUrl);
   let bytes;
@@ -1242,6 +1152,9 @@ function mediaSize(item, tabId) {
     // BANDWIDTH is the peak. AVERAGE-BANDWIDTH already covers the audio group.
     const ranges = audioUrl ? combinedSize(item.rangeBytes, audio?.rangeBytes) : item.rangeBytes;
     bytes = ranges || bitrateSize(item.averageBandwidth, item.duration);
+  } else if (parent?.dashAudio?.[item.container]?.length) {
+    const track = chooseDashAudio(parent.dashAudio[item.container], audioLanguages(tabId));
+    bytes = bitrateSize(combinedSize(item.videoBandwidth, track?.bandwidth), item.duration);
   } else {
     bytes = bitrateSize(item.bandwidth, item.duration);
   }
@@ -1274,10 +1187,57 @@ function describe(item, tabId) {
   };
 }
 
-// Preserve the order of distinct videos. The user's preference only orders
-// representations of the same video, and every quality stays selectable.
-function preferredFirst(items, preference = hostConfig.quality) {
-  if (items.length < 2 || !preference || preference === "Best") return items;
+// Share desktop presets across a host and its www alternate.
+function presetHost(address) {
+  const url = webAddress(address);
+  if (!url || url.username || url.password) return "";
+  return url.hostname.replace(/^www\./, "").replace(/\.$/, "");
+}
+
+function sitePreset(tabId) {
+  return hostConfig.sites?.get(presetHost(tabUrls.get(tabId)));
+}
+
+function audioLanguages(tabId) {
+  const languages = sitePreset(tabId)?.languages?.toLowerCase().split(/[\s,;]+/).filter(Boolean);
+  return languages?.length ? languages : hostConfig.audioLanguages || [];
+}
+
+// A restarted worker may see a manifest before the first tab update.
+async function loadAudioPreferences(tabId) {
+  await loadConfig(false);
+  if (hostConfig.sites?.size && !tabUrls.has(tabId)) await tabPreferences(tabId, {});
+}
+
+async function tabPreferences(tabId, sender) {
+  if (!Number.isInteger(tabId) || (sender.tab && sender.tab.id !== tabId)) return null;
+  const tab = sender.tab || await api.tabs.get(tabId).catch(() => null);
+  if (!tab?.url) return null;
+  tabUrls.set(tabId, tab.url.split("#")[0]);
+  const host = presetHost(tab.url);
+  // Only extension UI can display or edit the preferences for this host.
+  if (sender.tab || !host || tab.incognito || !hostConfig.build) return null;
+  return { host, preset: sitePreset(tabId) || null, quality: hostConfig.quality };
+}
+
+async function savePreset(msg, sender) {
+  if (sender.tab || !Number.isInteger(msg.tabId)) return { ok: false };
+  const current = await tabPreferences(msg.tabId, sender);
+  if (!current || current.host !== msg.host) return { ok: false, error: "The active page changed. Reopen the popup." };
+  const preset = msg.preset;
+  const reply = await sendToHost({ action: "site-preset", site_edit: { host: current.host, preset } });
+  if (reply?.status !== "ok") return { ok: false, error: reply?.message || "Check the desktop connection." };
+  if (preset) hostConfig.sites.set(current.host, preset);
+  else hostConfig.sites.delete(current.host);
+  for (const [id, address] of tabUrls) {
+    if (presetHost(address) === current.host) changed(id);
+  }
+  return { ok: true, items: visibleItems(msg.tabId) };
+}
+
+// Sort qualities of one video only. Every quality stays selectable.
+function preferredFirst(items, preference = hostConfig.quality, format = "Any") {
+  if (items.length < 2 || !preference || (preference === "Best" && format === "Any")) return items;
   const cap = { UltraHd: 2160, FullHd: 1080, Hd: 720 }[preference] || Infinity;
   function score(item) {
     if (item.disabled) return -1;
@@ -1286,14 +1246,19 @@ function preferredFirst(items, preference = hostConfig.quality) {
     if (!height) return 1;
     return height <= cap ? 1e6 + height : 1e5 - height;
   }
-  return [...items].sort((a,b) => score(b) - score(a));
+  function matchingType(item) {
+    const type = item.container || item.type || panelType(item);
+    return Number(format === "Webm" ? type === "webm" : format === "Mp4" && ["mp4", "m4v", "m4a"].includes(type));
+  }
+  return [...items].sort((a, b) => score(b) - score(a) || matchingType(b) - matchingType(a));
 }
 
 function visibleItems(tabId) {
   // The newest video first; the qualities of one video best first.
+  const preset = sitePreset(tabId);
   let first = [];
   // klippo:youtube-start
-  first = preferredFirst(youtubeItems(tabId)); // YouTube qualities come before the other videos
+  first = preferredFirst(youtubeItems(tabId), preset?.quality, preset?.format); // YouTube qualities come before the other videos
   // klippo:youtube-end
   const groups = new Map();
   // Files that are parts of an HLS stream are offered through the stream.
@@ -1308,8 +1273,13 @@ function visibleItems(tabId) {
     .flatMap((g) => {
       const audio = g.filter((m) => m.audioOnly).sort((a, b) => (b.audioRank || 0) - (a.audioRank || 0));
       const videos = g.filter((m) => !m.audioOnly).sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
-      // A video's audio renditions differ only in bitrate: offer the best one.
-      return preferredFirst(videos.concat(videos.length ? audio.slice(0, 1) : audio));
+      // Prefer the selected language for audio-only downloads as well.
+      if (videos.length && audio.length > 1) {
+        const { audioUrl } = mediaSize(videos[0], tabId);
+        const selected = audio.findIndex(a => a.url === audioUrl);
+        if (selected > 0) audio.unshift(...audio.splice(selected, 1));
+      }
+      return preferredFirst(videos.concat(videos.length ? audio.slice(0, 1) : audio), preset?.quality, preset?.format);
     })
     .map((m) => describe(m, tabId));
   return first.concat(found);
@@ -1339,9 +1309,11 @@ function changed(tabId) {
 
 function clearTab(tabId) {
   inspected.delete(tabId); // a new page reads its playlists again
+  let hadVideo = false;
   // klippo:youtube-start
   const yt = youtube.get(tabId);
   if (yt) {
+    hadVideo = true;
     // content.js sends the new video's stream list after the page changes.
     yt.info = null;
     yt.templates = yt.templates.filter((t) => Date.now() - t.time < KEEP_ON_NAVIGATION_MS);
@@ -1353,7 +1325,7 @@ function clearTab(tabId) {
     if (keep.length) media.set(tabId, keep);
     else media.delete(tabId);
   }
-  if (yt || list) changed(tabId);
+  if (hadVideo || list) changed(tabId);
 }
 
 // A file that a page fetches itself (fetch / XMLHttpRequest) and then saves
@@ -1392,7 +1364,8 @@ async function maybeCaptureAttachment(details) {
   const header = (name) => headers.find((h) => h.name.toLowerCase() === name);
   const cd = header("content-disposition");
   if (!cd || !/attachment/i.test(cd.value || "")) return; // only an explicit "save me" response
-  if (torUploadRequest(details)) return; // avoid competing with the browser's one-time transfer
+  if (torUploadRequest(details) || temporaryLink(details.url) || formMatch(details.url)) return; // let the browser finish
+  if (await wantsBrowser(details.documentUrl, details.initiator, details.originUrl, details.url)) return;
   const ct = header("content-type");
   const mime = ct ? (ct.value || "").split(";")[0].trim().toLowerCase() : "";
   // Web apps (Google's search suggestions, many JSON APIs) answer an XHR with
@@ -1467,14 +1440,14 @@ api.tabs.onRemoved.addListener((tabId) => {
   });
 });
 
-/** Base64 of an ArrayBuffer or a byte array (form and stream request bodies). */
-function toBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let text = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(text);
-}
-
+/** Base64 of an ArrayBuffer or a byte array (stream request bodies). */
+function toBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
 // klippo:youtube-start
 // extension/package.ps1 leaves the YouTube parts (between the marker lines)
 // out of the Chrome Web Store package: the store does not allow YouTube
@@ -1587,23 +1560,23 @@ function codecOf(mime) {
   return m ? m[1] : "";
 }
 
-function youtubeLanguage(formats, anyTrack) {
+function youtubeLanguage(formats, anyTrack, languages = hostConfig.audioLanguages) {
   if (anyTrack) return formats;
-  if (hostConfig.audioLanguages?.length) {
+  if (languages?.length) {
     const tracks = new Map();
     for (const f of formats) {
       const id = f.audioTrackId;
       if (id && !tracks.has(id)) tracks.set(id, { id, lang: id.split(".")[0], name: f.audioTrackName, isDefault: f.audioDefault });
     }
-    const chosen = preferredAudio([...tracks.values()]);
+    const chosen = preferredAudio([...tracks.values()], languages);
     if (chosen) return formats.filter(f => f.audioTrackId === chosen.id);
   }
   return formats.filter(f => f.audioDefault);
 }
 
 /** AAC audio (itag 140 when YouTube has it); `anyTrack` also takes dubbed audio. */
-function pickAudio(formats, anyTrack = false) {
-  const m4a = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && !SURROUND_AUDIO.has(f.itag)), anyTrack);
+function pickAudio(formats, anyTrack = false, languages) {
+  const m4a = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && !SURROUND_AUDIO.has(f.itag)), anyTrack, languages);
   return (
     m4a.find((f) => f.itag === 140 && !f.xtags) ||
     m4a.find((f) => f.itag === 140) ||
@@ -1613,24 +1586,24 @@ function pickAudio(formats, anyTrack = false) {
 }
 
 /** Opus audio for WebM video (itag 251 when YouTube has it). */
-function pickOpus(formats, anyTrack = false) {
-  const opus = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && !SURROUND_AUDIO.has(f.itag)), anyTrack);
+function pickOpus(formats, anyTrack = false, languages) {
+  const opus = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && !SURROUND_AUDIO.has(f.itag)), anyTrack, languages);
   return opus.find((f) => f.itag === 251 && !f.xtags) || opus.find((f) => f.itag === 251) || opus.sort((a, b) => b.bitrate - a.bitrate)[0] || null;
 }
 
 const isWebm = (f) => !!f && f.mime.startsWith("video/webm");
 
 /** The audio that joins `video`: AAC in MP4, Opus with WebM video. */
-function audioFor(formats, video) {
-  return isWebm(video) ? pickOpus(formats) : pickAudio(formats);
+function audioFor(formats, video, languages) {
+  return isWebm(video) ? pickOpus(formats, false, languages) : pickAudio(formats, false, languages);
 }
 
-/** One video stream per quality: H.264 (MP4) when there is one, else AV1 (MP4), else VP9 (WebM). */
-function pickVideos(formats, opus = pickOpus(formats)) {
+/** Prefer compatible WebM on request. Otherwise try H.264, AV1, then VP9. */
+function pickVideos(formats, opus = pickOpus(formats), format = "Any") {
   const rank = (f) => {
     const codec = codecOf(f.mime);
     if (f.mime.startsWith("video/mp4")) return { avc1: 3, av01: 2 }[codec] || 0;
-    return isWebm(f) && (codec === "vp09" || codec === "vp9") && opus ? 1 : 0;
+    return isWebm(f) && (codec === "vp09" || codec === "vp9") && opus ? (format === "Webm" ? 4 : 1) : 0;
   };
   const byQuality = new Map();
   for (const f of formats) {
@@ -1678,13 +1651,14 @@ function youtubeItems(tabId) {
       text: "Live · HLS unavailable", note: "This broadcast has no supported HLS recording playlist.",
     }];
   }
-  const audio = pickAudio(info.formats);
+  const languages = audioLanguages(tabId);
+  const audio = pickAudio(info.formats, false, languages);
   if (!audio) return [];
   const chapterLabel = info.chapters?.length ? " · " + info.chapters.length + " chapters" : "";
   const note = latestTemplate(yt) ? "" : "Play the video for a moment, then choose again";
   const url = `https://www.youtube.com/watch?v=${info.videoId}`;
-  const opus = pickOpus(info.formats);
-  const items = pickVideos(info.formats, opus).map((v) => {
+  const opus = pickOpus(info.formats, false, languages);
+  const items = pickVideos(info.formats, opus, sitePreset(tabId)?.format).map((v) => {
     const size = youtubeSize(info, v, isWebm(v) ? opus : audio);
     return {
       key: `yt:${info.videoId}:${v.itag}`,
@@ -1753,8 +1727,9 @@ async function downloadYoutube(tabId, key) {
   if (yt.info.drm) return { ok: false, error: "This video is DRM-protected. Klippo cannot download it." };
   const tpl = latestTemplate(yt);
   if (!tpl) return { ok: false, error: "Play the video for a moment, then choose again." };
-  const video = which === "audio" ? null : pickVideos(yt.info.formats).find((v) => String(v.itag) === which);
-  const audio = audioFor(yt.info.formats, video);
+  const languages = audioLanguages(tabId);
+  const video = which === "audio" ? null : pickVideos(yt.info.formats, pickOpus(yt.info.formats, false, languages), sitePreset(tabId)?.format).find((v) => String(v.itag) === which);
+  const audio = audioFor(yt.info.formats, video, languages);
   if (!audio || (which !== "audio" && !video)) return { ok: false, error: "YouTube no longer lists this quality." };
 
   const url = `https://www.youtube.com/watch?v=${videoId}`;
@@ -1851,7 +1826,7 @@ function mediaFileName(item, title) {
   const siblings = (media.get(item.tabId) || []).filter((m) => m.parent && m.parent === item.parent);
   if (item.quality && siblings.length > 1) base += ` (${item.quality})`;
   if (item.kind === "hls") return item.fmp4 ? `${base}.mp4` : base; // Klippo picks .mp4 or .ts by content
-  if (item.kind === "dash") return `${base}.mp4`;
+  if (item.kind === "dash") return base + (item.container === "webm" ? ".webm" : ".mp4");
   const ext = MEDIA_EXTS[extOf(item.url)] ? extOf(item.url) : MIME_EXTS[item.mime] || "mp4";
   return `${base}.${ext}`;
 }
@@ -1862,8 +1837,24 @@ const REPEAT_MS = 4000;
 
 async function downloadMedia(tabId, key, frameUrl, poster) {
   const id = `${tabId}|${key}`;
-  if (Date.now() - (recentSends.get(id) || 0) < REPEAT_MS) return { ok: true };
-  recentSends.set(id, Date.now());
+  const now = Date.now();
+  for (const [name, sent] of recentSends) {
+    if (sent.until <= now) recentSends.delete(name);
+  }
+  if (recentSends.has(id)) return recentSends.get(id).job;
+  const job = sendMedia(tabId, key, frameUrl, poster);
+  const pending = { job, until: Infinity };
+  recentSends.set(id, pending);
+  try {
+    const result = await job;
+    if (result?.ok) pending.until = Date.now() + REPEAT_MS;
+    return result;
+  } finally {
+    if (pending.until === Infinity) recentSends.delete(id); // Retry a failed send immediately.
+  }
+}
+
+async function sendMedia(tabId, key, frameUrl, poster) {
   // klippo:youtube-start
   if (typeof key === "string" && key.startsWith("yt:")) return downloadYoutube(tabId, key);
   // klippo:youtube-end
@@ -1898,6 +1889,7 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
         duration: item.live ? 0 : Math.max(0, Math.round(item.duration || 0)),
         estimate: bytes,
         audio_only: !!item.audioOnly || isAudioFile(item),
+        expects_audio: audioUrl || item.withAudio || item.hasAudio ? true : item.noAudio || item.hasAudio === false ? false : null,
       },
       file_size: estimated ? null : bytes,
       mime: item.mime || "",
@@ -1920,10 +1912,14 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
 async function handleMessage(msg, sender) {
   const tabId = msg.tabId ?? (sender.tab && sender.tab.id);
   switch (msg.type) {
-    case "get-media":
+    case "get-media": {
       await restored;
-      if (configLoading) await configLoading;
-      return { items: visibleItems(tabId) };
+      await loadConfig(!sender.tab);
+      const site = await tabPreferences(tabId, sender);
+      return { items: visibleItems(tabId), ...(site ? { site } : {}) };
+    }
+    case "save-preset":
+      return savePreset(msg, sender);
     case "get-panel-config":
       await loadConfig(false);
       return { panel: hostConfig.panel, magnet: hostConfig.magnet };
@@ -1956,6 +1952,7 @@ async function handleMessage(msg, sender) {
       const info = msg.info;
       if (!sender.tab || !info || typeof info.videoId !== "string" || !Array.isArray(info.formats)) return { ok: false };
       await restored;
+      if (sender.tab.url) tabUrls.set(tabId, sender.tab.url.split("#")[0]);
       if (info.formats.some(f => f.audioTrackId)) await loadConfig(false);
       const yt = ytState(sender.tab.id);
       const changedVideo = !yt.info || yt.info.videoId !== info.videoId;
@@ -2003,15 +2000,22 @@ async function handleMessage(msg, sender) {
         return downloadMedia(tabId, mediaKey(msg.url), msg.frameUrl);
       }
       return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster);
+    case "capture-diagnostics":
+      if (sender.tab) return { ok: false };
+      await restored;
+      return diagnostics();
+    case "recover-download":
+      if (sender.tab) return { ok: false };
+      return recoverDownload(msg.id);
     case "status": {
       let host;
       try {
         const resp = await sendToHost({ action: "ping" });
-        host = { ok: resp && resp.status === "ok", message: resp ? resp.message : "" };
+        host = { ok: resp?.status === "ok", message: resp?.message || "", build: resp?.extension_build || 0 };
       } catch (e) {
         host = { ok: false, message: String((e && e.message) || e) };
       }
-      return { enabled: await isEnabled(), host };
+      return { enabled: await isEnabled(), host, build: EXTENSION_BUILD };
     }
     case "set-enabled":
       await api.storage.local.set({ enabled: !!msg.enabled });
@@ -2166,7 +2170,8 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.linkUrl || info.srcUrl;
   if (!url || !/^(https?:|magnet:\?)/i.test(url)) return;
   const site = torUploadUrl(url);
-  if (site && /^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname)) {
+  if ((site && /^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname)) ||
+      (/^https?:/i.test(url) && (temporaryLink(url) || await wantsBrowser(url, info.pageUrl)))) {
     // The user must complete the host's own download steps in this window.
     await api.tabs.create({ url, windowId: tab?.windowId });
     return;

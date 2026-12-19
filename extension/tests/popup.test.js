@@ -6,7 +6,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { EXTENSION } = require("./harness");
 
-const script = fs.readFileSync(path.join(EXTENSION, "chromium", "popup.js"), "utf8");
+const directory = process.env.KLIPPO_BACKGROUND ? path.dirname(process.env.KLIPPO_BACKGROUND) : path.join(EXTENSION, "chromium");
+const script = fs.readFileSync(path.join(directory, "popup.js"), "utf8");
 const movie = { key: "hd", text: "1080p · MP4", url: "https://media.example.org/movie.mp4?token=private" };
 const sound = { key: "audio", text: "Audio only · M4A", url: "https://media.example.org/audio.m4a" };
 
@@ -18,6 +19,8 @@ function element() {
     classList: { toggle() {} },
     addEventListener(type, handler) { this[type] = handler; },
     setAttribute(key, value) { this[key] = value; },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
     querySelector(selector) {
       if (!parts.has(selector)) parts.set(selector, element());
       return parts.get(selector);
@@ -30,20 +33,22 @@ function element() {
   };
 }
 
-async function popup({ url, visible = false, items = [], send = () => ({ ok: true }), save = async () => {} } = {}) {
+async function popup({ url, incognito = false, site, visible = false, items = [], send = () => ({ ok: true }), save = async () => {}, activity = { recent: [] }, build = 2, bundled = 2 } = {}) {
   const doc = element();
   doc.getElementById = doc.querySelector;
+  doc.createElement = element;
   const el = (id) => doc.getElementById(id);
   el("stream").content = { firstElementChild: { cloneNode: element } };
   let listener;
   const browser = {
-    tabs: { query: async () => [{ id: 42, url }] },
+    tabs: { query: async () => [{ id: 42, url, incognito }] },
     storage: { local: { get: async () => ({ showMedia: visible }), set: save } },
     runtime: {
       onMessage: { addListener: (handler) => { listener = handler; } },
       async sendMessage(msg) {
-        if (msg.type === "get-media") return { items };
-        if (msg.type === "status") return { enabled: true, host: { ok: true } };
+        if (msg.type === "get-media") return { items, site };
+        if (msg.type === "status") return { enabled: true, build, host: { ok: true, build: bundled } };
+        if (msg.type === "capture-diagnostics") return activity;
         return send(msg);
       },
     },
@@ -61,6 +66,27 @@ test("TorUpload explains the browser transfer without showing the file address",
     const other = await popup({ url });
     assert.equal(other.el("captureHint").textContent, undefined);
   }
+});
+
+test("the popup identifies an older build in either direction and retries the selected import", async () => {
+  const activity = { recent: [{ time: Date.now(), text: "The browser kept this file." }], actions: [{ id: 5, kind: "import", filename: "movie.zip" }] };
+  const seen = [];
+  const { el } = await popup({ build: 1, activity, send: msg => {
+    seen.push([msg.type, msg.id]);
+    activity.actions.length = 0;
+    return { ok: true };
+  }});
+  assert.equal(el("update").hidden, false);
+  assert.match(el("update").textContent, /newer extension/);
+  assert.equal(el("latest").textContent, activity.recent[0].text);
+  assert.equal(el("activity").open, true);
+  const button = el("recover").children[0].children[1];
+  assert.equal(button.textContent, "Retry import");
+  await button.click();
+  assert.deepEqual(seen, [["recover-download", 5]]);
+  assert.equal(el("recover").children.length, 0);
+  assert.match((await popup({ bundled: 0 })).el("update").textContent, /Update Klippo/);
+  assert.equal((await popup()).el("update").hidden, true);
 });
 
 test("the media list starts hidden, follows the current tab and never renders signed links as labels", async () => {
@@ -123,4 +149,54 @@ test("failed switch changes restore the saved setting", async () => {
     assert.equal(el("error").hidden, false);
   }
   assert.equal(el("media").hidden, true);
+});
+
+test("the browser preference stores only the active hostname and is unavailable on private tabs", async () => {
+  const url = "https://www.media.example.org/films?temporary=123#chapter";
+  const saved = [];
+  const { el } = await popup({ url, save: v => saved.push(...v.browserSites) });
+  el("browserMode").checked = true;
+  await el("browserMode").change();
+  assert.deepEqual(saved, ["www.media.example.org"]);
+  assert.notEqual((await popup({ url, incognito: true })).el("browserSiteRow").hidden, false);
+});
+
+test("saving and resetting a site preset updates the one-click choice while the media list is hidden", async () => {
+  const site = { host: "media.example.org", quality: "FullHd", preset: null };
+  const received = [];
+  const { el, update, window } = await popup({ site, items: [movie, sound], send(msg) {
+    received.push(JSON.parse(JSON.stringify(msg)));
+    return { ok: true, items: [sound, movie] };
+  } });
+  assert.equal(el("quality").value, "FullHd");
+  assert.equal(el("quick").hidden, true);
+  el("quality").value = "Audio";
+  el("container").value = "Mp4";
+  el("languages").value = " ta, en ";
+  await el("savePreset").click();
+  assert.deepEqual(received[0], { type: "save-preset", tabId: 42, host: site.host, preset: { quality: "Audio", format: "Mp4", languages: "ta, en" } });
+  assert.equal(el("quick").hidden, false);
+  assert.match(el("quickLabel").textContent, /Audio only/);
+  update([movie]);
+  assert.equal(el("quick").hidden, true);
+  update([{ ...sound, disabled: true }]);
+  assert.equal(el("quick").hidden, true);
+  update([sound, movie]);
+  await el("quick").click();
+  assert.deepEqual(received[1], { type: "download-media", tabId: 42, key: "audio" });
+  assert.equal(window.closed, true);
+  await el("resetPreset").click();
+  assert.equal(received[2].preset, null);
+  assert.equal(el("resetPreset").disabled, true);
+  assert.equal(el("quick").hidden, true);
+});
+
+test("a failed preset write leaves the previous choice active", async () => {
+  const site = { host: "media.example.org", preset: { quality: "Hd", format: "Webm", languages: "ta" } };
+  const { el } = await popup({ site, items: [movie], send: () => ({ ok: false, error: "Settings are open" }) });
+  assert.equal(el("languages").value, "ta");
+  await el("resetPreset").click();
+  assert.equal(el("error").textContent, "Settings are open");
+  assert.equal(el("resetPreset").disabled, false);
+  assert.equal(el("quick").hidden, false);
 });

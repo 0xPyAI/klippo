@@ -363,6 +363,10 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
             },
         }
     }
+    // The fragment describes a local selection. It never changes the HTTP request.
+    if base.fragment().is_some_and(|s| s.split('&').any(|pair| pair == "format=webm")) {
+        mpd.select_webm();
+    }
     Ok(mpd)
 }
 
@@ -401,6 +405,20 @@ fn fill(template: &str, rep: &Representation, number: u64, time: u64) -> String 
 }
 
 impl Mpd {
+    /// Switch a mixed manifest to its WebM alternatives. Do not turn a video
+    /// with sound into a silent file when only MP4 audio is available.
+    pub(crate) fn select_webm(&mut self) -> bool {
+        let reps = &self.representations;
+        if !reps.iter().any(|r| r.is_video() && r.is_mp4())
+            || !reps.iter().any(|r| r.is_video() && r.is_webm())
+            || (reps.iter().any(|r| r.is_audio() && r.is_mp4()) && !reps.iter().any(|r| r.is_audio() && r.is_webm()))
+        {
+            return false;
+        }
+        self.representations.retain(|r| !r.is_video() || r.is_webm());
+        true
+    }
+
     /// Segment addresses of one representation.
     pub fn playlist(&self, rep: &Representation) -> Result<MediaPlaylist, BoxError> {
         let base = Url::parse(&rep.base)?;

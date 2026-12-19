@@ -12,6 +12,7 @@ use crate::core::{
     video::{
         self,
         discover::{self, Variant, Video},
+        presets::{self, Container, SitePreset},
         Quality,
     },
 };
@@ -33,8 +34,8 @@ struct Row {
 }
 
 impl Row {
-    fn new(video: Video, quality: Quality) -> Self {
-        let choice = video.preferred(quality);
+    fn new(video: Video, preset: &SitePreset) -> Self {
+        let choice = preset.choice(&video);
         Self { video, choice, selected: true, error: None }
     }
     fn message(&self, private: bool) -> Option<IpcMessage> {
@@ -66,7 +67,7 @@ enum Search {
 
 pub struct Inspector {
     url: String,
-    quality: Quality,
+    preset: SitePreset,
     rows: Vec<Row>,
     error: Option<String>,
     work: Option<Job<Search>>,
@@ -126,7 +127,7 @@ pub fn open(app: &mut KlippoApp, ctx: &Context, automatic: bool) {
     }
     let mut picker = Inspector {
         url: app.add.url.trim().to_string(),
-        quality: app.settings.video.quality,
+        preset: app.settings.video.for_page(&app.add.url),
         rows: vec![],
         work: None,
         resolving: 0,
@@ -149,8 +150,7 @@ impl Inspector {
         self.rows.clear();
         let url = self.url.trim().to_string();
         let opts = app.page_request_options(&url);
-        let mut prefs = app.settings.inspection_preferences();
-        prefs.quality = self.quality;
+        let prefs = app.settings.inspection_preferences(&self.preset);
         self.work =
             Some(Job::start(ctx, "inspect", move |_| async move { discover::inspect(&url, &opts, &prefs, true).await.map(Search::Page) }));
     }
@@ -168,8 +168,7 @@ impl Inspector {
             .collect();
         self.resolving = items.len();
         self.error = None;
-        let mut prefs = app.settings.inspection_preferences();
-        prefs.quality = self.quality;
+        let prefs = app.settings.inspection_preferences(&self.preset);
         self.work = Some(Job::start(ctx, "playlist", move |count| async move {
             let results = stream::iter(items)
                 .map(|(i, options, page)| {
@@ -205,7 +204,7 @@ impl Inspector {
             Ok(Search::Page(videos)) if videos.is_empty() => {
                 self.error = Some("This is a regular file. Use File info to download it.".into())
             }
-            Ok(Search::Page(videos)) => self.rows = videos.into_iter().map(|v| Row::new(v, self.quality)).collect(),
+            Ok(Search::Page(videos)) => self.rows = videos.into_iter().map(|v| Row::new(v, &self.preset)).collect(),
             Ok(Search::Selection(results)) => {
                 let mut failed = 0;
                 for (i, result) in results {
@@ -226,7 +225,7 @@ impl Inspector {
                             if v.info.duration == 0 {
                                 v.info.duration = row.video.info.duration;
                             }
-                            *row = Row::new(v, self.quality);
+                            *row = Row::new(v, &self.preset);
                         }
                         Err(error) => {
                             row.selected = false;
@@ -416,6 +415,7 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
         ui.label(RichText::new("Find videos").font(theme::semibold(19.)));
         note(ui, "Paste a video page, playlist or media link. Private pages may need the browser extension.");
         ui.horizontal(|ui| {
+            let previous = presets::site(&view.url);
             let edit = ui.add_enabled(
                 view.work.is_none(),
                 egui::TextEdit::singleline(&mut view.url)
@@ -428,6 +428,9 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                 view.focus = false;
             }
             if edit.changed() {
+                if previous != presets::site(&view.url) {
+                    view.preset = app.settings.video.for_page(&view.url);
+                }
                 view.rows.clear();
                 view.error = None;
                 view.automatic = false;
@@ -439,15 +442,52 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
             }
         });
         ui.add_enabled_ui(view.work.is_none(), |ui| {
-            ui.horizontal(|ui| {
+            let old = view.preset.clone();
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Quality");
-                if super::quality_picker(ui, &mut view.quality) {
-                    for row in &mut view.rows {
-                        row.choice = row.video.preferred(view.quality);
+                super::quality_picker(ui, &mut view.preset.quality);
+                let combo = egui::ComboBox::from_id_salt("preset_format").selected_text(view.preset.format.label()).width(108.).show_ui(ui, |ui| {
+                    for format in [Container::Any, Container::Mp4, Container::Webm] {
+                        ui.selectable_value(&mut view.preset.format, format, format.label());
                     }
-                }
+                });
+                name_combo(&combo, "Preferred format", view.preset.format.label());
                 ui.checkbox(&mut view.private, "Private download").on_hover_text("Keep these entries out of saved history and sessions.");
             });
+            if let Some(site) = presets::site(&view.url) {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Audio");
+                    let edit = ui.add(egui::TextEdit::singleline(&mut view.preset.languages).char_limit(80)
+                        .desired_width(112.).hint_text("Default · en, ta").margin(theme::EDIT_MARGIN)).labelled_by(label.id);
+                    if edit.changed() {
+                        // Refresh language-dependent track pairs and sizes on the next inspection.
+                        view.rows.clear();
+                        view.error = None;
+                    }
+                    let saved = app.settings.video.sites.get(&site);
+                    let current = saved == Some(&view.preset);
+                    let caption = if current { "Preset saved" } else { "Save for this site" };
+                    if button(ui, !view.private && !current, caption).on_hover_text("Remember quality, format and audio languages for this host.").clicked() {
+                        if let Err(e) = app.save_site_preset(presets::SiteEdit { host: site.clone(), preset: Some(view.preset.clone()) }) {
+                            view.error = Some(e);
+                        }
+                    }
+                    if app.settings.video.sites.contains_key(&site) && button(ui, !view.private, "Reset").clicked() {
+                        if let Err(e) = app.save_site_preset(presets::SiteEdit { host: site.clone(), preset: None }) {
+                            view.error = Some(e);
+                        } else {
+                            view.preset = app.settings.video.for_page(&view.url);
+                            view.rows.clear();
+                        }
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(site).color(look.text_secondary)).truncate());
+                });
+            }
+            if old != view.preset {
+                for row in &mut view.rows {
+                    row.choice = view.preset.choice(&row.video);
+                }
+            }
         });
         if let Some(job) = &view.work {
             ctx.request_repaint_after(Duration::from_millis(125));
@@ -510,7 +550,7 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                     deferred += 1;
                 }
                 let media = row.video.metadata(row.choice);
-                if !row.video.deferred && view.quality == Quality::Audio && !media.audio_only {
+                if !row.video.deferred && view.preset.quality == Quality::Audio && !media.audio_only {
                     missing_audio += 1;
                 }
                 if let Some(bytes) = media.estimate {
@@ -665,7 +705,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let row = Row::new(video, Quality::Hd);
+        let row = Row::new(video, &SitePreset { quality: Quality::Hd, ..Default::default() });
         let msg = row.message(true).unwrap();
         assert_eq!(msg.filename.as_deref(), Some("Music _ demo.mp4"));
         assert_eq!(msg.url, "https://cdn.example/low");
@@ -673,6 +713,6 @@ mod tests {
         assert_eq!(msg.audio_url.as_deref(), Some("https://cdn.example/sound"));
         assert!(msg.cookies.is_none());
         assert!(msg.private && msg.hls);
-        assert!(Row::new(Video::default(), Quality::Best).message(false).is_none());
+        assert!(Row::new(Video::default(), &SitePreset::default()).message(false).is_none());
     }
 }

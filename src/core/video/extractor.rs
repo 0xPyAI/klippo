@@ -44,12 +44,14 @@ fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
     Some((
         Variant {
             url: address.into(),
+            language: field(f, "language").to_owned(),
             ext: ext.into(),
             height: f["height"].as_u64().unwrap_or(0).min(32768) as u32,
             bandwidth,
             peak_only: false,
             bytes,
             audio_only: audio,
+            expects_audio: (!field(f, "acodec").is_empty()).then_some(!silent),
             audio: None,
             stream: field(f, "protocol").starts_with("m3u8"),
             master: None,
@@ -58,7 +60,7 @@ fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
         silent,
     ))
 }
-fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
+fn parse_entry(data: &Value, original: &Url, flat: bool, languages: &[String]) -> Option<Video> {
     if !data.is_object() || protected(data) {
         return None;
     }
@@ -126,12 +128,13 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
                             _ => false,
                         }
                 })
-                .max_by_key(|f| f.bandwidth);
+                .max_by_key(|f| (super::presets::language_rank(&f.language, languages), f.bandwidth));
             let Some(sound) = sound else {
                 continue;
             };
             choice.stream = true;
             choice.audio = Some(sound.url.clone());
+            choice.language.clone_from(&sound.language);
             choice.bytes = choice.bytes.zip(sound.bytes).and_then(|(a, b)| a.checked_add(b));
             choice.bandwidth = track_bandwidth(choice.bandwidth, Some(sound.bandwidth));
             choice.format_id = format!("{}+{}", choice.format_id, sound.format_id);
@@ -143,15 +146,15 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
     (!video.variants.is_empty()).then_some(video)
 }
 
-fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
+fn parse_with_languages(data: &[u8], base: &Url, languages: &[String]) -> Result<Vec<Video>, String> {
     let result: Value = serde_json::from_slice(data).map_err(|_| "The video helper returned an invalid response.")?;
     if protected(&result) {
         return Err("Upcoming and protected media are not supported. Try again when the broadcast is available.".into());
     }
     let videos: Vec<_> = if let Some(entries) = result["entries"].as_array() {
-        entries.iter().take(MAX_ENTRIES).filter_map(|item| parse_entry(item, base, true)).collect()
+        entries.iter().take(MAX_ENTRIES).filter_map(|item| parse_entry(item, base, true, languages)).collect()
     } else {
-        parse_entry(&result, base, false).into_iter().collect()
+        parse_entry(&result, base, false, languages).into_iter().collect()
     };
     if videos.is_empty() {
         if is_live(&result) {
@@ -162,7 +165,7 @@ fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
     Ok(videos)
 }
 
-pub(super) async fn inspect(url: &Url, mut cmd: Command, flat: bool) -> Result<Vec<Video>, String> {
+pub(super) async fn inspect(url: &Url, mut cmd: Command, flat: bool, languages: &[String]) -> Result<Vec<Video>, String> {
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
@@ -183,12 +186,28 @@ pub(super) async fn inspect(url: &Url, mut cmd: Command, flat: bool) -> Result<V
     }
     cmd.arg("--").arg(url.as_str());
     let out = tools::capture(&mut cmd, 16 * 1024 * 1024, 60, "yt-dlp").await?;
-    parse(&out, url)
+    parse_with_languages(&out, url, languages)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
+        parse_with_languages(data, base, &[])
+    }
+
+    #[test]
+    fn preferred_language_wins_over_bitrate_for_compatible_audio() {
+        let page = Url::parse("https://site.example/video").unwrap();
+        let data = br#"{"formats":[
+            {"url":"https://files.example/v","height":1080,"ext":"mp4","acodec":"none"},
+            {"url":"https://files.example/en","ext":"m4a","language":"en","vcodec":"none","tbr":140},
+            {"url":"https://files.example/ta","ext":"m4a","language":"ta","vcodec":"none","tbr":100}
+        ]}"#;
+        let video = parse_with_languages(data, &page, &["ta".into()]).unwrap().remove(0);
+        assert_eq!(video.variants[0].audio.as_deref(), Some("https://files.example/ta"));
+        assert_eq!(video.metadata(0).expects_audio, Some(true));
+    }
     #[test]
     fn a_missing_audio_length_does_not_leave_a_video_only_estimate() {
         let url = Url::parse("https://video.example.org/watch").unwrap();

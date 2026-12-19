@@ -37,6 +37,7 @@
   "background": {
     "scripts": [
       "media_head.js",
+      "transfers.js",
       "background.js"
     ]
   },

@@ -12,6 +12,7 @@ const MAX_INFO: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, Default)]
 pub struct Variant {
     pub url: String,
+    pub language: String,
     pub ext: String,
     pub height: u32,
     pub bandwidth: u64,
@@ -19,6 +20,8 @@ pub struct Variant {
     pub peak_only: bool,
     pub bytes: Option<u64>,
     pub audio_only: bool,
+    /// A manifest can multiplex audio into the video or join it internally.
+    pub expects_audio: Option<bool>,
     pub audio: Option<String>,
     pub master: Option<String>,
     pub stream: bool,
@@ -54,6 +57,7 @@ impl Video {
         if let Some(format) = self.variants.get(i) {
             info.height = format.height;
             info.audio_only = format.audio_only;
+            info.expects_audio = format.audio.as_ref().map(|_| true).or(format.expects_audio).or(info.expects_audio);
             let millis = if self.duration_ms > 0 { self.duration_ms } else { info.duration.saturating_mul(1000) };
             let projected = if format.peak_only { None } else { estimate(format.bandwidth, millis) };
             info.estimate = format.bytes.or(projected).or(info.estimate);
@@ -167,33 +171,44 @@ pub fn related(base: &Url, address: &str) -> Option<Url> {
 }
 
 fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, String> {
-    let mpd = dash::parse(text, url).map_err(|e| e.to_string())?;
+    let mut mpd = dash::parse(text, url).map_err(|e| e.to_string())?;
     let (_, explicit) = dash::fragment_choice(url);
     let langs: Vec<_> = explicit.iter().chain(languages).cloned().collect();
     let mut video = Video::for_page(url);
     video.set_duration(mpd.duration);
-    let mut heights = HashSet::new();
-    for rep in mpd.representations.iter().filter(|rep| rep.is_video()).take(256) {
-        let (choice, audio) = mpd.choose(Some(rep.height), &langs).map_err(|e| e.to_string())?;
-        if !heights.insert(choice.height) {
-            continue;
+    loop {
+        let mut heights = HashSet::new();
+        for rep in mpd.representations.iter().filter(|rep| rep.is_video()).take(256) {
+            let (choice, audio) = mpd.choose(Some(rep.height), &langs).map_err(|e| e.to_string())?;
+            if !heights.insert(choice.height) {
+                continue;
+            }
+            let webm = choice.mime.ends_with("/webm");
+            let mut address = url.clone();
+            let mut fragment = format!("height={}", choice.height);
+            if webm {
+                fragment.push_str("&format=webm");
+            }
+            if let Some(lang) = &explicit {
+                fragment.push_str("&audio=");
+                fragment.push_str(lang);
+            }
+            address.set_fragment(Some(&fragment));
+            video.variants.push(Variant {
+                url: address.into(),
+                height: choice.height,
+                stream: true,
+                bandwidth: track_bandwidth(choice.bandwidth, audio.map(|a| a.bandwidth)),
+                ext: if webm { "webm" } else { "mp4" }.into(),
+                language: audio.map(|a| a.lang.clone()).unwrap_or_default(),
+                expects_audio: audio.map(|_| true),
+                format_id: choice.id.clone(),
+                ..Default::default()
+            });
         }
-        let mut address = url.clone();
-        let mut fragment = format!("height={}", choice.height);
-        if let Some(lang) = &explicit {
-            fragment.push_str("&audio=");
-            fragment.push_str(lang);
+        if !mpd.select_webm() {
+            break;
         }
-        address.set_fragment(Some(&fragment));
-        video.variants.push(Variant {
-            url: address.into(),
-            height: choice.height,
-            stream: true,
-            bandwidth: track_bandwidth(choice.bandwidth, audio.map(|a| a.bandwidth)),
-            ext: if choice.mime.contains("webm") { "webm" } else { "mp4" }.into(),
-            format_id: choice.id.clone(),
-            ..Default::default()
-        });
     }
     if video.variants.is_empty() {
         return Err("This DASH manifest has no usable video.".into());
@@ -256,7 +271,9 @@ fn hls_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Strin
         for (attrs, target) in streams {
             let group = attr(attrs, "AUDIO");
             let choices: Vec<_> = audio.iter().filter(|(g, _)| g.is_some() && *g == group).map(|(_, t)| t.clone()).collect();
-            let sound = tracks::choose_audio(&choices, languages).map(|track| track.url.clone());
+            let sound = tracks::choose_audio(&choices, languages);
+            let codecs = attr(attrs, "CODECS").unwrap_or_default().to_ascii_lowercase();
+            let has_audio = ["mp4a", "ac-3", "ec-3", "opus", "vorbis", "flac", "alac"].iter().any(|codec| codecs.contains(codec));
             let height = attr(attrs, "RESOLUTION").and_then(|res| res.split_once(['x', 'X'])?.1.parse().ok()).unwrap_or_default();
             let average = attr(attrs, "AVERAGE-BANDWIDTH").and_then(|n| n.parse().ok()).filter(|&n| n > 0);
             let bandwidth = average.or_else(|| attr(attrs, "BANDWIDTH").and_then(|n| n.parse().ok())).unwrap_or(0);
@@ -267,7 +284,9 @@ fn hls_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Strin
                 height,
                 bandwidth,
                 peak_only: average.is_none(),
-                audio: sound,
+                audio: sound.map(|track| track.url.clone()),
+                language: sound.map(|track| track.lang.clone()).unwrap_or_default(),
+                expects_audio: has_audio.then_some(true),
                 master: Some(url.to_string()),
                 ..Default::default()
             });
@@ -498,14 +517,14 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         || url.host_str().is_some_and(|s| matches!(s, "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com"));
     if youtube {
         if let Ok(cmd) = helper() {
-            return extractor::inspect(&url, cmd, flat).await;
+            return extractor::inspect(&url, cmd, flat, &prefs.audio_languages).await;
         }
     }
     let resp = match fetch(&client, &url, options).await {
         Ok(r) => r,
         Err(e) if !youtube && page_or_manifest(address) => {
             let cmd = helper().map_err(|_| e)?;
-            return extractor::inspect(&url, cmd, flat).await;
+            return extractor::inspect(&url, cmd, flat, &prefs.audio_languages).await;
         }
         Err(e) => return Err(e),
     };
@@ -564,7 +583,7 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         if videos.is_empty() {
             if !youtube {
                 if let Ok(cmd) = helper() {
-                    return extractor::inspect(&url, cmd, flat).await;
+                    return extractor::inspect(&url, cmd, flat, &prefs.audio_languages).await;
                 }
             }
             return Err("No direct media found. Use the browser extension while the video plays, or select yt-dlp in Settings > Downloads > Video streams for supported sites.".into());
@@ -646,6 +665,35 @@ mod tests {
         assert_eq!(ranged.metadata(0).estimate, Some(1024));
         assert_eq!(track_bandwidth(800_000, Some(128_000)), 928_000);
         assert_eq!(track_bandwidth(800_000, Some(0)), 0);
+    }
+
+    #[test]
+    fn mixed_dash_formats_keep_matching_audio_from_inspection_through_download() {
+        use crate::core::video::presets::{Container, SitePreset};
+        let base = Url::parse("https://media.example.org/video.mpd").unwrap();
+        let xml = r#"<MPD mediaPresentationDuration="PT8S"><Period>
+          <AdaptationSet mimeType="video/mp4"><Representation id="m" height="720" bandwidth="800000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="64000"/></AdaptationSet>
+          <AdaptationSet mimeType="video/webm"><Representation id="v" height="720" bandwidth="650000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/webm" lang="en"><Representation id="o" codecs="opus" bandwidth="96000"/></AdaptationSet>
+        </Period></MPD>"#;
+        let webm = SitePreset { format: Container::Webm, ..Default::default() };
+        let mp4 = SitePreset { format: Container::Mp4, ..Default::default() };
+        let video = dash_video(xml, &base, &[]).unwrap();
+        assert_eq!(video.variants.len(), 2);
+        let index = webm.choice(&video);
+        assert_eq!(video.metadata(index).estimate, Some(746000));
+        assert_eq!(video.metadata(index).expects_audio, Some(true));
+        assert_eq!(video.metadata(mp4.choice(&video)).estimate, Some(864000));
+        let selected = Url::parse(&video.variants[index].url).unwrap();
+        assert_eq!(selected.fragment(), Some("height=720&format=webm"));
+        let parsed = dash::parse(xml, &selected).unwrap();
+        let (picture, sound) = parsed.choose(Some(720), &[]).unwrap();
+        assert_eq!((picture.id.as_str(), sound.unwrap().id.as_str()), ("v", "o"));
+        let no_audio = xml.replace("audio/webm", "text/plain");
+        let fallback = dash_video(&no_audio, &base, &[]).unwrap();
+        assert_eq!(fallback.variants.len(), 1);
+        assert_eq!(fallback.variants[webm.choice(&fallback)].ext, "mp4");
     }
 
     #[test]

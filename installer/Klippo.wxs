@@ -96,7 +96,7 @@
           <?define IconsGuid="{17A21489-23AF-465B-950D-A9D0B7D9CF69}"?>
         <?endif?>
         <Component Directory="$(var.browser)" Id="$(var.browser)Extension" Guid="$(var.FilesGuid)">
-          <?foreach file in manifest.json;background.js;content.js;media_head.js;popup.html;popup.js;youtube_main.js?>
+          <?foreach file in manifest.json;background.js;transfers.js;content.js;media_head.js;popup.html;popup.js;youtube_main.js?>
             <File Id="$(var.browser)_$(var.file)" Source="..\extension\$(var.browser)\$(var.file)" />
           <?endforeach?>
           <RemoveFolder Id="Remove_$(var.browser)" Directory="$(var.browser)" On="uninstall" />

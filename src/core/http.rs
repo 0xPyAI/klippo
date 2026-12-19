@@ -190,12 +190,53 @@ pub(crate) fn torupload_address(address: &str) -> bool {
     url::Url::parse(address).is_ok_and(|url| torupload_host(&url))
 }
 
-/// An expired file link can return an HTML page with a successful HTTP status.
-pub(crate) fn torupload_html(from_torupload: bool, response: &reqwest::Response) -> bool {
-    let mime = response.headers().get(CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+pub(crate) const WEBPAGE_HELP: &str =
+    "The server returned a web page instead of the file. Refresh the link or enable Always finish in browser in the Klippo extension.";
+
+/// Keep intentional web page and plain text downloads working.
+pub(crate) fn expects_binary(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "zip" | "7z" | "rar" | "gz" | "xz" | "bz2" | "tar" | "iso" | "exe" | "msi" | "apk" | "bin" | "pdf" | "docx" | "xlsx" | "pptx"
+            | "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "flv" | "wmv" | "ts" | "m2ts" | "mpg" | "3gp" | "m4a" | "mp3" | "wav"
+            | "flac" | "ogg" | "aac" | "opus" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "torrent"
+    )
+}
+
+pub(crate) fn html_mime(mime: &str) -> bool {
     let mime = mime.split(';').next().unwrap_or("").trim();
-    (mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml"))
-        && (from_torupload || torupload_host(response.url()))
+    mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Some hosts even label a sign-in page application/octet-stream.
+pub(crate) fn html_prefix(bytes: &[u8]) -> bool {
+    let prefix = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    [b"<!doctype html".as_slice(), b"<html", b"<head>", b"<body>"].iter().any(|tag| {
+        prefix.get(..tag.len()).is_some_and(|first| first.eq_ignore_ascii_case(tag))
+            && (*tag != b"<html" || prefix.get(tag.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>'))
+    })
+}
+
+pub(crate) fn saved_webpage(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    if !path.file_name().and_then(|n| n.to_str()).is_some_and(expects_binary) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(512).read_to_end(&mut bytes)?;
+    Ok(html_prefix(&bytes))
+}
+
+pub(crate) fn unexpected_page(from_torupload: bool, expects_file: bool, response: &reqwest::Response) -> Option<&'static str> {
+    let mime = response.headers().get(CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if !html_mime(mime) || !response.status().is_success() {
+        return None;
+    }
+    if from_torupload || torupload_host(response.url()) {
+        return Some(TORUPLOAD_HELP);
+    }
+    expects_file.then_some(WEBPAGE_HELP)
 }
 
 /// Short readable text for a reqwest error (timeouts, refused connections, ...).
@@ -500,6 +541,18 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguish_unexpected_html_from_documents_and_binary_files() {
+        assert!(expects_binary("report.ZIP"));
+        assert!(!expects_binary("index.html"));
+        assert!(!expects_binary("readme.txt"));
+        assert!(html_prefix(b"\xef\xbb\xbf  <!DOCTYPE HTML>\n<html>"));
+        assert!(html_prefix(b"\n<html lang=en>"));
+        assert!(!html_prefix(b"PK\x03\x04<html>"));
+        assert!(!html_prefix(b"<html5-video>"));
+        assert!(html_mime("APPLICATION/XHTML+XML; charset=utf-8"));
+    }
 
     #[test]
     fn torupload_pages_are_distinct_from_files_and_other_hosts() {

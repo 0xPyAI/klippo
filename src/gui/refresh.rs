@@ -146,6 +146,12 @@ pub fn refreshable(item: &DownloadItem) -> bool {
     matches!(item.kind, DownloadKind::Http | DownloadKind::Hls | DownloadKind::Youtube)
         && (item.status.can_start() || item.status.transferring())
 }
+
+pub fn recommend_refresh(item: &DownloadItem) -> bool {
+    item.status == super::state::DownloadStatus::Failed && refreshable(item)
+        && item.error_message.as_deref().is_some_and(looks_expired)
+}
+
 pub fn page_for(item: &DownloadItem) -> Option<String> {
     item.youtube
         .as_ref()
@@ -153,6 +159,17 @@ pub fn page_for(item: &DownloadItem) -> Option<String> {
         .or_else(|| video::web_url(&item.media.page).map(Into::into))
         .or_else(|| video::web_url(item.referer.as_deref()?).map(Into::into))
         .or_else(|| item.master_url.as_deref().and_then(video::web_url).map(Into::into))
+        .or_else(|| {
+            // Old failed downloads may contain only the interactive file page.
+            // Never open an arbitrary direct link again as a recovery page.
+            if !crate::core::http::torupload_page(&item.url) {
+                return None;
+            }
+            let mut page = video::web_url(&item.url)?;
+            page.set_fragment(None);
+            page.set_query(None);
+            Some(page.into())
+        })
 }
 /// What to do with a new address after the server answered. `old_size` is the
 /// size of the download, `new_size` the size at the new address.
@@ -180,6 +197,9 @@ pub fn refresh_verdict(old_size: Option<u64>, new_size: Option<u64>) -> RefreshV
 }
 
 pub fn looks_expired(error: &str) -> bool {
+    if error.contains(crate::core::http::WEBPAGE_HELP) || error.contains(crate::core::http::TORUPLOAD_HELP) {
+        return true;
+    }
     let e = error.to_lowercase();
     ["http 401", "http 403", "http 404", "http 410", "expired", "forbidden", "gone", "no recorded stream", "saved parts do not match"]
         .iter()
@@ -265,7 +285,7 @@ impl KlippoApp {
         let media = item.media.clone();
         let original = item.url.clone();
         let hls = item.kind == DownloadKind::Hls;
-        let prefs = self.settings.inspection_preferences();
+        let prefs = self.settings.inspection_preferences(&self.settings.video.for_page(&page));
         let options = self.page_request_options(&page);
         let Some(r) = self.refresh.as_mut() else {
             return;
@@ -530,6 +550,8 @@ mod tests {
         assert!(looks_expired("HTTP 403 Forbidden"));
         assert!(looks_expired("HTTP 410 Gone"));
         assert!(looks_expired("The link expired"));
+        assert!(looks_expired(crate::core::http::WEBPAGE_HELP));
+        assert!(looks_expired(crate::core::http::TORUPLOAD_HELP));
         assert!(!looks_expired("HTTP 503 Service Unavailable"));
         assert!(!looks_expired("Connection timed out"));
     }
@@ -568,6 +590,23 @@ mod tests {
             "eta_seconds":null,"date_added":"","resumable":true,"connections":4,"segments":[]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn recovery_distinguishes_network_failures_from_expired_and_interactive_links() {
+        let mut item = partial();
+        item.error_message = Some("Connection reset".into());
+        assert!(!recommend_refresh(&item));
+        assert!(page_for(&item).is_none());
+        item.error_message = Some("HTTP 403 Forbidden".into());
+        assert!(recommend_refresh(&item));
+        assert!(page_for(&item).is_none());
+        item.url = "https://torupload.com/filedl/sample?temporary=1#private".into();
+        item.error_message = Some(crate::core::http::TORUPLOAD_HELP.into());
+        assert!(recommend_refresh(&item));
+        assert_eq!(page_for(&item).as_deref(), Some("https://torupload.com/filedl/sample"));
+        item.status = super::super::state::DownloadStatus::Completed;
+        assert!(!recommend_refresh(&item));
     }
 
     #[test]

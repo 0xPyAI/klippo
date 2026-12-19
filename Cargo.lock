@@ -3096,6 +3096,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rfd",
+ "same-file",
  "serde",
  "serde_json",
  "sha1",
