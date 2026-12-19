@@ -125,7 +125,7 @@ fn card(app: &KlippoApp, ui: &Ui, item: &DownloadItem, rect: Rect, events: &mut 
     }
     parts.push(item.size_string());
     if status != DownloadStatus::Completed {
-        parts.insert(0, status.display_text().into());
+        parts.insert(0, item.chapter_progress().unwrap_or_else(|| status.display_text().into()));
     }
     text_line(
         p,
@@ -158,11 +158,13 @@ fn card(app: &KlippoApp, ui: &Ui, item: &DownloadItem, rect: Rect, events: &mut 
         DownloadStatus::Failed if item.error_message.as_deref().is_some_and(crate::gui::refresh::looks_expired) => {
             (Icon::Retry, TableAction::RefreshAddress, "Refresh expired link")
         }
+        s if item.media.live && s.transferring() => (Icon::Stop, TableAction::PauseOne, "Stop & save recording"),
+        s if s.transferring() && item.media.selected_chapters() > 0 && !item.resumable_transfer() => (Icon::Stop, TableAction::PauseOne, "Stop download"),
         DownloadStatus::Downloading | DownloadStatus::Connecting => (Icon::Pause, TableAction::PauseOne, "Pause download"),
         DownloadStatus::Merging | DownloadStatus::Verifying | DownloadStatus::Converting => {
             (Icon::Clock, TableAction::ShowProgress, "Show progress")
         }
-        _ => (Icon::Play, TableAction::ResumeOne, "Resume download"),
+        _ => (Icon::Play, TableAction::ResumeOne, item.resume_label()),
     };
     if icon_button_at(ui, id.with("run"), button_rect(rect.left() + 23.), icon, tip, look.accent).clicked() {
         events.action = Some((item.id, action));

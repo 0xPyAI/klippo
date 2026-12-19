@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::core::engine::{DownloadEngine, EngineControl, EngineStatus};
 use crate::core::hls::{HLSGrabber, HlsControl, HlsProgress};
+use crate::core::video::chapters::{Export, Plan as ChapterPlan};
 use crate::core::youtube::{YoutubeGrabber, YoutubeSpec};
 use crate::core::http::RequestOptions;
 use crate::core::rate_limiter::TokenBucketLimiter;
@@ -43,6 +44,8 @@ pub struct DownloadRequest {
     pub youtube: Option<YoutubeSpec>,
     /// Estimated input bytes for streams before the final container is written.
     pub stream_estimate: Option<u64>,
+    pub record_live: bool,
+    pub chapter_plan: Option<ChapterPlan>,
     /// Separate audio stream of an HLS or DASH-style video.
     pub audio_url: Option<String>,
     /// How `DownloadKind::Ftp` connects.
@@ -79,6 +82,8 @@ pub struct ProbeInfo {
 
 #[derive(Debug)]
 pub enum GuiEvent {
+    Recorded { id: u64, seconds: u64 },
+    SavingChapter { id: u64, step: usize },
     /// The probe resolved the real name, size and range support.
     Info {
         id: u64,
@@ -159,6 +164,13 @@ enum Control {
 }
 
 impl Control {
+    fn discard(&self) {
+        match self {
+            Control::Http(c) => c.stop(),
+            Control::Hls(c) => c.cancel(),
+        }
+    }
+
     fn stop(&self) {
         match self {
             Control::Http(c) => c.stop(),
@@ -293,7 +305,7 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
                 // A previous run of the same item must release the file first.
                 let previous = tasks.remove(&id);
                 if let Some(ref p) = previous {
-                    p.control.stop();
+                    p.control.discard();
                 }
                 let (control, job) = build_job(*request, global_limiter.clone(), sink.clone());
                 let handle = tokio::spawn(async move {
@@ -312,7 +324,7 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
             Command::Remove { id, delete_paths } => {
                 let task = tasks.remove(&id);
                 if let Some(ref t) = task {
-                    t.control.stop();
+                    t.control.discard();
                 }
                 tokio::spawn(async move {
                     if let Some(t) = task {
@@ -343,7 +355,7 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
             Command::Tracks { probe_id, url, master_url, languages, request } => {
                 let sink = sink.clone();
                 tokio::spawn(async move {
-                    let found = crate::core::hls::stream_tracks_for(&url, master_url.as_deref(), &request, &languages);
+                    let found = crate::core::hls::stream_tracks_for(&url, master_url.as_deref(), &request, &languages, true);
                     let result = match tokio::time::timeout(Duration::from_secs(25), found).await {
                         Err(_) => Err("Connection timed out".to_string()),
                         Ok(r) => r.map_err(|e| e.to_string()),
@@ -443,10 +455,52 @@ pub(super) fn hash_file(path: &Path, algo: HashAlgo) -> std::io::Result<String> 
 }
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+type ChapterJob = (Export, tokio::sync::watch::Receiver<bool>);
 
-fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: EventSink) -> (Control, Job) {
+async fn finish_chapters(id: u64, source: &Path, (export, cancel): ChapterJob, sink: &EventSink) {
+    sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Converting, error: None });
+    match export.run(source, cancel, |step| sink.send(GuiEvent::SavingChapter { id, step })).await {
+        Ok((save_path, size)) => {
+            sink.send(GuiEvent::Progress {
+                id,
+                downloaded: size,
+                total: Some(size),
+                speed_bps: 0.,
+                eta_seconds: None,
+                segments: Vec::new(),
+            });
+            sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Completed, error: None });
+            sink.send(GuiEvent::Completed { id, save_path });
+        }
+        Err(e) if e.is::<crate::core::DownloadStopped>() => {
+            sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Cancelled, error: None });
+        }
+        Err(e) => sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Failed, error: Some(e.to_string()) }),
+    }
+}
+
+fn build_job(mut req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: EventSink) -> (Control, Job) {
+    let prepare = |plan: ChapterPlan| {
+        if req.record_live || !matches!(req.kind, DownloadKind::Http | DownloadKind::Hls | DownloadKind::Youtube) {
+            return Err("Chapters require a completed video or audio source.".into());
+        }
+        plan.prepare(&req.save_path)
+    };
+    let chapters = match req.chapter_plan.take().map(prepare).transpose() {
+        Ok(export) => export,
+        Err(e) => {
+            let control = HlsControl::new(Arc::new(tokio::sync::watch::channel(false).0));
+            return (Control::Hls(control), Box::pin(async move {
+                sink.send(GuiEvent::StatusChanged { id: req.id, status: DownloadStatus::Failed, error: Some(e.to_string()) });
+            }));
+        }
+    };
     match req.kind {
         DownloadKind::Http => {
+            if let Some(export) = &chapters {
+                req.save_path = export.source();
+                req.filename_auto = false;
+            }
             let dir = req.save_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
             let fname = req
                 .save_path
@@ -462,14 +516,20 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             engine.set_ignore_time_changes(req.ignore_time_changes);
             engine.set_file_time_from_server(req.set_file_time);
             let control = engine.control();
-            (Control::Http(control), Box::pin(run_http(req.id, engine, sink)))
+            let export = chapters.map(|p| (p, control.cancellation()));
+            (Control::Http(control), Box::pin(run_http(req.id, engine, sink, export)))
         }
         DownloadKind::Hls => {
             let reset = req.fresh.then(|| HLSGrabber::temp_dir_for(&req.save_path));
             let mut grabber = HLSGrabber::new(&req.url, &req.save_path, req.connections);
+            if let Some(export) = &chapters {
+                grabber.set_assembly_path(export.source());
+                req.subtitles = Some(Vec::new());
+            }
             grabber.set_request_options(req.request.clone());
             grabber.set_audio_url(req.audio_url.clone());
             grabber.set_ts_to_mp4(req.ts_to_mp4);
+            grabber.set_record_live(req.record_live);
             grabber.set_languages(req.audio_langs.clone(), req.subtitle_langs.clone());
             grabber.set_subtitles(req.subtitles.clone());
             grabber.set_master_url(req.master_url.clone());
@@ -487,7 +547,8 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
                 }
                 result
             };
-            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
+            let export = chapters.map(|p| (p, control.cancellation()));
+            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink, export)))
         }
         DownloadKind::Youtube => {
             let reset = req.fresh.then(|| YoutubeGrabber::parts_dir_for(&req.save_path));
@@ -499,11 +560,15 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
                 (None, None) => Vec::new(),
             };
             let mut grabber = YoutubeGrabber::new(spec, &req.save_path);
+            if let Some(export) = &chapters {
+                grabber.set_assembly_path(export.source());
+            }
             grabber.set_request_options(req.request.clone());
             let control = grabber.control();
             let progress = grabber.progress();
             progress.size_hint.store(req.stream_estimate.unwrap_or(0), Ordering::Relaxed);
             let (id, notes_sink, request) = (req.id, sink.clone(), req.request.clone());
+            let captions = if chapters.is_some() { Vec::new() } else { captions };
             let job = async move {
                 if let Some(dir) = reset {
                     crate::core::video::resume::clear(&dir, crate::core::video::resume::Source::Youtube)?;
@@ -514,7 +579,8 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
                 }
                 Ok(path)
             };
-            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
+            let export = chapters.map(|p| (p, control.cancellation()));
+            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink, export)))
         }
         DownloadKind::Ftp => {
             if req.fresh {
@@ -525,7 +591,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             let control = grabber.control();
             let progress = grabber.progress();
             let job = async move { grabber.run().await };
-            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
+            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink, None)))
         }
         DownloadKind::Torrent => {
             use crate::core::torrent::TorrentGrabber;
@@ -544,7 +610,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             let control = grabber.control();
             let progress = grabber.progress();
             let job = async move { grabber.run().await };
-            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
+            (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink, None)))
         }
     }
 }
@@ -570,7 +636,7 @@ fn eta(total: Option<u64>, downloaded: u64, speed_bps: f64) -> Option<u64> {
     }
 }
 
-async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink) {
+async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink, chapters: Option<ChapterJob>) {
     sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Connecting, error: None });
 
     let segments = engine.segments.clone();
@@ -580,8 +646,10 @@ async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink) {
     let mon_sink = sink.clone();
 
     // Live telemetry for the table and the progress window.
+    let splitting = chapters.is_some();
     let monitor = tokio::spawn(async move {
-        let mut info_sent = false;
+        // The temporary source must never replace the user's chosen path.
+        let mut info_sent = splitting;
         let mut downloading_sent = false;
         loop {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -628,7 +696,7 @@ async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink) {
         (segs.iter().map(|s| s.downloaded_bytes()).sum::<u64>(), snapshot(&segs))
     };
     let info = engine.info.lock().unwrap().clone();
-    if info.probed {
+    if info.probed && !splitting {
         sink.send(GuiEvent::Info {
             id,
             filename: info.filename.clone(),
@@ -646,15 +714,21 @@ async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink) {
         segments: snaps,
     });
 
-    match *engine.status.read().await {
+    let final_status = *engine.status.read().await;
+    match final_status {
         EngineStatus::Completed => {
+            if let Some(export) = chapters {
+                finish_chapters(id, engine.output_path(), export, &sink).await;
+                return;
+            }
             let version = crate::gui::sync::ServerVersion { size: engine.total_size, last_modified: engine.last_modified.clone(), etag: engine.etag.clone() };
             sink.send(GuiEvent::Version { id, version });
             sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Completed, error: None });
             sink.send(GuiEvent::Completed { id, save_path: engine.output_path().to_path_buf() });
         }
         EngineStatus::Paused => {
-            sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Paused, error: None });
+            let status = if splitting { DownloadStatus::Cancelled } else { DownloadStatus::Paused };
+            sink.send(GuiEvent::StatusChanged { id, status, error: None });
         }
         _ => {
             let error = result.err().map(|e| e.to_string()).unwrap_or_else(|| "Download failed".to_string());
@@ -664,7 +738,7 @@ async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink) {
 }
 
 /// Runs a stream download (HLS or YouTube) and reports its progress.
-async fn run_stream<F>(id: u64, progress: Arc<HlsProgress>, job: F, sink: EventSink)
+async fn run_stream<F>(id: u64, progress: Arc<HlsProgress>, job: F, sink: EventSink, chapters: Option<ChapterJob>)
 where
     F: Future<Output = Result<PathBuf, Box<dyn std::error::Error + Send + Sync>>>,
 {
@@ -680,10 +754,12 @@ where
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let total_parts = mon_progress.total_parts.load(Ordering::Relaxed);
-            if total_parts == 0 {
+            let stage = mon_progress.stage.load(Ordering::Relaxed);
+            if total_parts == 0 && stage == 0 {
                 continue;
             }
-            let status = match mon_progress.stage.load(Ordering::Relaxed) {
+            let status = match stage {
+                HlsProgress::RECORDING => DownloadStatus::Recording,
                 HlsProgress::MERGING => DownloadStatus::Merging,
                 HlsProgress::CONVERTING => DownloadStatus::Converting,
                 _ => DownloadStatus::Downloading,
@@ -692,7 +768,9 @@ where
                 last_status = status;
                 mon_sink.send(GuiEvent::StatusChanged { id, status, error: None });
             }
-            if status != DownloadStatus::Downloading {
+            if status == DownloadStatus::Recording {
+                mon_sink.send(GuiEvent::Recorded { id, seconds: mon_progress.recorded_ms.load(Ordering::Relaxed) / 1000 });
+            } else if status != DownloadStatus::Downloading {
                 continue;
             }
             let bytes = mon_progress.bytes.load(Ordering::Relaxed);
@@ -719,8 +797,16 @@ where
     let _ = monitor.await;
 
     let bytes = progress.bytes.load(Ordering::Relaxed);
+    let recorded = progress.recorded_ms.load(Ordering::Relaxed);
+    if recorded > 0 {
+        sink.send(GuiEvent::Recorded { id, seconds: recorded.div_ceil(1000) });
+    }
     match result {
         Ok(output) => {
+            if let Some(export) = chapters {
+                finish_chapters(id, &output, export, &sink).await;
+                return;
+            }
             // A torrent of many files ends as a folder: its size is the bytes downloaded.
             let size = std::fs::metadata(&output).ok().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(bytes);
             sink.send(GuiEvent::Progress { id, downloaded: size, total: Some(size), speed_bps: 0.0, eta_seconds: None, segments: Vec::new() });

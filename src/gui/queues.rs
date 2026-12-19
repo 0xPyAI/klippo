@@ -168,7 +168,7 @@ impl KlippoApp {
         let sync = self.is_sync_queue(queue);
         for &id in ids {
             if let Some(item) = self.item_mut(id) {
-                item.queue = if item.status == DownloadStatus::Completed && !sync { None } else { queue };
+                item.queue = if item.media.live || (item.status == DownloadStatus::Completed && !sync) { None } else { queue };
             }
         }
         self.save_downloads();

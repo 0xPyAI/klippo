@@ -95,6 +95,12 @@ impl KlippoApp {
     /// Shows the choices, selected by the settings. Without audio languages
     /// in the settings, the audio that the browser sent stays.
     pub(crate) fn show_tracks(&mut self, found: StreamTracks) {
+        if found.live && self.add.kind == DownloadKind::Hls {
+            self.add.media.live = true;
+            self.add.media.chapters.clear();
+            self.add.media.estimate = None;
+            self.add.media.duration = 0;
+        }
         let langs = self.settings.audio_langs();
         let from_browser = if langs.is_empty() { self.add.audio_url.as_ref().and_then(|a| found.audio.iter().position(|t| &t.url == a)) } else { None };
         self.add.audio_choice = found.selected_audio.or(from_browser)
@@ -112,6 +118,7 @@ impl KlippoApp {
             audio: spec.audio_tracks.iter().map(|t| t.as_track()).collect(),
             subtitles: spec.captions.clone(),
             selected_audio: spec.audio_track_index(),
+            ..Default::default()
         };
         if found.audio.len() > 1 || !found.subtitles.is_empty() {
             self.show_tracks(found);
@@ -130,6 +137,9 @@ impl AddDialog {
     /// A single size for the dialog, disk budget and queued download. An aggregate
     /// from the browser is valid only while its original audio stays selected.
     pub(crate) fn download_size(&self) -> Option<u64> {
+        if self.media.live {
+            return None;
+        }
         let selected = self.selected_audio();
         if let Some(yt) = &self.youtube {
             if selected.is_some() && yt.audio_format(self.audio_choice).is_some()
@@ -156,8 +166,16 @@ impl AddDialog {
     /// Puts the dialog's choice into the new download.
     pub(crate) fn apply_track_choices(&self, new: &mut NewDownload) {
         new.total_size = self.download_size();
+        let include_subtitles = !self.media.live && self.media.selected_chapters() == 0;
+        if !include_subtitles {
+            new.subtitles = Some(Vec::new());
+        }
         if matches!(new.kind, DownloadKind::Youtube | DownloadKind::Hls) {
             new.media.estimate = new.total_size;
+        }
+        if new.media.live {
+            new.media.duration = 0;
+            new.media.chapters.clear();
         }
         let TracksState::Done(found) = &self.tracks else { return };
         if let Some(track) = self.selected_audio() {
@@ -174,7 +192,9 @@ impl AddDialog {
             }
         }
         // Some (also an empty list): the user chose, so the settings do not change the choice later.
-        new.subtitles = Some(found.subtitles.iter().zip(&self.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.clone()).collect());
+        if include_subtitles {
+            new.subtitles = Some(found.subtitles.iter().zip(&self.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.clone()).collect());
+        }
     }
 }
 
@@ -191,6 +211,41 @@ mod tests {
         assert_eq!(new.total_size, add.download_size());
         assert_eq!(new.media.estimate, new.total_size);
         new
+    }
+
+    #[test]
+    fn youtube_chapter_selection_keeps_the_chosen_audio_and_suppresses_full_length_subtitles() {
+        use crate::core::video::chapters::Chapter;
+        use crate::core::youtube::{YoutubeAudioTrack, YoutubeFormat};
+        let audio = |lang: &str| YoutubeFormat { itag: 140, xtags: lang.into(), size: Some(1000), ..Default::default() };
+        let spec = YoutubeSpec {
+            audio: audio("en"),
+            audio_tracks: vec![
+                YoutubeAudioTrack { lang: "en".into(), m4a: Some(audio("en")), ..Default::default() },
+                YoutubeAudioTrack { lang: "es".into(), m4a: Some(audio("es")), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let tracks = TracksState::Done(StreamTracks {
+            audio: spec.audio_tracks.iter().map(|t| t.as_track()).collect(),
+            subtitles: vec![tracks::Track { lang: "en".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        let mut add = AddDialog {
+            kind: DownloadKind::Youtube,
+            tracks,
+            youtube: Some(spec),
+            audio_choice: 1,
+            subtitle_choice: vec![true],
+            ..Default::default()
+        };
+        add.media.chapters = vec![Chapter { title: "Song".into(), start_ms: 1000, end_ms: 2500, selected: true }];
+        let job = queued(&add);
+        assert_eq!(job.youtube.unwrap().audio.xtags, "es");
+        assert!(job.media.audio_only && job.media.chapter_plan("").is_some());
+        assert_eq!(job.subtitles, Some(Vec::new()));
+        add.media.chapters[0].selected = false;
+        assert_eq!(queued(&add).subtitles.unwrap().len(), 1);
     }
 
     #[test]

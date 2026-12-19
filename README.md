@@ -54,9 +54,9 @@ or resolution. The default keeps your existing category folders.
 ### Supported sources, previews and conversion
 
 - Klippo can read direct media links, video sources embedded in HTML,
-  M3U lists, finished HLS streams and supported static DASH manifests.
-  Dynamic or signed-in pages may require the browser extension. Live
-  recording and DRM-protected media are unsupported.
+  M3U lists, live and finished HLS streams and supported static DASH manifests.
+  Dynamic or signed-in pages may require the browser extension. Klippo
+  skips DRM-protected media.
 - Optional **yt-dlp** can inspect additional video pages and playlists.
   **FFmpeg** provides local thumbnails, previews and conversion. Klippo
   looks for these programs on `PATH`. You can also select their installed
@@ -68,6 +68,38 @@ or resolution. The default keeps your existing category folders.
 - Choose **Convert media** on a finished video or audio file. Select MP4,
   WebM, MP3, M4A or WAV and a destination. Klippo keeps the original,
   refuses to replace an existing output and lets you cancel the conversion.
+
+### Save individual chapters
+
+Play a YouTube video in the browser with Klippo Integration, then choose a
+quality or **Audio only**. You can also use **Find videos** with a configured
+yt-dlp installation. If the video supplies chapters, expand **Choose chapters**
+in **Download File Info** and check the sections you want. **Save all separately**
+selects every chapter. **Full video** or **Full audio** clears the selection.
+
+Klippo downloads the complete source once, then uses FFmpeg to cut and
+encode the selected time ranges. Allow space for the source and the clips.
+One selection produces a numbered MP4 or M4A file. Several selections go in a
+new **Chapters** folder with the original chapter numbers and titles. Klippo
+removes the temporary source after processing. The finished size is the sum
+of the files saved. Split clips omit subtitles. Stopping a direct HTTP chapter
+job or cancelling the conversion requires downloading the source again.
+
+### Record a live stream
+
+Choose **LIVE · Record** in the browser or open a live HLS playlist
+(`.m3u8`) in Klippo. Choose a single broadcast and click **Record live**
+in **Download File Info**. Recording starts near the current broadcast
+position. Progress shows elapsed media time and bytes received. Click
+**Stop & save** to finish early, or let the broadcast end automatically.
+For a direct playlist, **Tasks > Grab video stream** also has a **Record live** button.
+If the playlist skips ahead, Klippo keeps the complete segments it received
+and shows a warning. If the audio and video cannot be joined, Klippo tries
+to keep the original tracks as separate files.
+
+Recordings start immediately and cannot be resumed. YouTube live recording
+requires an accessible HLS playlist. Live DASH, live SABR and DRM-protected
+broadcasts are unsupported. An ordinary queued download cannot start recording.
 
 **Private download** keeps the item out of saved history and exports.
 Pause and resume work within the same Klippo session. Closing Klippo drops
@@ -280,9 +312,9 @@ older version, upgrade first to use this option.
 - **HLS / M3U8 grabber**: picks the best variant of a master playlist,
   supports `#EXT-X-MAP` and `#EXT-X-BYTERANGE`, downloads parts in parallel,
   resumes by part and joins them into one file. AES-128 streams are
-  decrypted. Live playlists (no `#EXT-X-ENDLIST`) are refused with a message:
-  Klippo does not record live streams. DRM streams (SAMPLE-AES, FairPlay,
-  Widevine) are rejected with a message.
+  decrypted. For an ongoing broadcast, choose **Record live** in the
+  desktop app. Klippo follows the playlist as segments arrive and rejects
+  DRM streams (SAMPLE-AES, FairPlay, Widevine).
 - **TS to MP4**: an MPEG-TS stream with H.264 video and AAC audio is saved
   as a regular MP4 file (an M4A file when it has only audio). The frames are
   copied, not encoded again: the index goes at the start of the file, B-frame
@@ -520,7 +552,8 @@ older version, upgrade first to use this option.
   replays the web player's own SABR stream request (with its
   proof-of-origin token), downloads the video and audio streams, and joins
   them into one MP4 (`core/youtube.rs`, `core/mp4mux.rs`). Pause and resume
-  work. Live streams are not offered and not recorded. See
+  work on finished videos. The browser also sends available chapter times
+  and offers live recording when the player provides an HLS playlist. See
   `extension/README.md` for how it works.
 
 ---
@@ -579,6 +612,8 @@ klippo.exe --cli -d "https://example.com/large.iso" -c 16 -l 2M
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
 # (saved as video.mp4 when the stream is H.264 and AAC; add --keep-ts to keep video.ts)
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls --audio-lang "es,en" --sub-lang all
+# Record an ongoing broadcast. Press Ctrl+C to save the complete segments.
+klippo.exe --cli --record-live -d "https://example.com/live/master.m3u8" -f broadcast.ts
 # (Spanish audio when the stream has it; every subtitle language as video.<language>.srt)
 
 # A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
@@ -615,11 +650,12 @@ instead of doing them.
   Content-Disposition naming, explicit name priority, pause + resume with
   state check, fresh start, changed remote file, live speed-limit change,
    shared global limiter, oversized chunks in the limiter, private resume
-   without a sidecar, HLS renewal after a rejected request and refusal of
-   live streams before any segment is fetched.
+   without a sidecar, HLS renewal after a rejected request and explicit
+   opt-in before fetching any live segments.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
-  HLS.
+  HLS, live recording and chapter export. The media tests use local synthetic
+  video when FFmpeg is available.
 - `tests/torrent_e2e.rs`: BitTorrent against a local tracker and a local
   seeder (127.0.0.1 only): a .torrent file with a file of the same name in
   the way, a magnet link (metadata from the peer), one file of three, and a
@@ -709,8 +745,7 @@ tests/                    integration tests
 - The Site Grabber reads pages one after the other, does not run their
   scripts (links that only a script makes are not found) and does not save
   the pages themselves. The stream grabber is in Tasks > Grab video stream.
-- Left out on purpose: live stream recording (YouTube live and live HLS) and
-  a "turn off computer when done" option.
+- The app has no "turn off computer when done" option.
 - Not applicable: registration (Klippo is free and needs no serial number)
   and Internet Explorer integration (Windows 11 has no Internet Explorer;
   Chrome, Edge, Brave and Firefox use the Klippo extension).

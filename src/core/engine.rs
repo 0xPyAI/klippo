@@ -63,6 +63,10 @@ pub struct EngineControl {
 }
 
 impl EngineControl {
+    pub(crate) fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
     /// Stops the download; progress is kept so it can resume later.
     pub fn stop(&self) {
         self.cancel_tx.send_replace(true);

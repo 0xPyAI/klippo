@@ -202,6 +202,11 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 return ExtensionResponse::new("ignored", "file type or site is not captured");
             }
             let mut media = req.media;
+            media.live &= req.media_type.as_deref() == Some("hls");
+            // A page may suggest chapter boundaries, never choose output files.
+            for chapter in &mut media.chapters {
+                chapter.selected = false;
+            }
             media.normalize();
             let msg = IpcMessage {
                 media,

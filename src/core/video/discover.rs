@@ -244,12 +244,14 @@ fn hls_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Strin
     if streams.is_empty() {
         let media = hls::media_playlist(text, url).map_err(|e| e.to_string())?;
         if media.live {
-            return Err(hls::LIVE_STREAM.into());
+            video.info.live = true;
+            video.set_duration(0.);
         }
-        if media.segments.is_empty() {
+        if media.segments.is_empty() && !media.live {
             return Err("The playlist has no media parts.".into());
         }
-        video.variants.push(Variant { url: url.to_string(), stream: true, bytes: media.range_bytes(), ext: "mp4".into(), ..Default::default() });
+        let bytes = if media.live { None } else { media.range_bytes() };
+        video.variants.push(Variant { url: url.to_string(), stream: true, bytes, ext: "mp4".into(), ..Default::default() });
     } else {
         for (attrs, target) in streams {
             let group = attr(attrs, "AUDIO");
@@ -414,6 +416,7 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
                 budget -= 1;
                 match manifest(client, &url, options, &prefs.audio_languages).await {
                     Ok(child) => {
+                        item.info.live |= child.info.live;
                         if item.info.duration == 0 {
                             item.info.duration = child.info.duration;
                             item.duration_ms = child.duration_ms;
@@ -451,11 +454,12 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
         item.variants = variants;
         let index = item.preferred(prefs.quality);
         let choice = &item.variants[index];
-        if budget > 0 && item.info.duration == 0 && choice.master.is_some() {
+        if budget > 0 && !item.info.live && item.info.duration == 0 && choice.master.is_some() {
             budget -= 1;
             if let Some(url) = web_url(&choice.url) {
                 match manifest(client, &url, options, &prefs.audio_languages).await {
                     Ok(child) => {
+                        item.info.live |= child.info.live;
                         item.info.duration = child.info.duration;
                         item.duration_ms = child.duration_ms;
                         if choice.audio.is_none() {
@@ -683,7 +687,9 @@ mod tests {
         let protected = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"secret\"\n#EXTINF:5,\nclip.ts\n#EXT-X-ENDLIST";
         assert!(hls_video(protected, &url, &[]).is_err());
         let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n";
-        assert!(hls_video(live, &url, &[]).is_err());
+        let live = hls_video(live, &url, &[]).unwrap().metadata(0);
+        assert!(live.live);
+        assert_eq!((live.duration, live.estimate), (0, None));
     }
 
     #[tokio::test]
@@ -737,13 +743,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..9 {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let mut b = [0; 4096];
                 let n = s.read(&mut b).await.unwrap();
                 let req = String::from_utf8_lossy(&b[..n]);
                 let (mime,body)=match req.split_whitespace().nth(1).unwrap(){
-                    "/watch"=>("text/html","<title>Demo</title><video src='live.m3u8'></video><video src='master.m3u8'></video>"),
+                    "/watch"=>("text/html","<title>Demo</title><video src='master.m3u8'></video>"),
+                    "/both"=>("text/html","<title>Demo</title><video src='live.m3u8'></video><video src='master.m3u8'></video>"),
                     "/live.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n"),
                     "/master.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"audio\"\nsmall.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1200000,RESOLUTION=1920x1080,AUDIO=\"audio\"\nlarge.m3u8\n"),
                     "/large.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n#EXT-X-ENDLIST\n"),
@@ -760,14 +767,23 @@ mod tests {
         });
         let videos =
             inspect(&format!("{base}/watch"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
-        assert_eq!(videos.len(), 1, "skip the unavailable live stream and keep the episode");
+        assert_eq!(videos.len(), 1);
         let v = &videos[0];
+        assert!(!v.info.live);
         assert_eq!(v.info.title, "Demo");
         assert_eq!(v.info.duration, 5);
         assert_eq!(v.metadata(0).estimate, Some(750000));
         assert_eq!(v.variants.len(), 3);
         assert_eq!(v.preferred(Quality::Audio), 2);
         assert!(v.variants[0].audio.as_ref().unwrap().ends_with("/sound.m3u8"));
+        let live =
+            inspect(&format!("{base}/live.m3u8"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
+        assert!(live[0].info.live && live[0].metadata(0).estimate.is_none());
+        let both =
+            inspect(&format!("{base}/both"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().any(|v| v.info.live && v.metadata(0).estimate.is_none()));
+        assert!(both.iter().any(|v| !v.info.live && v.metadata(0).estimate == Some(750000)));
         let direct =
             inspect(&format!("{base}/direct"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
         assert_eq!(direct[0].metadata(0).estimate, Some(3));

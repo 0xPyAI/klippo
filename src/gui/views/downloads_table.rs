@@ -384,8 +384,8 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                     }
                                 }
                                 "status" => {
-                                    let mut status = item.status.display_text().to_owned();
-                                    if item.total_size.is_some() && (item.status.is_active() || item.status == DownloadStatus::Paused) {
+                                    let mut status = item.chapter_progress().unwrap_or_else(|| item.status.display_text().to_owned());
+                                    if !item.saving_chapters() && item.total_size.is_some() && (item.status.is_active() || item.status == DownloadStatus::Paused) {
                                         status = format!("{status}  {:.0}%", item.progress_fraction() * 100.);
                                     }
                                     let label = ui.add(egui::Label::new(RichText::new(status).color(color)).truncate());
@@ -463,16 +463,18 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
     }
     if completed {
         pick(ui, action, id, true, "Open", TableAction::Open);
-        pick(ui, action, id, true, "Open with...", TableAction::OpenWith);
+        if item.media.selected_chapters() <= 1 {
+            pick(ui, action, id, true, "Open with...", TableAction::OpenWith);
+        }
     }
     pick(ui, action, id, true, "Open folder", TableAction::OpenFolder);
     ui.separator();
     if item.status == DownloadStatus::Blocked {
         pick(ui, action, id, true, "Check file again", TableAction::ResumeOne);
     } else {
-        pick(ui, action, id, item.status.can_start(), "Resume download", TableAction::Resume);
+        pick(ui, action, id, item.status.can_start(), item.resume_label(), TableAction::Resume);
     }
-    pick(ui, action, id, item.status.transferring(), "Stop download", TableAction::Stop);
+    pick(ui, action, id, item.can_stop(), if item.media.live { "Stop & save recording" } else { "Stop download" }, TableAction::Stop);
     pick(ui, action, id, !item.status.is_active(), "Redownload", TableAction::Redownload);
     let refreshable = crate::gui::refresh::refreshable(item);
     pick(ui, action, id, refreshable, "Refresh download address...", TableAction::RefreshAddress);
@@ -482,7 +484,7 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
     pick(ui, action, id, true, "Properties...", TableAction::ShowProperties);
     // A finished file can go only into a synchronization queue, which checks it again.
     let targets: Vec<_> = queues.iter().filter(|q| !completed || q.repeat_enabled).collect();
-    if !targets.is_empty() {
+    if !targets.is_empty() && !item.media.live {
         ui.menu_button("Move to queue", |ui| {
             crate::gui::theme::menu_style(ui);
             for q in targets {

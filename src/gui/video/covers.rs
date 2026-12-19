@@ -47,11 +47,15 @@ impl DownloadItem {
     }
     pub fn can_convert(&self) -> bool {
         self.status == DownloadStatus::Completed
+            && self.media.selected_chapters() <= 1
             && self.kind != DownloadKind::Torrent
             && (self.is_video() || self.category == Category::Music || self.media.audio_only)
     }
     pub fn can_preview(&self) -> bool {
-        if !self.is_video() || self.kind == DownloadKind::Torrent {
+        if !self.is_video() || self.kind == DownloadKind::Torrent || self.media.selected_chapters() > 1 {
+            return false;
+        }
+        if self.status != DownloadStatus::Completed && (self.media.live || self.kind == DownloadKind::Http && self.media.selected_chapters() > 0) {
             return false;
         }
         match self.status {

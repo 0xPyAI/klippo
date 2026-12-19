@@ -20,8 +20,10 @@ use super::http::{self, RequestOptions};
 use super::tracks::{self, StreamTracks, Track};
 use super::{mkvmux, mp4mux};
 
-/// The error for a live stream: Klippo downloads finished videos only.
-pub const LIVE_STREAM: &str = "This is a live stream. Klippo does not record live streams.";
+mod live;
+
+/// A live manifest requires a deliberate recording request, never a background download.
+pub const LIVE_STREAM: &str = "For live video, open an HLS (.m3u8) playlist and choose Record live in Download File Info.";
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -70,8 +72,13 @@ pub struct MediaPlaylist {
     /// `#EXT-X-MAP` initialization section (fragmented MP4 streams).
     pub init: Option<HlsSegment>,
     pub segments: Vec<HlsSegment>,
-    /// A live playlist (no `#EXT-X-ENDLIST`): Klippo does not record live streams.
+    /// The playlist is still growing.
     pub live: bool,
+    /// The selected rendition, as opposed to the master playlist.
+    pub source: String,
+    pub sequence: Option<u64>,
+    pub target_seconds: u64,
+    pub durations_ms: Vec<u64>,
 }
 
 impl MediaPlaylist {
@@ -120,6 +127,7 @@ pub struct HlsProgress {
     pub total_parts: AtomicUsize,
     pub done_parts: AtomicUsize,
     pub bytes: AtomicU64,
+    pub recorded_ms: AtomicU64,
     /// Known transfer length, before any remux. Zero means unknown.
     pub known_total: AtomicU64,
     /// Playlist or browser estimate. Used only for display and ETA.
@@ -130,6 +138,7 @@ pub struct HlsProgress {
 impl HlsProgress {
     pub(crate) const MERGING: usize = 1;
     pub(crate) const CONVERTING: usize = 2;
+    pub(crate) const RECORDING: usize = 3;
 
     pub fn fraction(&self) -> f64 {
         let total = self.total_parts.load(Ordering::Relaxed);
@@ -166,6 +175,9 @@ impl HlsProgress {
     /// In-flight bytes contribute to transfer speed, never to the average
     /// segment size. Prefer a full-playlist estimate over an early sample.
     pub fn estimated_total(&self) -> Option<u64> {
+        if self.stage.load(Ordering::Relaxed) == Self::RECORDING {
+            return None;
+        }
         let known = self.known_total.load(Ordering::Relaxed);
         if known > 0 {
             return Some(known);
@@ -190,14 +202,33 @@ impl HlsProgress {
 #[derive(Clone)]
 pub struct HlsControl {
     cancel_tx: Arc<watch::Sender<bool>>,
+    finish_tx: Option<Arc<watch::Sender<bool>>>,
 }
 
 impl HlsControl {
+    /// True when Stop will finalize a recording instead of pausing a download.
+    pub fn records_live(&self) -> bool {
+        self.finish_tx.is_some()
+    }
+
+    pub(crate) fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
     pub(crate) fn new(cancel_tx: Arc<watch::Sender<bool>>) -> Self {
-        Self { cancel_tx }
+        Self { cancel_tx, finish_tx: None }
     }
 
     pub fn stop(&self) {
+        if let Some(finish) = &self.finish_tx {
+            finish.send_replace(true);
+        } else {
+            self.cancel();
+        }
+    }
+
+    /// Removing or replacing an item discards an unfinished recording.
+    pub(crate) fn cancel(&self) {
         self.cancel_tx.send_replace(true);
     }
 }
@@ -248,6 +279,7 @@ pub struct HLSGrabber {
     temp_dir: PathBuf,
     request: RequestOptions,
     progress: Arc<HlsProgress>,
+    finish_tx: Option<Arc<watch::Sender<bool>>>,
     cancel_tx: Arc<watch::Sender<bool>>,
     cancel_rx: watch::Receiver<bool>,
 }
@@ -272,6 +304,7 @@ impl HLSGrabber {
             connections: connections.clamp(1, 16),
             request: RequestOptions::default(),
             progress: Arc::new(HlsProgress::default()),
+            finish_tx: None,
             cancel_tx: Arc::new(cancel_tx),
             cancel_rx,
         }
@@ -326,11 +359,21 @@ impl HLSGrabber {
     }
 
     pub fn control(&self) -> HlsControl {
-        HlsControl::new(self.cancel_tx.clone())
+        HlsControl { cancel_tx: self.cancel_tx.clone(), finish_tx: self.finish_tx.clone() }
+    }
+
+    /// Enable before obtaining the control so Stop will finalize the recording.
+    pub fn set_record_live(&mut self, enabled: bool) {
+        self.finish_tx = enabled.then(|| Arc::new(watch::channel(false).0));
     }
 
     pub fn output_path(&self) -> &Path {
         &self.output_path
+    }
+
+    /// Redirect only the assembled media. Resume parts keep their stable path.
+    pub(crate) fn set_assembly_path(&mut self, path: PathBuf) {
+        self.output_path = path;
     }
 
     /// Media segment URLs of the playlist (the best variant of a master playlist).
@@ -388,16 +431,19 @@ impl HLSGrabber {
 /// they are the variant's own; else the stream at `url` (a master playlist or
 /// a DASH manifest) gives them. A plain media playlist has none.
 pub async fn stream_tracks(url: &str, master_url: Option<&str>, request: &RequestOptions) -> Result<StreamTracks, BoxError> {
-    stream_tracks_for(url, master_url, request, &[]).await
+    stream_tracks_for(url, master_url, request, &[], false).await
 }
 
 pub(crate) async fn stream_tracks_for(
-    url: &str, master_url: Option<&str>, request: &RequestOptions, languages: &[String],
+    url: &str, master_url: Option<&str>, request: &RequestOptions, languages: &[String], check_live: bool,
 ) -> Result<StreamTracks, BoxError> {
     let client = request.build_client()?;
     if let Some(master) = master_url.filter(|m| !m.is_empty() && *m != url) {
         if let Some(text) = fetch_if_playlist(request, &client, master).await? {
-            if let Ok(Playlist::Master { tracks, .. }) = parse_playlist_with(&text, &Url::parse(master)?, &[], Some(url)) {
+            if let Ok(Playlist::Master { mut tracks, .. }) = parse_playlist_with(&text, &Url::parse(master)?, &[], Some(url)) {
+                if check_live {
+                    tracks.live = is_live_playlist(request, &client, url).await;
+                }
                 return Ok(tracks);
             }
         }
@@ -410,9 +456,20 @@ pub(crate) async fn stream_tracks_for(
         return Ok(dash::parse(&text, &parsed)?.tracks_for(height, &langs));
     }
     Ok(match parse_playlist_with(&text, &parsed, &[], None)? {
-        Playlist::Master { tracks, .. } => tracks,
-        Playlist::Media(_) => StreamTracks::default(),
+        Playlist::Master { mut tracks, video, .. } => {
+            if check_live && super::video::discover::related(&parsed, &video).is_some() {
+                tracks.live = is_live_playlist(request, &client, &video).await;
+            }
+            tracks
+        }
+        Playlist::Media(p) => StreamTracks { live: p.live, ..Default::default() },
     })
+}
+
+async fn is_live_playlist(request: &RequestOptions, client: &Client, url: &str) -> bool {
+    let Ok(base) = Url::parse(url) else { return false };
+    let Ok(Some(text)) = fetch_if_playlist(request, client, url).await else { return false };
+    media_playlist(&text, &base).is_ok_and(|list| list.live)
 }
 
 /// The text of `url` when it is an M3U8 playlist or a DASH manifest; None for media data.
@@ -444,12 +501,23 @@ impl HLSGrabber {
     /// subtitles are saved next to it as SRT files.
     pub async fn run(&self) -> Result<PathBuf, BoxError> {
         let mut cancel_rx = self.cancel_rx.clone();
+        // Stop before any segments have arrived must also interrupt a stalled
+        // master, variant or audio request. Once recording, Stop saves instead.
+        let stopped = async {
+            if let Some(tx) = &self.finish_tx {
+                wait_for_true(&mut tx.subscribe()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(stopped);
         let client = self.request.build_client()?;
         let (video, master_audio, found) = tokio::select! {
             p = self.resolve_source(&client, &self.m3u8_url) => p?,
+            _ = &mut stopped => return Err(Box::new(DownloadStopped)),
             _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
         };
-        if video.segments.is_empty() {
+        if video.segments.is_empty() && !video.live {
             return Err("No media segments found in M3U8 playlist.".into());
         }
         // A quality playlist from the browser: its master playlist has the
@@ -460,6 +528,7 @@ impl HLSGrabber {
         if let Some(master) = self.master_url.as_deref().filter(|_| wanted && self.subtitles.is_none() && found == StreamTracks::default()) {
             let read = tokio::select! {
                 t = stream_tracks(&self.m3u8_url, Some(master), &self.request) => t,
+                _ = &mut stopped => return Err(Box::new(DownloadStopped)),
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
             };
             match read {
@@ -475,12 +544,19 @@ impl HLSGrabber {
         let audio = match audio_url.map(AudioSource::Url).or(master_audio) {
             Some(AudioSource::Url(url)) => Some(tokio::select! {
                 p = self.resolve_source(&client, &url) => p?.0,
+                _ = &mut stopped => return Err(Box::new(DownloadStopped)),
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
             }),
             Some(AudioSource::Segments(playlist)) => Some(playlist),
             None => None,
         };
 
+        if let Some(finish) = &self.finish_tx {
+            if !video.live {
+                return Err("This broadcast is no longer live. Download it as a finished video instead.".into());
+            }
+            return self.record(&client, video, audio, finish.subscribe()).await;
+        }
         if video.live || audio.as_ref().is_some_and(|a| a.live) {
             return Err(LIVE_STREAM.into());
         }
@@ -643,6 +719,14 @@ impl HLSGrabber {
             self.concat(Stream::Audio, audio_parts, &audio_file)?;
         }
 
+        let result = self.assemble_files(&self.temp_dir, has_audio).await?;
+        let _ = resume::clear(&self.temp_dir, Source::Hls);
+        Ok(result)
+    }
+
+    async fn assemble_files(&self, dir: &Path, has_audio: bool) -> Result<(PathBuf, f64), BoxError> {
+        let video_file = dir.join("video.bin");
+        let audio_file = dir.join("audio.bin");
         let mut start = 0.0;
         let staged = super::parts::stage(&self.output_path)?;
         let ext = if mkvmux::looks_like_webm(&video_file) {
@@ -682,7 +766,7 @@ impl HLSGrabber {
         } else {
             // A separate audio stream first goes into the TS (on a thread for blocking work).
             let ts_file = if has_audio {
-                let joined = self.temp_dir.join("joined.ts");
+                let joined = dir.join("joined.ts");
                 let (video, audio, target) = (video_file.clone(), audio_file.clone(), joined.clone());
                 tokio::task::spawn_blocking(move || super::ts::merge(&video, &audio, &target))
                     .await
@@ -708,8 +792,15 @@ impl HLSGrabber {
             }
         };
 
-        let final_path = super::parts::publish(staged, &self.output_path, &with_extension(&self.output_path, ext))?;
-        let _ = resume::clear(&self.temp_dir, Source::Hls);
+        let wanted = with_extension(&self.output_path, ext);
+        let final_path = if self.finish_tx.is_some() {
+            if *self.cancel_rx.borrow() {
+                return Err(Box::new(DownloadStopped));
+            }
+            super::parts::publish_new(staged, &wanted)?
+        } else {
+            super::parts::publish(staged, &self.output_path, &wanted)?
+        };
         Ok((final_path, start))
     }
 
@@ -911,7 +1002,8 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
     let mut pending_variant: Option<VariantInfo> = None;
     // Renditions with their own playlist: (audio, group, track).
     let mut renditions: Vec<(bool, String, Track)> = Vec::new();
-    let mut media = MediaPlaylist::default();
+    let mut media = MediaPlaylist { source: base.to_string(), ..Default::default() };
+    let mut segment_ms = 0;
     let mut pending_range: Option<String> = None;
     let mut next_offset = 0u64;
     let mut sequence = 0u64;
@@ -951,7 +1043,18 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
                 renditions.push((kind == "AUDIO", attr_value(attrs, "GROUP-ID").unwrap_or_default(), track));
             }
         } else if let Some(n) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            sequence = n.trim().parse().unwrap_or(0);
+            sequence = n.trim().parse().map_err(|_| "Invalid HLS media sequence")?;
+            media.sequence = Some(sequence);
+        } else if let Some(n) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            media.target_seconds = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = line.strip_prefix("#EXTINF:") {
+            let secs = n.split(',').next().unwrap_or("").trim().parse::<f64>().unwrap_or(0.);
+            segment_ms = (secs.clamp(0., 86400.) * 1000.).round() as u64;
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
+            let method = attr_value(attrs, "METHOD").unwrap_or_default();
+            if !matches!(method.as_str(), "AES-128" | "NONE") || attr_value(attrs, "KEYFORMAT").is_some_and(|s| s != "identity") {
+                return Err("This HLS stream is DRM-protected.".into());
+            }
         } else if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
             ended = true;
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
@@ -984,6 +1087,7 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
                 next_offset = offset.checked_add(len).ok_or("Invalid segment range")?;
             }
             media.segments.push(HlsSegment { url, byte_range, key: key_for(&key, sequence) });
+            media.durations_ms.push(std::mem::take(&mut segment_ms));
             sequence = sequence.checked_add(1).ok_or("Invalid segment sequence")?;
         }
     }
@@ -1129,8 +1233,8 @@ mod tests {
     #[test]
     fn progress_uses_completed_media_parts_and_tracks_audio_separately() {
         let part = HlsSegment { url: "https://media.example/part".into(), byte_range: None, key: None };
-        let video = MediaPlaylist { init: Some(part.clone()), segments: vec![part.clone(); 10], live: false };
-        let audio = MediaPlaylist { init: None, segments: vec![part; 5], live: false };
+        let video = MediaPlaylist { init: Some(part.clone()), segments: vec![part.clone(); 10], ..Default::default() };
+        let audio = MediaPlaylist { segments: vec![part; 5], ..Default::default() };
         let progress = HlsProgress::default();
         progress.total_parts.store(16, Ordering::Relaxed);
         progress.begin_playlists(&video, Some(&audio));

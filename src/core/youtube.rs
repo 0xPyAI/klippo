@@ -75,7 +75,7 @@ pub struct YoutubeSpec {
     pub video: Option<YoutubeFormat>,
     pub audio: YoutubeFormat,
     pub duration_ms: u64,
-    /// A live stream: Klippo does not record live streams and refuses it.
+    /// Live playback needs an HLS manifest instead of the on-demand SABR session.
     pub live: bool,
     /// The video's audio languages (original and dubbed), when it has more than one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -441,6 +441,11 @@ impl YoutubeGrabber {
 
     pub fn output_path(&self) -> &Path {
         &self.output_path
+    }
+
+    /// Redirect only the assembled media. Resume parts keep their stable path.
+    pub(crate) fn set_assembly_path(&mut self, path: PathBuf) {
+        self.output_path = path;
     }
 
     fn state_path(&self) -> PathBuf {

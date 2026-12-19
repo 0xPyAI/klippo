@@ -59,6 +59,7 @@ impl Track {
 pub struct StreamTracks {
     pub audio: Vec<Track>,
     pub subtitles: Vec<Track>,
+    pub live: bool,
     /// The rendition selected by the manifest reader for this request.
     pub selected_audio: Option<usize>,
 }

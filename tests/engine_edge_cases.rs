@@ -576,8 +576,8 @@ async fn renewed_hls_reuses_only_matching_parts_after_a_rejected_link() {
 }
 
 #[tokio::test]
-async fn hls_live_stream_is_refused() {
-    // A media playlist without #EXT-X-ENDLIST is a live stream: no recording.
+async fn hls_live_stream_requires_an_explicit_recording_request() {
+    // Ordinary downloads must never turn into unbounded recordings.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let segment_requests = Arc::new(AtomicUsize::new(0));
@@ -606,7 +606,7 @@ async fn hls_live_stream_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("live.ts");
     let grabber = HLSGrabber::new(&format!("http://{}/live.m3u8", addr), &out, 4);
-    let err = tokio::time::timeout(Duration::from_secs(10), grabber.run()).await.expect("must not wait for the stream").expect_err("live must fail");
+    let err = tokio::time::timeout(Duration::from_secs(10), grabber.run()).await.expect("must not wait for the stream").expect_err("recording requires opt-in");
     assert_eq!(err.to_string(), klippo::core::hls::LIVE_STREAM);
     assert_eq!(segment_requests.load(Ordering::SeqCst), 0);
     assert!(!out.exists());

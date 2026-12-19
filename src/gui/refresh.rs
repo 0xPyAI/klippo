@@ -74,7 +74,7 @@ impl NewAddress {
             DownloadKind::Youtube => self.youtube.as_ref().zip(item.youtube.as_ref()).is_some_and(|(a, b)| {
                 !a.live && !a.video_id.is_empty() && a.video_id == b.video_id && a.video.is_some() == b.video.is_some()
             }),
-            DownloadKind::Hls => self.youtube.is_none() && self.stream,
+            DownloadKind::Hls => self.youtube.is_none() && self.stream && self.media.live == item.media.live,
             DownloadKind::Http => self.youtube.is_none() && !self.stream,
             _ => false,
         }
@@ -483,6 +483,11 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
             next.height = item.media.height;
         }
         next.normalize();
+        // The signed URLs can change without changing the requested clips.
+        if item.media.selected_chapters() > 0 {
+            next.chapters.clone_from(&item.media.chapters);
+            next.audio_only = item.media.audio_only;
+        }
         item.media = next;
     }
     if let Some(yt) = &address.youtube {
@@ -589,6 +594,19 @@ mod tests {
         assert!(matches!(file_verdict(&item, &next, &probe), RefreshVerdict::AskFirst(_)));
         probe.etag = None;
         assert!(matches!(file_verdict(&item, &other, &probe), RefreshVerdict::AskFirst(_)));
+    }
+
+    #[test]
+    fn chapter_refresh_keeps_the_requested_ranges_when_the_new_address_has_no_markers() {
+        use crate::core::video::chapters::Chapter;
+        let mut item = partial();
+        item.media.chapters = vec![Chapter { title: "Chosen".into(), start_ms: 2500, end_ms: 4100, selected: true }];
+        let mut next = NewAddress { url: item.url.clone(), ..Default::default() };
+        next.media.title = "Updated title".into();
+        apply_address(&mut item, &next);
+        assert_eq!(item.media.selected_chapters(), 1);
+        assert_eq!(item.media.chapters[0].start_ms, 2500);
+        assert_eq!(item.media.title, "Updated title");
     }
 
     #[test]

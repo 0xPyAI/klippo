@@ -184,8 +184,15 @@ other players seek and play the sound correctly).
 
 Limits:
 
-- Live streams (YouTube live and live HLS) are not listed: Klippo does not
-  record live streams.
+- **LIVE · Record** opens a supported HLS broadcast in the desktop app.
+  Choose **Record live**, then **Stop & save** to finish early. Live video
+  has no fixed size. YouTube broadcasts need an accessible HLS playlist.
+  Live DASH and live SABR are unsupported.
+- YouTube qualities show a chapter count when the player supplies chapter
+  markers or a timestamped description. In **Download File Info**, expand
+  **Choose chapters** to select MP4 video or M4A audio clips. This needs
+  FFmpeg on the desktop. Klippo transfers the whole source once and keeps
+  only the selected clips. The Chrome Web Store package omits YouTube support.
 - DRM-protected HLS (SAMPLE-AES, FairPlay), DRM-protected DASH streams and
   encrypted MP4 or WebM files are not supported; they are listed but
   marked.

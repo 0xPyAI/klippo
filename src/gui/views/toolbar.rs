@@ -208,12 +208,28 @@ fn transfer_commands(app: &mut KlippoApp, ui: &mut Ui, width: f32, small: bool) 
     }
     let compact = small || width < 760.;
     let selected = |d: &&crate::gui::state::DownloadItem| app.selection.contains(&d.id);
-    let can_stop = app.downloads.iter().filter(selected).any(|d| d.status.transferring());
+    let can_stop = app.downloads.iter().filter(selected).any(|d| d.can_stop());
     let can_resume = app.downloads.iter().filter(selected).any(|d| d.status.can_start());
-    if can_stop && action_button(ui, Icon::Pause, "Pause", ButtonStyle::Outline, compact).clicked() {
+    let recording = app.downloads.iter().filter(selected).any(|d| d.media.live && d.status.transferring());
+    let exporting = app.downloads.iter().filter(selected).any(|d| d.can_stop() && d.media.selected_chapters() > 0 && !d.resumable_transfer());
+    let start = if app.selection.len() == 1 {
+        app.downloads.iter().filter(selected)
+            .find(|d| d.media.live || d.media.selected_chapters() > 0)
+            .map_or("Resume", |d| d.resume_label())
+    } else {
+        "Resume"
+    };
+    let (icon, label) = if recording {
+        (Icon::Stop, "Stop & save")
+    } else if exporting {
+        (Icon::Stop, "Stop")
+    } else {
+        (Icon::Pause, "Pause")
+    };
+    if can_stop && action_button(ui, icon, label, ButtonStyle::Outline, compact).clicked() {
         app.pause_selected();
     }
-    if can_resume && action_button(ui, Icon::Play, "Resume", ButtonStyle::Outline, compact).clicked() {
+    if can_resume && action_button(ui, Icon::Play, start, ButtonStyle::Outline, compact).clicked() {
         app.resume_selected();
     }
     if width >= 540. {

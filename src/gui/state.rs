@@ -228,6 +228,7 @@ pub enum DownloadStatus {
     Queued,
     Connecting,
     Downloading,
+    Recording,
     Merging,
     Converting,
     Verifying,
@@ -244,6 +245,7 @@ impl DownloadStatus {
             DownloadStatus::Queued => "Queued",
             DownloadStatus::Connecting => "Connecting",
             DownloadStatus::Downloading => "Downloading",
+            DownloadStatus::Recording => "Recording",
             DownloadStatus::Merging => "Merging",
             DownloadStatus::Converting => "Converting",
             DownloadStatus::Verifying => "Verifying",
@@ -256,7 +258,7 @@ impl DownloadStatus {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Connecting | Self::Downloading | Self::Merging | Self::Converting | Self::Verifying)
+        matches!(self, Self::Connecting | Self::Downloading | Self::Recording | Self::Merging | Self::Converting | Self::Verifying)
     }
 
     pub fn has_finished_file(&self) -> bool {
@@ -264,7 +266,7 @@ impl DownloadStatus {
     }
 
     pub fn transferring(&self) -> bool {
-        matches!(self, Self::Connecting | Self::Downloading)
+        matches!(self, Self::Connecting | Self::Downloading | Self::Recording)
     }
 
     /// Can be started or resumed.
@@ -331,6 +333,8 @@ pub struct DownloadItem {
     pub private: bool,
     #[serde(skip)]
     pub(crate) private_session: Option<crate::core::resume::PrivateSession>,
+    #[serde(skip)]
+    chapter_step: usize,
     pub id: u64,
     pub url: String,
     pub filename: String,
@@ -427,9 +431,48 @@ pub struct DownloadItem {
 }
 
 impl DownloadItem {
+    pub fn saving_chapters(&self) -> bool {
+        self.status == DownloadStatus::Converting && self.media.selected_chapters() > 0
+    }
+
+    pub fn chapter_progress(&self) -> Option<String> {
+        if !self.saving_chapters() {
+            return None;
+        }
+        let count = self.media.selected_chapters();
+        Some(if self.chapter_step == 0 { "Preparing clips".into() } else { format!("Chapter {} of {count}", self.chapter_step) })
+    }
+
+    pub fn can_stop(&self) -> bool {
+        self.status.transferring() || self.saving_chapters()
+    }
+
+    pub fn resume_label(&self) -> &'static str {
+        if self.media.live {
+            "Record again"
+        } else if self.media.selected_chapters() > 0 && !self.resumable_transfer() {
+            "Restart download"
+        } else {
+            "Resume download"
+        }
+    }
+
+    pub fn resumable_transfer(&self) -> bool {
+        if self.media.live || self.saving_chapters() {
+            return false;
+        }
+        if self.media.selected_chapters() > 0 && (self.kind == DownloadKind::Http || self.status == DownloadStatus::Cancelled) {
+            return false;
+        }
+        self.kind != DownloadKind::Http || self.resumable
+    }
+
     pub fn progress_fraction(&self) -> f32 {
         if self.status == DownloadStatus::Completed {
             return 1.0;
+        }
+        if self.saving_chapters() {
+            return self.chapter_step.saturating_sub(1) as f32 / self.media.selected_chapters() as f32;
         }
         if let Some(total) = self.total_size {
             if total > 0 {
@@ -450,8 +493,56 @@ impl DownloadItem {
         }
     }
 
+    fn record_output(&mut self, path: PathBuf) {
+        if let Some(name) = path.file_name() {
+            self.filename = name.to_string_lossy().into_owned();
+        }
+        self.save_path = path;
+        if self.media.selected_chapters() > 0 {
+            self.media.duration = self.media.selected_duration();
+        }
+        self.speed_bps = 0.0;
+        self.eta_seconds = None;
+        self.retries_done = 0;
+        self.record_saved_size();
+    }
+
+    fn stopped_without_parts(&mut self) {
+        self.status = DownloadStatus::Cancelled;
+        self.downloaded_bytes = 0;
+        self.segments.clear();
+        self.chapter_step = 0;
+        self.speed_bps = 0.;
+        self.eta_seconds = None;
+    }
+
+    fn finish_on_exit(&mut self, event: GuiEvent, scan: bool) {
+        match event {
+            GuiEvent::Recorded { seconds, .. } => self.media.duration = seconds,
+            GuiEvent::Note { text, .. } => self.error_message = Some(text),
+            GuiEvent::Progress { downloaded, .. } => self.downloaded_bytes = downloaded,
+            GuiEvent::StatusChanged { status: DownloadStatus::Cancelled, .. } => self.stopped_without_parts(),
+            GuiEvent::StatusChanged { status: DownloadStatus::Paused, .. } if self.media.live => self.stopped_without_parts(),
+            GuiEvent::StatusChanged { status: DownloadStatus::Failed, error, .. } => {
+                self.status = DownloadStatus::Failed;
+                self.error_message = error;
+            }
+            GuiEvent::Completed { save_path, .. } => {
+                self.record_output(save_path);
+                self.queue = None;
+                if scan || !self.expected_hash.trim().is_empty() {
+                    self.status = DownloadStatus::Blocked;
+                    self.error_message = Some("Saved during shutdown. Choose Check again before opening.".into());
+                } else {
+                    self.status = DownloadStatus::Completed;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The final path may have changed after a move or remux. A multi-file
-    /// torrent ends in a directory, so keep the transfer's byte count there.
+    /// torrent or chapter export ends in a directory, so keep its combined byte count there.
     fn record_saved_size(&mut self) {
         let size = fs::metadata(&self.save_path).ok().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(self.downloaded_bytes);
         self.downloaded_bytes = size;
@@ -462,7 +553,7 @@ impl DownloadItem {
     }
 
     pub fn speed_string(&self) -> String {
-        if self.status == DownloadStatus::Downloading && self.speed_bps > 0.0 {
+        if matches!(self.status, DownloadStatus::Downloading | DownloadStatus::Recording) && self.speed_bps > 0.0 {
             format!("{}/s", format_bytes(self.speed_bps as u64))
         } else {
             String::new()
@@ -480,6 +571,9 @@ impl DownloadItem {
     }
 
     pub fn status_string(&self) -> String {
+        if let Some(step) = self.chapter_progress() {
+            return step;
+        }
         match self.status {
             DownloadStatus::Downloading | DownloadStatus::Paused if self.total_size.is_some() => {
                 format!("{:.2}%", self.progress_fraction() * 100.0)
@@ -499,6 +593,8 @@ impl DownloadItem {
     /// Files to delete when an unfinished download is removed.
     pub fn temp_paths(&self) -> Vec<PathBuf> {
         match self.kind {
+            // Chapter sources are in a private temporary directory owned by the worker.
+            DownloadKind::Http if self.media.selected_chapters() > 0 => Vec::new(),
             DownloadKind::Http if self.private => vec![self.save_path.clone()],
             DownloadKind::Http => vec![self.save_path.clone(), ResumeManager::state_path_for(&self.save_path)],
             DownloadKind::Hls => vec![HLSGrabber::temp_dir_for(&self.save_path)],
@@ -1377,12 +1473,19 @@ pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
             read_with_backup(&dir.join("downloads.json")).map(|(list, _)| list).unwrap_or_default();
         // Nothing is running right after start-up.
         for item in &mut list {
+            if item.media.live {
+                item.queue = None;
+                item.legacy_in_queue = false;
+            }
             if item.legacy_in_queue && item.queue.is_none() {
                 item.queue = Some(MAIN_QUEUE);
             }
             if item.status == DownloadStatus::Verifying {
                 item.status = DownloadStatus::Blocked;
                 item.error_message = Some("Verification was interrupted. Check the file again.".into());
+            } else if item.status.is_active() && (item.media.live || item.saving_chapters()
+                || (item.kind == DownloadKind::Http && item.media.selected_chapters() > 0)) {
+                item.stopped_without_parts();
             } else if item.status.is_active() {
                 item.status = DownloadStatus::Paused;
             }
@@ -2578,6 +2681,7 @@ impl KlippoApp {
             || self.add.started_id.is_some()
             || self.add.step != AddStep::Info
             || self.add.kind != DownloadKind::Http
+            || !self.add.media.chapters.is_empty()
             || !ok_url
             || self.add_dialog_duplicate().is_some()
         {
@@ -2634,6 +2738,14 @@ impl KlippoApp {
     }
 
     pub fn submit_add_dialog(&mut self, mode: StartMode) {
+        if self.add.media.selected_chapters() > 0 && crate::core::video::tools::locate(&self.settings.video.ffmpeg, "ffmpeg").is_none() {
+            self.set_status("Choose FFmpeg in Settings > Downloads > Video streams to save chapters.");
+            return;
+        }
+        if self.add.media.live && mode != StartMode::Now {
+            self.set_status("Start a live recording while the broadcast is playing.");
+            return;
+        }
         let url = self.add.url.trim().to_string();
         if url.is_empty() {
             return;
@@ -2758,6 +2870,7 @@ impl KlippoApp {
             media: new.media,
             private: new.private,
             private_session: new.private.then(|| new.torrent_session.take().unwrap_or_default()),
+            chapter_step: 0,
             id,
             url: new.url,
             category: if new.kind == DownloadKind::Hls && new.category != Category::Music { Category::Video } else { new.category },
@@ -2982,6 +3095,8 @@ impl KlippoApp {
             set_file_time: self.settings.set_file_time_from_server,
             youtube: item.youtube.clone(),
             stream_estimate: item.media.estimate,
+            record_live: item.media.live && item.kind == DownloadKind::Hls,
+            chapter_plan: item.media.chapter_plan(&self.settings.video.ffmpeg),
             audio_url: item.audio_url.clone(),
             ftp,
             ts_to_mp4: self.settings.ts_to_mp4,
@@ -3046,6 +3161,13 @@ impl KlippoApp {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let Some(item) = self.item_mut(id) else { return };
         item.status = DownloadStatus::Connecting;
+        item.chapter_step = 0;
+        if item.media.live {
+            item.media.duration = 0;
+            item.media.estimate = None;
+            item.total_size = None;
+            item.downloaded_bytes = 0;
+        }
         item.verified = None;
         item.error_message = None;
         item.last_try = now;
@@ -3101,11 +3223,11 @@ impl KlippoApp {
 
     pub fn pause_download(&mut self, id: u64) {
         let Some(item) = self.item_mut(id) else { return };
-        if !item.status.transferring() {
+        if !item.can_stop() {
             return;
         }
         let queue = item.queue;
-        item.status = DownloadStatus::Paused;
+        item.status = if item.media.live { DownloadStatus::Merging } else { DownloadStatus::Paused };
         item.speed_bps = 0.0;
         item.eta_seconds = None;
         self.bridge.pause_download(id);
@@ -3135,7 +3257,7 @@ impl KlippoApp {
         let ids: Vec<u64> = self
             .downloads
             .iter()
-            .filter(|d| d.status.is_active() && (d.resumable || d.kind != DownloadKind::Http))
+            .filter(|d| d.status.transferring() && d.resumable_transfer())
             .map(|d| d.id)
             .collect();
         let count = ids.len();
@@ -3277,6 +3399,16 @@ impl KlippoApp {
                     }
                     self.mark_dirty();
                 }
+                GuiEvent::SavingChapter { id, step } => {
+                    if let Some(item) = self.item_mut(id) {
+                        item.chapter_step = step;
+                    }
+                }
+                GuiEvent::Recorded { id, seconds } => {
+                    if let Some(item) = self.item_mut(id) {
+                        item.media.duration = seconds;
+                    }
+                }
                 GuiEvent::Progress { id, downloaded, total, speed_bps, eta_seconds, segments } => {
                     let previous = self.item(id).map(|d| d.downloaded_bytes).unwrap_or(0);
                     if downloaded > previous && self.settings.download_limit_enabled {
@@ -3308,7 +3440,15 @@ impl KlippoApp {
                     if item.status == DownloadStatus::Paused && status.is_active() {
                         continue;
                     }
-                    item.status = status;
+                    if item.media.live && item.status == DownloadStatus::Merging && status.transferring() {
+                        continue;
+                    }
+                    if (item.media.live && status == DownloadStatus::Paused) ||
+                        (status == DownloadStatus::Cancelled && item.media.selected_chapters() > 0) {
+                        item.stopped_without_parts();
+                    } else {
+                        item.status = status;
+                    }
                     if error.is_some() {
                         item.error_message = error;
                     }
@@ -3427,15 +3567,7 @@ impl KlippoApp {
             }
         }
         if let Some(item) = self.item_mut(id) {
-            // Streams may end in another container than planned (.ts -> .mp4).
-            if let Some(name) = save_path.file_name() {
-                item.filename = name.to_string_lossy().into_owned();
-            }
-            item.save_path = save_path.clone();
-            item.speed_bps = 0.0;
-            item.eta_seconds = None;
-            item.retries_done = 0;
-            item.record_saved_size();
+            item.record_output(save_path);
         }
         if !self.check_before_open(id) {
             self.finish_checked_file(id, true);
@@ -3582,7 +3714,8 @@ impl KlippoApp {
         }
         let has_url = !msg.url.trim().is_empty();
         if has_url {
-            let interactive = !msg.silent && !msg.queue_only && self.settings.show_start_dialog;
+            let interactive = msg.media.live || (!msg.silent && !msg.queue_only &&
+                (self.settings.show_start_dialog || !msg.media.chapters.is_empty()));
             if interactive {
                 self.queue_add_request(msg.clone());
             } else {
@@ -3804,7 +3937,24 @@ impl KlippoApp {
         self.covers.clear();
         self.inspector = None;
         self.refresh = None;
-        self.bridge.shutdown(Duration::from_secs(4));
+        let recording = self.downloads.iter().any(|d| d.media.live && d.status.is_active());
+        self.bridge.shutdown(Duration::from_secs(if recording { 60 } else { 4 }));
+        // Stop finalizes live recordings. Capture the actual output path (often
+        // .mp4 instead of .ts) before saving history, without opening files,
+        // starting a retry or bypassing the user's verification settings.
+        while let Some(event) = self.bridge.try_recv_event() {
+            let id = match &event {
+                GuiEvent::Completed { id, .. } | GuiEvent::Recorded { id, .. } | GuiEvent::Note { id, .. } |
+                GuiEvent::Progress { id, .. } | GuiEvent::StatusChanged { id, .. } => *id,
+                _ => continue,
+            };
+            let verify = self.settings.antivirus_scan;
+            let Some(item) = self.item_mut(id) else { continue };
+            if !item.media.live && item.media.selected_chapters() == 0 {
+                continue;
+            }
+            item.finish_on_exit(event, verify);
+        }
         for item in self.downloads.iter_mut().filter(|d| d.status.is_active()) {
             item.status = if item.status == DownloadStatus::Verifying { DownloadStatus::Blocked } else { DownloadStatus::Paused };
             item.speed_bps = 0.0;
@@ -3917,6 +4067,31 @@ mod tests {
         dialog.close();
         assert!(!dialog.open && !dialog.choosing_queue && !dialog.private);
         assert!(dialog.urls_text.is_empty() && dialog.pattern.is_empty() && dialog.username.is_empty() && dialog.password.is_empty());
+    }
+
+    #[test]
+    fn live_shutdown_keeps_final_filename_duration_size_and_pending_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("broadcast.mp4");
+        fs::write(&output, b"complete").unwrap();
+        let mut item: DownloadItem = serde_json::from_value(serde_json::json!({
+            "id": 1, "url": "https://media.example/live.m3u8", "filename": "broadcast.ts", "save_path": output.with_extension("ts"),
+            "category": "Video", "kind": "Hls", "total_size": null, "media": { "live": true },
+            "downloaded_bytes": 5, "status": "Recording", "speed_bps": 1.0, "eta_seconds": null,
+            "date_added": "", "resumable": false, "connections": 8, "segments": [], "error_message": null
+        })).unwrap();
+        assert!(item.can_stop() && !item.resumable_transfer());
+        item.finish_on_exit(GuiEvent::Recorded { id: 1, seconds: 17 }, false);
+        item.finish_on_exit(GuiEvent::Completed { id: 1, save_path: output.clone() }, false);
+        assert_eq!(item.status, DownloadStatus::Completed);
+        assert_eq!(item.filename, "broadcast.mp4");
+        assert_eq!(item.media.duration, 17);
+        assert_eq!(item.total_size, Some(8));
+        item.finish_on_exit(GuiEvent::Completed { id: 1, save_path: output.clone() }, true);
+        assert_eq!(item.status, DownloadStatus::Blocked);
+        item.expected_hash = "example".into();
+        item.finish_on_exit(GuiEvent::Completed { id: 1, save_path: output }, false);
+        assert_eq!(item.status, DownloadStatus::Blocked);
     }
 
     #[test]

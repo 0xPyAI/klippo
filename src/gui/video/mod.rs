@@ -165,9 +165,14 @@ pub fn storage_hint(app: &mut KlippoApp, ui: &mut egui::Ui) {
     let (output, scratch) = budget(add.kind, bytes);
     let same = temp.components().next() == add.dir.components().next();
     let (dest_free, temp_free) = cache.space.get().copied().unwrap_or_default();
+    let chapters = add.media.selected_chapters() > 0;
     let needed = if same { output.saturating_add(scratch) } else { output };
     let short = dest_free.is_some_and(|n| n < needed) || (!same && temp_free.is_some_and(|n| n < scratch));
-    let mut text = format!("Estimated space   {} file", format_bytes(output));
+    let mut text = if chapters {
+        format!("Estimated space   {} source + clips", format_bytes(output))
+    } else {
+        format!("Estimated space   {} file", format_bytes(output))
+    };
     if scratch > 0 {
         text.push_str(&format!(" + up to {} temporary", format_bytes(scratch)));
     }

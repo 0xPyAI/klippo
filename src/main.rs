@@ -66,6 +66,10 @@ struct Cli {
     #[arg(long = "hls")]
     hls: bool,
 
+    /// Record live HLS in the console until the stream ends or Ctrl+C saves it
+    #[arg(long = "record-live", requires = "cli_mode", conflicts_with_all = ["sub_lang", "add_to_queue", "gui_mode"])]
+    record_live: bool,
+
     /// Keep an MPEG-TS stream as .ts (it is saved as MP4 by default)
     #[arg(long = "keep-ts")]
     keep_ts: bool,
@@ -199,7 +203,11 @@ fn parts_line(label: &str, progress: &HlsProgress) -> String {
     let bytes = progress.bytes.load(Ordering::Relaxed);
     let known = progress.known_total.load(Ordering::Relaxed);
     let total = progress.total_parts.load(Ordering::Relaxed);
-    if known > 0 {
+    let recorded = progress.recorded_ms.load(Ordering::Relaxed);
+    if recorded > 0 {
+        let elapsed = klippo::core::video::chapters::timestamp(recorded);
+        format!("Recorded {elapsed}  ({})", format_bytes(bytes))
+    } else if known > 0 {
         format!("{}: {} / {}", label, format_bytes(bytes), format_bytes(known))
     } else if total > 1 {
         format!("{} parts {}/{}  ({})", label, progress.done_parts.load(Ordering::Relaxed), total, format_bytes(bytes))
@@ -214,6 +222,7 @@ async fn run_parts<F>(label: &'static str, progress: Arc<HlsProgress>, control: 
 where
     F: Future<Output = Result<PathBuf, BoxError>>,
 {
+    let recording = control.records_live();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             control.stop();
@@ -233,7 +242,11 @@ where
             Ok(())
         }
         Err(e) if e.is::<DownloadStopped>() => {
-            println!("Stopped. Run the same command again to resume.");
+            if recording {
+                println!("Stopped before the first complete segment.");
+            } else {
+                println!("Stopped. Run the same command again to resume.");
+            }
             Ok(())
         }
         Err(e) => Err(e),
@@ -335,6 +348,9 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        if cli.record_live && (torrent::is_torrent_source(&url) || klippo::core::video::web_url(&url).is_none()) {
+            return Err("Record live requires an HTTP or HTTPS HLS playlist.".into());
+        }
         if torrent::is_torrent_source(&url) {
             // The torrent names the file or folder; until its metadata comes, the
             // magnet link's name (or hash) keeps the work folder apart from others.
@@ -362,17 +378,22 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
             return run_parts("FTP", grabber.progress(), grabber.control(), grabber.run()).await;
         }
 
-        if cli.hls || klippo::gui::state::is_hls_url(&url) {
+        if cli.record_live || cli.hls || klippo::gui::state::is_hls_url(&url) {
             let name = cli.filename.clone().unwrap_or_else(|| "video.ts".to_string());
             let out = dir.unwrap_or_else(|| PathBuf::from(".")).join(name);
             let mut grabber = HLSGrabber::new(&url, &out, cli.connections);
             // Many stream servers refuse a request without the page address or the cookie.
             grabber.set_request_options(request_options(cli)?);
             grabber.set_ts_to_mp4(!cli.keep_ts);
+            grabber.set_record_live(cli.record_live);
             let langs = |text: &str| klippo::core::tracks::parse_languages(text);
             let subtitles = cli.sub_lang.as_deref().map(|l| if l.trim().eq_ignore_ascii_case("all") { Vec::new() } else { langs(l) });
             grabber.set_languages(cli.audio_lang.as_deref().map(langs).unwrap_or_default(), subtitles);
-            let result = run_parts("HLS", grabber.progress(), grabber.control(), grabber.run()).await;
+            if cli.record_live {
+                println!("Recording live HLS. Press Ctrl+C to stop and save.");
+            }
+            let label = if cli.record_live { "Live HLS" } else { "HLS" };
+            let result = run_parts(label, grabber.progress(), grabber.control(), grabber.run()).await;
             for note in grabber.take_notes() {
                 eprintln!("{}", note);
             }
@@ -512,6 +533,15 @@ mod tests {
     }
 
     #[test]
+    fn live_recording_requires_explicit_console_mode_and_cannot_be_queued() {
+        let url = "https://a.example/live.m3u8";
+        assert!(!Cli::parse_from(s(&["klippo", "--cli", url])).record_live);
+        assert!(Cli::parse_from(s(&["klippo", "--cli", "--record-live", url])).record_live);
+        assert!(Cli::try_parse_from(s(&["klippo", "--record-live", url])).is_err());
+        assert!(Cli::try_parse_from(s(&["klippo", "--cli", "--record-live", "-a", url])).is_err());
+    }
+
+    #[test]
     fn progress_lines() {
         let progress = HlsProgress::default();
         progress.bytes.store(2 * 1024 * 1024, Ordering::Relaxed);
@@ -522,5 +552,7 @@ mod tests {
         progress.total_parts.store(40, Ordering::Relaxed);
         progress.done_parts.store(10, Ordering::Relaxed);
         assert_eq!(parts_line("HLS", &progress), format!("HLS parts 10/40  ({})", format_bytes(2 * 1024 * 1024)));
+        progress.recorded_ms.store(61_800, Ordering::Relaxed);
+        assert_eq!(parts_line("Live HLS", &progress), format!("Recorded 1:01  ({})", format_bytes(2 * 1024 * 1024)));
     }
 }

@@ -29,7 +29,13 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
             continue;
         };
         let frac = item.progress_fraction();
-        let title = if item.total_size.is_some() { format!("{:.0}% {}", frac * 100.0, item.filename) } else { item.filename.clone() };
+        let title = if let Some(step) = item.chapter_progress() {
+            format!("{step} · {}", item.filename)
+        } else if item.total_size.is_some() {
+            format!("{:.0}% {}", frac * 100.0, item.filename)
+        } else {
+            item.filename.clone()
+        };
 
         let mut is_open = true;
         let limit_key = egui::Id::new(("progress_limit", id));
@@ -77,8 +83,13 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 });
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(item.status.display_text()).font(theme::semibold(13.)).color(color));
+                    let label = item.chapter_progress().unwrap_or_else(|| item.status.display_text().into());
+                    ui.label(egui::RichText::new(label).font(theme::semibold(13.)).color(color));
                     right_buttons(ui, |ui| {
+                        if item.saving_chapters() {
+                            ui.label(egui::RichText::new("Saving selected clips").color(look.text_secondary));
+                            return;
+                        }
                         if item.total_size.is_some_and(|size| size > 0) {
                             ui.label(egui::RichText::new(format!("{:.1}%", frac * 100.)).font(theme::semibold(14.)).color(color));
                         }
@@ -99,8 +110,8 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                         ui.columns(3, |columns| {
                             for (column, (label, value)) in columns.iter_mut().zip([
                                 ("Download speed", item.speed_string()),
-                                ("Time left", item.eta_string()),
-                                ("Can resume", if item.resumable || item.kind != DownloadKind::Http { "Yes".into() } else { "No".into() }),
+                                if item.media.live { ("Recorded", item.media.duration_text()) } else { ("Time left", item.eta_string()) },
+                                ("Can resume", if item.resumable_transfer() { "Yes".into() } else { "No".into() }),
                             ]) {
                                 note(column, label);
                                 let value = if value.is_empty() { "—".to_owned() } else { value };
@@ -165,21 +176,22 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                         actions.push(ProgressAction::Refresh(id));
                     }
                     right_buttons(ui, |ui| {
-                        if button(ui, item.status.transferring(), "Cancel")
-                            .on_hover_text("Stop the download (it can be resumed later)")
+                        if !item.media.live && button(ui, item.can_stop(), "Cancel")
+                            .on_hover_text(if item.resumable_transfer() { "Stop and resume later" } else { "Stop and discard the temporary output" })
                             .clicked()
                         {
                             actions.push(ProgressAction::Cancel(id));
                         }
                         if item.status.transferring() {
-                            if primary_button(ui, true, "Pause").clicked() {
+                            let action = if item.media.live { "Stop & save" } else if item.kind == DownloadKind::Http && item.media.selected_chapters() > 0 { "Stop" } else { "Pause" };
+                            if primary_button(ui, true, action).clicked() {
                                 actions.push(ProgressAction::Pause(id));
                             }
                         } else if item.status == DownloadStatus::Blocked {
                             if primary_button(ui, true, "Check again").clicked() {
                                 actions.push(ProgressAction::Resume(id));
                             }
-                        } else if item.status.can_start() && primary_button(ui, true, "Resume").clicked() {
+                        } else if item.status.can_start() && primary_button(ui, true, item.resume_label()).clicked() {
                             actions.push(ProgressAction::Resume(id));
                         }
                     });

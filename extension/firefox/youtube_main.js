@@ -49,13 +49,17 @@
       audioTrackId: f.audioTrack ? String(f.audioTrack.id || "") : "",
       audioTrackName: f.audioTrack ? String(f.audioTrack.displayName || "") : "",
     }));
+    const isLive = !!r.videoDetails.isLive || r.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow === true;
+    const lengthSeconds = Number(r.videoDetails.lengthSeconds) || 0;
     return {
       videoId: r.videoDetails.videoId,
       title: r.videoDetails.title || "",
       channel: r.videoDetails.author || "",
       poster: r.videoDetails.thumbnail?.thumbnails?.at(-1)?.url || "",
-      lengthSeconds: Number(r.videoDetails.lengthSeconds) || 0,
-      isLive: !!r.videoDetails.isLive,
+      lengthSeconds,
+      isLive,
+      liveManifest: isLive && !drm ? r.streamingData.hlsManifestUrl || "" : "",
+      chapters: isLive || drm ? [] : chapters(r, lengthSeconds),
       drm,
       formats,
       captions: captionTracks(r),
@@ -66,6 +70,52 @@
     if (!n) return "";
     if (n.simpleText) return String(n.simpleText);
     return Array.isArray(n.runs) ? n.runs.map((x) => x.text || "").join("") : "";
+  }
+
+  // Prefer the player bar's authored chapters, then automatic chapters.
+  // On in-page navigation the previous video's overlays can still be present.
+  function chapters(response, lengthSeconds) {
+    const duration = Math.round(lengthSeconds * 1000);
+    if (!Number.isSafeInteger(duration) || duration <= 0) return [];
+    const details = response.videoDetails;
+    const fromStarts = entries => {
+      const list = [];
+      for (const [time, label] of entries.slice(0, 501)) {
+        const start_ms = Number(time);
+        const title = String(label || "").trim().slice(0, 160);
+        if (!title || !Number.isSafeInteger(start_ms) || start_ms < 0 || start_ms >= duration) continue;
+        if (list.length && start_ms <= list.at(-1).start_ms) continue;
+        if (list.length) list.at(-1).end_ms = start_ms;
+        list.push({ title, start_ms, end_ms: duration });
+      }
+      return list.length > 1 ? list.slice(0, 500) : [];
+    };
+    const initial = window.ytInitialData;
+    const initialId = initial?.currentVideoEndpoint?.watchEndpoint?.videoId || window.ytInitialPlayerResponse?.videoDetails?.videoId;
+    for (const source of [response, initialId === details.videoId ? initial : null]) {
+      const bar = source?.playerOverlays?.playerOverlayRenderer?.decoratedPlayerBarRenderer;
+      const markers = (bar?.decoratedPlayerBarRenderer || bar)?.playerBar?.multiMarkersPlayerBarRenderer?.markersMap;
+      if (!Array.isArray(markers)) continue;
+      for (const key of ["DESCRIPTION_CHAPTERS", "AUTO_CHAPTERS"]) {
+        const data = markers.find(m => m?.key === key)?.value?.chapters;
+        if (!Array.isArray(data)) continue;
+        const list = fromStarts(data.slice(0, 501).map(entry => {
+          const c = entry?.chapterRenderer;
+          return [c?.timeRangeStartMillis, textOf(c?.title)];
+        }));
+        if (list.length) return list;
+      }
+    }
+    // Some players only provide the creator's timestamped description.
+    const starts = [];
+    for (const line of String(details.shortDescription || "").slice(0, 50000).split(/\r?\n/)) {
+      const match = /^\s*(?:[-*•]\s*)?\[?(?:(\d{1,3}):)?(\d{1,3}):([0-5]\d)\]?\s*(?:[-–—:|]\s*|\s+)(.+)$/.exec(line);
+      if (!match || (match[1] && +match[2] > 59)) continue;
+      const seconds = +(match[1] || 0) * 3600 + +match[2] * 60 + +match[3];
+      if (seconds === 0) starts.length = 0;
+      starts.push([seconds * 1000, match[4]]);
+    }
+    return starts[0]?.[0] === 0 ? fromStarts(starts) : [];
   }
 
   /** The video's subtitles (written and automatic). */
