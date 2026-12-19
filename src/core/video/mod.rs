@@ -6,7 +6,9 @@ use url::Url;
 
 use crate::core::http::sanitize_filename;
 
+pub mod convert;
 pub mod discover;
+pub mod ffmpeg;
 mod html;
 mod extractor;
 pub mod tools;
