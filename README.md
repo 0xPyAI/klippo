@@ -14,14 +14,16 @@ torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
+**[Download Klippo 1.9.3 for Windows x64](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-1.9.3-windows-x64.msi)** · [SHA-256 checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-1.9.3-windows-x64.msi.sha256) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.3)
+
 [Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream)
 
-## Video tools in the 1.9.3 source
+## Video tools in Klippo 1.9.3
 
-The 1.9.2 Windows installer predates these tools. To save chapters or record
-live streams from your browser, use the 1.9.3 desktop app and its matching
-[browser extension](extension/README.md). Updating the extension alone
-won't add these features to 1.9.2.
+The 1.9.3 installer includes the desktop app and both
+[browser extensions](extension/README.md). If you use an unpacked copy,
+[update the extension](#browser-integration) to get the slimmer video bar,
+improved size estimates, chapter selection and live HLS recording.
 
 **Before the first launch**, exit Klippo and back up `%APPDATA%\Klippo`
 if you might return to 1.9.2. On Windows the new desktop app protects the
@@ -143,8 +145,17 @@ remain on disk.
 ## Install on Windows
 
 Download the **Windows x64 MSI** from [GitHub Releases](https://github.com/0xPyAI/klippo/releases/latest).
-Run the installer, then open **Klippo** from Start. Setup installs Klippo
-for your Windows account.
+The 1.9.3 installer is unsigned. To check the file, run the following in
+PowerShell from your download folder and compare the hash with the
+published checksum.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.3-windows-x64.msi
+```
+
+For a new installation, run the MSI and open **Klippo** from Start.
+Setup installs Klippo for your Windows account. If Klippo is already
+installed, follow the [upgrade steps](#update-an-existing-installation).
 
 ### Update an existing installation
 
@@ -160,13 +171,14 @@ browser integration.
    checks do not provide a publisher signature.
 3. Select **Update ready** in the main window. Finish or pause downloads
    and stop any running queues or Site Grabber jobs. Finish or cancel any
-   conversion. Choose **Install update**
-   when ready. Klippo saves your list and exits before Windows Installer
+   conversion. Choose **Install update** when ready.
+   Klippo saves your list and exits before Windows Installer
    takes over. Leave **Launch Klippo** selected and choose **Finish** to
    reopen the app.
 
-**Updating from 1.9.2 or earlier** requires the newer MSI once. Choose
-**Tasks > Exit** or right-click the system tray icon and choose **Exit**.
+**Updating from 1.9.2 or earlier** requires the 1.9.3 MSI once. You can
+upgrade in place without uninstalling. Finish or pause active downloads.
+Choose **Tasks > Exit** or right-click the tray icon and choose **Exit**.
 Closing the window can leave Klippo running. Run the MSI over your existing
 version and choose **Update**. If setup still detects Klippo, exit it and
 select **Retry** or **Cancel** to update later. Silent updates stop if
@@ -182,7 +194,8 @@ to load the extension. Click **Test connection**, then open the **Klippo
 Integration** popup in Brave or the browser you want to check. Klippo
 reports the browser name, extension version and capture status. If the
 version differs after an update, reload the bundled extension or extract
-the new ZIP and reload it in the browser.
+the new ZIP into the folder your browser uses. Reload the extension and
+refresh any video tabs that were already open.
 
 ### Uninstall or start fresh
 
@@ -233,7 +246,7 @@ older version, upgrade first to use this option.
   codecs, durations and [download sizes](#how-klippo-reports-file-sizes).
   It also handles magnet links and uses the private window's cookies for
   private downloads.
-- The **1.9.3 source** adds [chapter export](#save-individual-chapters) and
+- **Klippo 1.9.3** adds [chapter export](#save-individual-chapters) and
   [live HLS recording](#record-a-live-stream).
 - **Engine**: no write stall in large files, progress records that a power
   failure cannot spoil, a pause that works for streams and FTP, FTP with

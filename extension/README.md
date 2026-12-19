@@ -3,6 +3,11 @@
 The extension sends downloads and videos from the browser to Klippo through
 the native messaging host `org.klippo.downloader`.
 
+The [Klippo 1.9.3 Windows installer](https://github.com/0xPyAI/klippo/releases/tag/v1.9.3)
+includes both extensions. For a separate download, choose the
+[Chromium ZIP for Brave, Chrome, Edge, Opera and Vivaldi](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-Chromium-1.9.3.zip)
+or the [Firefox ZIP](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-Firefox-1.9.3.zip).
+
 ![Klippo popup with sample media in light and dark themes and the offline state](../docs/images/klippo-browser.png)
 
 Klippo is an independent project. The extension gives the cookies, referrer
@@ -31,7 +36,8 @@ Klippo and open the **Klippo Integration** popup in the browser you want
 to check. Each browser reports its extension version and capture status.
 **Connected** indicates a reply in the last minute. If the version differs
 after a desktop update, replace the files in your unpacked folder with
-the new extension and reload it. **Repair** refreshes Windows registration.
+the new extension and reload it. Refresh open video tabs to load the new
+bar. **Repair** refreshes Windows registration.
 
 ## Brave, Chrome, Edge, Opera and Vivaldi
 
