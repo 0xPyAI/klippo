@@ -39,6 +39,18 @@ after a desktop update, replace the files in your unpacked folder with
 the new extension and reload it. Refresh open video tabs to load the new
 bar. **Repair** refreshes Windows registration.
 
+The source extension has a separate build number. The desktop connection
+check and the extension popup compare it with the bundled build, even if
+the version labels match. When Klippo says **Update extension**, extract
+the matching ZIP into the folder your browser uses and reload. When the
+popup says to update Klippo, keep your newer extension. Klippo leaves
+your installed browser files untouched.
+
+The released **1.9.3 installer** has an earlier extension and desktop
+host. The current extension still supports browser-managed transfers
+with that host. Live desktop progress, shared presets and confirmation
+of the actual file import require the updated desktop source.
+
 ## Brave, Chrome, Edge, Opera and Vivaldi
 
 1. Use the bundled `chromium` folder or extract the ZIP to a folder you can
@@ -64,12 +76,10 @@ files, click the reload icon on the extension's card.
 The `firefox` folder has the same scripts as `chromium`; only the manifest
 differs (Manifest V2). Copy the scripts again after you change them.
 
-Firefox has no way to hold a download until Klippo decides, so the extension
-sees each download when it starts: a file that Klippo takes is removed from
-the browser's folder if the browser finished it first. Firefox can also
-report a form's download before the form's own request, so the extension
-holds page requests (`webRequestBlocking`) for the moment it takes to note a
-form's fields.
+Firefox reports a download when it starts. If a direct download finishes
+during handoff, its browser copy stays available. For forms, the extension
+uses `webRequestBlocking` to note the request route before Firefox announces
+the download. The form fields stay in the browser.
 
 ## Use
 
@@ -80,13 +90,14 @@ form's fields.
   stays in the notification area). Sites in the exception list and web
   pages that the browser saves stay in the browser.
 - **TorUpload** files [finish in the browser](#torupload-downloads) before Klippo imports them.
-- **Other forms that answer with a file** (POST, for example "Export to CSV"): the
-  extension keeps the form's fields for two minutes, and Klippo sends the
-  same POST again for the file.
+- **Forms and temporary links** can be single-use. Klippo recognizes
+  navigation POSTs, their redirects and common signed or expiring links.
+  The browser finishes the transfer and Klippo imports the saved file.
 - **Files that a page makes** (`blob:` and `data:` addresses, for example a
   file that a web app builds in the page): only the browser can save them.
   When the browser has saved one, Klippo moves it to the folder of its
-  category and lists it as complete; the browser's list keeps no entry.
+  category. The extension removes the browser entry only after Klippo
+  confirms a successful import.
 - The updated extension marks downloads from private windows as
   **Private download**. Klippo keeps them out of saved history and exports.
   Resume information lasts until Klippo exits. Saved files and partial
@@ -121,6 +132,42 @@ form's fields.
   goes to Klippo like any other download.
 - When Klippo cannot be reached, the browser keeps the download.
 
+### Browser transfers and recovery
+
+1. Open **Klippo Integration** on a site that needs the browser to save
+   its files. Enable **Always finish in browser** for that hostname.
+   Leave it off to use automatic detection. Start the download from the
+   site and keep the browser open with capture enabled.
+2. With the updated desktop app open, **Browser downloads** shows the
+   filename, received bytes, speed and pause state. A known total enables
+   a percentage and an estimated time remaining. Pause and resume in the
+   browser. Private transfers display a generic name.
+3. Open **Capture activity** to see the last six decisions, including
+   skipped file types, exceptions, web pages and connection failures.
+   **Resume in browser** uses the same interrupted browser job when it can
+   resume. **Retry import** reuses an existing completed file. The popup
+   keeps up to eight recovery options in the current browser session.
+   Private downloads have no activity log or recovery buttons.
+4. If the desktop is offline, reconnect it before retrying. If an older
+   host accepted the request without confirming the import, check Klippo
+   and the destination folder first. The browser entry can remain after
+   the file has moved. For a web page or expired link, return to the
+   original site and start a fresh download.
+
+### One-click video presets
+
+Open **Site preset** on a regular website. Choose the quality, preferred
+format and optional audio languages such as `ta, en`, then click **Save**.
+Klippo uses the page hostname and treats its `www.` form as the same site.
+Other subdomains can have separate preferences. Presets are shared with
+**Find videos** in the desktop app.
+
+When an eligible stream is available, the **Download** button shows the
+actual choice. It works even with **Show media** off. Enable **Show media**
+to pick another quality. Available formats and language tracks vary by
+source. **Reset** restores your desktop defaults. Preset editing and the
+per-site browser switch are hidden on private tabs.
+
 ### TorUpload downloads
 
 Use the updated [Chromium](chromium/) or [Firefox](firefox/) extension
@@ -131,7 +178,8 @@ the older browser code. In Brave, load the updated Chromium folder from
 1. Check that the popup shows **Connected** and **Capture downloads** is on.
 2. Open the TorUpload file page and follow the site's prompts. Complete
    any CAPTCHA and wait for the final download button.
-3. Start the download normally and follow progress in the browser.
+3. Start the download normally and follow progress in the browser or the
+   updated desktop app.
    Klippo skips the initial **Download File Info** dialog for this transfer.
 4. Once the browser finishes saving the file, Klippo imports it under its
    final filename. If Klippo is offline or declines the file, check your
@@ -185,11 +233,12 @@ saving the stream as MP4 can change the final size.
   Klippo joins fragmented MP4 (CMAF) into one MP4. By default, MPEG-TS
   streams with H.264 video and AAC audio become MP4, and AAC-only streams
   become M4A. Other MPEG-TS codecs stay in `.ts`.
-- DASH manifests (`.mpd`): one entry per video height, "with audio"; Klippo
-  reads the manifest (SegmentTemplate, SegmentTimeline, SegmentList or one
-  file per stream), downloads the chosen MP4 video and the AAC audio, and
-  joins them into one MP4. A WebM-only manifest gives WebM video with Opus
-  (or Vorbis) audio, joined into one WebM (`core/mkvmux.rs`).
+- DASH manifests (`.mpd`) can offer both MP4 and WebM for a given height.
+  Klippo pairs MP4 with compatible MP4 audio and WebM with WebM audio.
+  A WebM preset falls back to MP4 if switching would lose the soundtrack.
+  Language changes update the transfer estimate before the next click.
+  Klippo supports SegmentTemplate, SegmentTimeline, SegmentList and single
+  files per stream.
 - Split files: a video-only MP4 and an audio-only file from the same folder
   (DASH-style files such as `DASH_720.mp4` and `DASH_AUDIO_128.mp4`) are
   offered together as "with audio" and joined into one MP4. A video that has
@@ -241,7 +290,8 @@ other players seek and play the sound correctly).
 
 From the repository root, run the tests with Node 20 or later. They use a
 simulated browser API to check media detection, size estimates, chapter
-markers, live streams, the popup and download capture.
+markers, live streams, the popup, site preferences, progress reporting,
+confirmed imports, interrupted transfers and update warnings.
 
 ```powershell
 node --test extension/tests/
@@ -250,3 +300,6 @@ node --test extension/tests/
 The default is Chromium. To exercise the Firefox background script, set
 `KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running
 the same command. A separate test checks that the shared scripts match.
+Before distributing an extension change, increase `EXTENSION_BUILD` in
+both copies of `background.js`. The desktop build checks that the two
+values agree and embeds the revision alongside the extension ZIPs.

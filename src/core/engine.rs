@@ -321,8 +321,10 @@ impl DownloadEngine {
             }
         };
 
-        if http::torupload_html(http::torupload_address(&self.url), &resp) {
-            return Err(http::TORUPLOAD_HELP.into());
+        let binary = http::expects_binary(&self.suggested_filename)
+            || resp.headers().get(CONTENT_DISPOSITION).and_then(|h| http::parse_content_disposition(&http::header_text(h))).is_some_and(|name| http::expects_binary(&name));
+        if let Some(message) = http::unexpected_page(http::torupload_address(&self.url), binary, &resp) {
+            return Err(message.into());
         }
         let headers = resp.headers().clone();
         // Not `to_str`: it refuses a header with one non-ASCII byte, and the
@@ -526,6 +528,8 @@ impl DownloadEngine {
         let ctx = Arc::new(WorkerContext {
             // The probe may have redirected to a different file server.
             from_torupload: http::torupload_address(&self.url) || http::torupload_address(&self.effective_url),
+            binary: http::expects_binary(&self.suggested_filename),
+            non_html_probe: self.content_type.as_deref().is_some_and(|mime| !http::html_mime(mime)),
             // A form download sends its POST to the form's address again and
             // follows the redirects as the probe did (often to a GET address).
             url: if self.request.post.is_some() { self.url.clone() } else { self.effective_url.clone() },
@@ -849,6 +853,8 @@ impl Checkpoint {
 struct WorkerContext {
     url: String,
     from_torupload: bool,
+    binary: bool,
+    non_html_probe: bool,
     client: Client,
     request: RequestOptions,
     storage: DirectStorage,
@@ -932,8 +938,8 @@ async fn segment_worker_inner(
         Err(e) => return WorkerOutcome::Retry(http::describe_error(&e)),
     };
 
-    if http::torupload_html(ctx.from_torupload, &resp) {
-        return WorkerOutcome::Fatal(http::TORUPLOAD_HELP.to_string());
+    if let Some(message) = http::unexpected_page(ctx.from_torupload, ctx.binary || ctx.non_html_probe, &resp) {
+        return WorkerOutcome::Fatal(message.to_string());
     }
     let status = resp.status();
     if !status.is_success() {
@@ -968,6 +974,7 @@ async fn segment_worker_inner(
     }
 
     let mut stream = resp.bytes_stream();
+    let mut prefix = Vec::new();
     let mut window_bytes = 0u64;
     let mut window_start = Instant::now();
 
@@ -996,6 +1003,12 @@ async fn segment_worker_inner(
         };
         if chunk.is_empty() {
             continue;
+        }
+        if start == 0 && (ctx.binary || ctx.from_torupload) && prefix.len() < 512 {
+            prefix.extend_from_slice(&chunk[..chunk.len().min(512 - prefix.len())]);
+            if http::html_prefix(&prefix) {
+                return WorkerOutcome::Fatal(http::WEBPAGE_HELP.to_string());
+            }
         }
         let len = chunk.len() as u64;
 

@@ -18,6 +18,10 @@ use crate::profile::BROWSER_KEYS;
 /// ID of the extension in the `extension/chromium` folder (fixed by its manifest key).
 pub const BUNDLED_EXTENSION_ID: &str = "hkfpllhmbmikkeobmbnggbjloggpibef";
 pub const FIREFOX_EXTENSION_ID: &str = "klippo@klippo.local";
+
+pub fn extension_build() -> u32 {
+    env!("KLIPPO_EXTENSION_BUILD").parse().expect("validated by build.rs")
+}
 /// The IDs that the Chrome Web Store and Edge Add-ons give the extension.
 /// Add each one after its first upload (extension/STORE.md): the host
 /// manifest then allows it next to the bundled ID. (Firefox keeps
@@ -34,6 +38,8 @@ fn host_names() -> impl Iterator<Item = &'static str> {
 pub struct ExtensionRequest {
     pub media: crate::core::video::Media,
     pub browser_info: Option<crate::gui::ipc::BrowserInfo>,
+    pub browser_activity: Option<crate::gui::ipc::BrowserActivity>,
+    pub site_edit: Option<crate::core::video::presets::SiteEdit>,
     pub private: bool,
     pub action: Option<String>,
     pub url: String,
@@ -59,7 +65,7 @@ pub struct ExtensionRequest {
     /// A download that a form started: the POST body (base64) and its Content-Type.
     pub post_data: Option<String>,
     pub post_type: Option<String>,
-    /// "adopt": the file the browser saved itself (a blob: or data: download).
+    /// "adopt": the completed file saved by the browser.
     pub path: Option<String>,
     /// The master playlist of an HLS quality (its audio languages and subtitles).
     pub master_url: Option<String>,
@@ -69,6 +75,12 @@ pub struct ExtensionRequest {
 pub struct ExtensionResponse {
     pub status: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_build: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_presets: Option<std::collections::BTreeMap<String, crate::core::video::presets::SitePreset>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_types: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,7 +112,7 @@ impl ExtensionResponse {
         Self {
             status: status.to_string(), message: message.into(), file_types: None, exceptions: None,
             keys: None, menu: None, panel: None, capture_fetched: None, magnet: None,
-            video_quality: None, audio_languages: None,
+            video_quality: None, audio_languages: None, extension_build: None, imported: None, site_presets: None,
         }
     }
 }
@@ -142,11 +154,37 @@ fn write_message(stdout: &mut impl Write, resp: &ExtensionResponse) -> io::Resul
 /// Handles one request from the extension.
 pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
     if req.action.as_deref() == Some("ping") {
-        return ExtensionResponse::new("ok", format!("Klippo {}", env!("CARGO_PKG_VERSION")));
+        return ExtensionResponse {
+            extension_build: Some(extension_build()),
+            ..ExtensionResponse::new("ok", format!("Klippo {}", env!("CARGO_PKG_VERSION")))
+        };
+    }
+    if req.action.as_deref() == Some("browser-progress") {
+        let idle = req.browser_activity.as_ref().is_some_and(|report| report.files.is_empty());
+        if let Some(mut report) = req.browser_activity {
+            report.files.truncate(64);
+            for file in &mut report.files {
+                file.filename = if file.private { String::new() } else { crate::core::video::clean_text(&file.filename, 128) };
+            }
+            crate::gui::ipc::notify_browser_activity(report);
+        }
+        return ExtensionResponse::new("ok", if idle { "idle" } else { "progress" });
+    }
+    if req.action.as_deref() == Some("site-preset") {
+        let Some(edit) = req.site_edit.filter(|edit| !req.private && edit.valid()) else {
+            return ExtensionResponse::new("error", "Check the site and audio languages.");
+        };
+        let change = IpcMessage { from_browser: true, site_edit: Some(edit), ..Default::default() };
+        return if deliver_or_launch(&change) {
+            ExtensionResponse::new("ok", "Preset saved")
+        } else {
+            ExtensionResponse::new("error", "Could not save. Close Klippo settings and check the desktop version.")
+        };
     }
     let settings = load_settings();
     match req.action.as_deref().unwrap_or("download") {
         "config" => ExtensionResponse {
+            extension_build: Some(extension_build()),
             file_types: Some(settings.file_types_extensions.clone()),
             exceptions: Some(settings.exceptions_servers.clone()),
             keys: Some(serde_json::json!({
@@ -166,6 +204,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             magnet: Some(settings.torrent_capture_magnets),
             video_quality: Some(settings.video.quality),
             audio_languages: Some(settings.audio_langs()),
+            site_presets: Some(settings.video.sites.clone()),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -232,16 +271,21 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 ExtensionResponse::new("error", "Klippo could not be started")
             }
         }
-        "adopt" => {
-            // The browser saved the file itself: Klippo cannot fetch a blob: or data: address.
-            let Some(path) = req.path.filter(|p| std::path::Path::new(p).is_file()) else {
-                return ExtensionResponse::new("error", "the browser's file is not there");
-            };
+        "check-capture" | "adopt" => {
             let url = req.url.trim().to_string();
             // A data: address names no site: the page's address counts for the exceptions.
             let site = if url.starts_with("data:") { req.referer.clone().unwrap_or_default() } else { url.clone() };
             if !req.force && !settings.should_capture(&site, req.suggested_filename.as_deref(), req.mime.as_deref()) {
                 return ExtensionResponse::new("ignored", "file type or site is not captured");
+            }
+            if req.action.as_deref() == Some("check-capture") {
+                return ExtensionResponse::new("ok", "capture enabled");
+            }
+            let Some(path) = req.path.filter(|p| std::path::Path::new(p).is_file()) else {
+                return ExtensionResponse::new("error", "the browser's file is not there");
+            };
+            if crate::core::http::saved_webpage(Path::new(&path)).unwrap_or(false) {
+                return ExtensionResponse::new("webpage", crate::core::http::WEBPAGE_HELP);
             }
             let msg = IpcMessage {
                 url,
@@ -249,13 +293,14 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 referer: req.referer.filter(|r| !r.is_empty()),
                 from_browser: true,
                 adopt_path: Some(path),
+                adopt_size: req.file_size,
                 private: req.private,
                 ..Default::default()
             };
             if deliver_or_launch(&msg) {
-                ExtensionResponse::new("ok", "File handed to Klippo")
+                ExtensionResponse { imported: Some(true), ..ExtensionResponse::new("ok", "File imported into Klippo") }
             } else {
-                ExtensionResponse::new("error", "Klippo could not be started")
+                ExtensionResponse::new("error", "Import not confirmed. Check Klippo and the browser's downloads.")
             }
         }
         other => ExtensionResponse::new("error", format!("unknown action {}", other)),

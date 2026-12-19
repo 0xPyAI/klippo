@@ -21,6 +21,27 @@ pub struct BrowserInfo {
     pub name: String,
     pub version: String,
     pub capture: bool,
+    pub build: u32,
+}
+
+/// Short-lived counters only. A snapshot replaces all rows from this extension instance.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserProgress {
+    pub filename: String,
+    pub received: u64,
+    pub total: Option<u64>,
+    pub speed: u64,
+    pub paused: bool,
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserActivity {
+    pub instance: String,
+    pub browser: String,
+    pub files: Vec<BrowserProgress>,
 }
 
 /// A request from another Klippo process or the browser.
@@ -50,6 +71,10 @@ pub struct IpcMessage {
     /// A toolbar connection check, never a request to open the window.
     pub browser_ping: bool,
     pub browser_info: Option<BrowserInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_activity: Option<BrowserActivity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_edit: Option<crate::core::video::presets::SiteEdit>,
     /// The link was copied to the clipboard.
     pub from_clipboard: bool,
     /// The address is an HLS playlist even if its name does not end in `.m3u8`.
@@ -69,10 +94,11 @@ pub struct IpcMessage {
     pub post_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_type: Option<String>,
-    /// A file that the browser saved itself (a blob: or data: download, which
-    /// only the page can make): Klippo moves it into its folders.
+    /// A completed browser transfer. Wait for the result of the actual import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopt_size: Option<u64>,
     /// The master playlist of an HLS quality (its audio languages and subtitles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_url: Option<String>,
@@ -86,6 +112,8 @@ struct InstanceFile {
     // Earlier desktop versions would bring their window to the front on an empty message.
     #[serde(default)]
     accepts_browser_ping: bool,
+    #[serde(default)]
+    operation_receipts: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,9 +123,13 @@ struct Envelope {
 }
 
 impl IpcMessage {
+    fn needs_receipt(&self) -> bool {
+        self.adopt_path.is_some() || self.site_edit.is_some()
+    }
+
     /// True when the message asks for more than "show the window".
     pub fn is_request(&self) -> bool {
-        self.browser_ping || !self.url.trim().is_empty() || !self.batch_urls.is_empty() || self.start_queue || self.quit_when_done || self.adopt_path.is_some()
+        self.browser_ping || self.browser_activity.is_some() || !self.url.trim().is_empty() || !self.batch_urls.is_empty() || self.start_queue || self.quit_when_done || self.needs_receipt()
     }
 }
 
@@ -145,6 +177,14 @@ pub fn notify_browser_ping(browser_info: Option<BrowserInfo>) {
     }
 }
 
+/// A progress tick never launches the app or brings its window to the front.
+pub fn notify_browser_activity(activity: BrowserActivity) {
+    if let Some(info) = read_instance_file().filter(|info| info.operation_receipts) {
+        let msg = IpcMessage { from_browser: true, browser_activity: Some(activity), ..Default::default() };
+        send_to(info.port, &info.token, &msg);
+    }
+}
+
 /// True when a running instance listens. Nothing is sent, so its window does
 /// not come to the front.
 pub fn instance_is_running() -> bool {
@@ -152,8 +192,13 @@ pub fn instance_is_running() -> bool {
 }
 
 fn send_to(port: u16, token: &str, message: &IpcMessage) -> bool {
-    let Some(mut stream) = connect(port) else { return false };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    connect(port).is_some_and(|stream| send_connected(stream, token, message))
+}
+
+fn send_connected(mut stream: TcpStream, token: &str, message: &IpcMessage) -> bool {
+    let importing = message.adopt_path.is_some();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(if importing { 300 } else { 3 })));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let envelope = Envelope { token: token.to_string(), message: message.clone() };
     let Ok(mut line) = serde_json::to_string(&envelope) else { return false };
     line.push('\n');
@@ -161,11 +206,12 @@ fn send_to(port: u16, token: &str, message: &IpcMessage) -> bool {
         return false;
     }
     // The extension needs the native host's response even when the desktop is busy.
-    if message.browser_ping {
+    if message.browser_ping || message.browser_activity.is_some() {
         return true;
     }
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "ok"
+    let expected = if message.needs_receipt() { "applied" } else { "ok" };
+    BufReader::new(stream.take(32)).read_line(&mut reply).is_ok() && reply.trim() == expected
 }
 
 /// Reads the request of one connection. None for a wrong token, for a line
@@ -190,8 +236,18 @@ impl InstanceLock {
 
 /// Starts the GUI if needed and delivers the message (used by the native host).
 pub fn deliver_or_launch(message: &IpcMessage) -> bool {
-    if send_to_running_instance(message) {
-        return true;
+    // None means no listener. Once an import has been sent, even a timeout
+    // must not repeat the move or launch another copy of the desktop app.
+    let deliver = || {
+        let info = read_instance_file()?;
+        let stream = connect(info.port)?;
+        if message.needs_receipt() && !info.operation_receipts {
+            return Some(false);
+        }
+        Some(send_connected(stream, &info.token, message))
+    };
+    if let Some(result) = deliver() {
+        return result;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
     if spawn_detached(&exe).is_err() {
@@ -200,8 +256,8 @@ pub fn deliver_or_launch(message: &IpcMessage) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(250));
-        if send_to_running_instance(message) {
-            return true;
+        if let Some(result) = deliver() {
+            return result;
         }
     }
     false
@@ -231,8 +287,29 @@ fn spawn_detached(exe: &std::path::Path) -> std::io::Result<()> {
 }
 
 pub struct IpcServer {
-    pub rx: Receiver<IpcMessage>,
+    pub(super) rx: Receiver<(IpcMessage, Option<OperationReceipt>)>,
     ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+/// Imports and preference edits keep their socket open. The listener can handle other
+/// browser messages while a large file is being copied to a different drive.
+pub(super) struct OperationReceipt(TcpStream);
+
+impl OperationReceipt {
+    pub(super) fn finish(mut self, success: bool) {
+        let _ = self.0.write_all(if success { b"applied\n" } else { b"failed\n" });
+    }
+}
+
+fn accept_message(mut stream: TcpStream, message: IpcMessage) -> (IpcMessage, Option<OperationReceipt>) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let receipt = if message.needs_receipt() {
+        Some(OperationReceipt(stream))
+    } else {
+        let _ = stream.write_all(b"ok\n");
+        None
+    };
+    (message, receipt)
 }
 
 impl IpcServer {
@@ -241,7 +318,7 @@ impl IpcServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let port = listener.local_addr().ok()?.port();
         let token = random_token();
-        let info = InstanceFile { port, token: token.clone(), pid: std::process::id(), accepts_browser_ping: true };
+        let info = InstanceFile { port, token: token.clone(), pid: std::process::id(), accepts_browser_ping: true, operation_receipts: true };
         let _ = std::fs::create_dir_all(app_data_dir());
         // In one step: a later launch that reads half a file would find no
         // instance and become a second one.
@@ -255,8 +332,7 @@ impl IpcServer {
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let Some(message) = read_request(&stream, &token, MAX_REQUEST_BYTES) else { continue };
-                    let _ = (&stream).write_all(b"ok\n");
-                    if tx.send(message).is_err() {
+                    if tx.send(accept_message(stream, message)).is_err() {
                         break;
                     }
                     if let Some(ctx) = ctx_thread.lock().unwrap().as_ref() {
@@ -334,6 +410,27 @@ mod tests {
         let (port, rx) = one_request("the-secret", 4096);
         assert!(!send_to(port, "a-guess", &message), "no answer for a wrong token");
         assert_eq!(rx.recv().unwrap(), None);
+    }
+
+    #[test]
+    fn only_the_completed_import_receipt_counts_as_success() {
+        let request = IpcMessage { adopt_path: Some("example.zip".into()), ..Default::default() };
+        for ok in [true, false] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let msg = request.clone();
+            let sender = thread::spawn(move || send_to(port, "test", &msg));
+            let (socket, _) = listener.accept().unwrap();
+            let received = read_request(&socket, "test", 4096).unwrap();
+            let (received, receipt) = accept_message(socket, received);
+            assert_eq!(received, request);
+            assert!(!sender.is_finished());
+            receipt.unwrap().finish(ok);
+            assert_eq!(sender.join().unwrap(), ok);
+        }
+        let (port, rx) = one_request("test", 4096);
+        assert!(!send_to(port, "test", &request), "legacy delivery acknowledgement is insufficient");
+        assert_eq!(rx.recv().unwrap(), Some(request));
     }
 
     #[test]

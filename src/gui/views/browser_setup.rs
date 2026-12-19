@@ -99,6 +99,15 @@ fn registration_label(status: &Registration) -> (&'static str, &'static str) {
     }
 }
 
+fn build_notice(info: &BrowserInfo) -> &'static str {
+    match info.build.cmp(&native_host::host::extension_build()) {
+        std::cmp::Ordering::Less => "Update extension",
+        std::cmp::Ordering::Greater => "Newer extension",
+        std::cmp::Ordering::Equal if info.version != env!("CARGO_PKG_VERSION") => "Different version",
+        _ => "",
+    }
+}
+
 impl BrowserSetup {
     pub fn extension_replied(&mut self, report: Option<BrowserInfo>) {
         let now = Instant::now();
@@ -219,16 +228,19 @@ impl BrowserSetup {
                     };
                     ui.colored_label(color, text);
                     if let Some((_, info)) = report.filter(|(_, info)| !info.version.is_empty()) {
-                        let mismatch = info.version != env!("CARGO_PKG_VERSION");
-                        let text = format!("v{}{}", info.version, if mismatch { " · different version" } else { "" });
-                        ui.colored_label(if mismatch { look.warning } else { look.text_secondary }, text)
-                            .on_hover_text("If the versions differ, reload the bundled extension or download the new ZIP below.");
+                        let notice = build_notice(info);
+                        let text = if notice.is_empty() { format!("v{}", info.version) } else { notice.into() };
+                        ui.colored_label(if notice.is_empty() { look.text_secondary } else { look.warning }, text)
+                            .on_hover_text(format!("Extension v{} · build {}", info.version, info.build));
                     } else {
                         note(ui, "—");
                     }
                     ui.end_row();
                 }
             });
+            if self.connections.values().any(|(_, info)| build_notice(info) == "Update extension") {
+                ui.colored_label(look.warning, "An older build is loaded. Download the ZIP below, extract it and reload the extension.");
+            }
             ui.add_space(4.);
             if button(ui, enabled, "Test connection").clicked() {
                 self.testing_since = Some(Instant::now());
@@ -254,7 +266,7 @@ impl BrowserSetup {
                 let previous = self.package;
                 ui.selectable_value(&mut self.package, Package::Chromium, "Brave, Chrome, Edge, Opera and Vivaldi");
                 ui.selectable_value(&mut self.package, Package::Firefox, "Firefox");
-                right_buttons(ui, |ui| note(ui, concat!("v", env!("CARGO_PKG_VERSION"))));
+                right_buttons(ui, |ui| note(ui, concat!("v", env!("CARGO_PKG_VERSION"), " · build ", env!("KLIPPO_EXTENSION_BUILD"))));
                 if self.package != previous {
                     self.saved_zip = None;
                 }
@@ -391,10 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn extension_updates_are_independent_of_version() {
+        let mut info = BrowserInfo { version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+        assert_eq!(build_notice(&info), "Update extension");
+        info.build = native_host::host::extension_build() - 1;
+        assert_eq!(build_notice(&info), "Update extension");
+        info.build += 1;
+        assert!(build_notice(&info).is_empty());
+        info.build += 1;
+        assert_eq!(build_notice(&info), "Newer extension");
+    }
+
+    #[test]
     fn each_browser_has_its_own_connection_report() {
         let mut setup = BrowserSetup { testing_since: Some(Instant::now()), ..Default::default() };
         for name in ["Brave", "Firefox", "unknown"] {
-            setup.extension_replied(Some(BrowserInfo { name: name.into(), version: "1.9.3".into(), capture: name == "Brave" }));
+            setup.extension_replied(Some(BrowserInfo { name: name.into(), version: "1.9.3".into(), capture: name == "Brave", ..Default::default() }));
         }
         assert!(setup.testing_since.is_none());
         assert_eq!(setup.connections.len(), 2);

@@ -141,10 +141,8 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     let button = |x| Rect::from_center_size(row.left_center() + vec2(columns.actions + x, 0.), Vec2::splat(30.));
     let (icon, label, action) = match item.status {
         DownloadStatus::Completed => (Icon::Folder, "Open folder", TableAction::OpenFolder),
-        DownloadStatus::Failed if crate::gui::refresh::refreshable(item)
-            && item.error_message.as_deref().is_some_and(crate::gui::refresh::looks_expired) =>
-        {
-            (Icon::Retry, "Refresh expired link", TableAction::RefreshAddress)
+        DownloadStatus::Failed if crate::gui::refresh::recommend_refresh(item) => {
+            (Icon::Retry, "Refresh download link", TableAction::RefreshAddress)
         }
         DownloadStatus::Failed => (Icon::Retry, "Retry download", TableAction::ResumeOne),
         DownloadStatus::Blocked => (Icon::Retry, "Check file again", TableAction::ResumeOne),

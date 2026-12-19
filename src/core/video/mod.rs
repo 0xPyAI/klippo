@@ -10,6 +10,8 @@ pub mod convert;
 pub mod chapters;
 pub mod discover;
 pub mod ffmpeg;
+pub mod integrity;
+pub mod presets;
 pub mod poster;
 mod html;
 mod extractor;
@@ -20,6 +22,9 @@ pub(crate) mod resume;
 #[serde(default)]
 pub struct Preferences {
     pub quality: Quality,
+    pub integrity: integrity::Mode,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sites: std::collections::BTreeMap<String, presets::SitePreset>,
     /// Copied from the download settings for an inspection, never saved twice.
     #[serde(skip)]
     pub audio_languages: Vec<String>,
@@ -125,6 +130,9 @@ pub struct Media {
     pub chapters: Vec<chapters::Chapter>,
     pub estimate: Option<u64>,
     pub audio_only: bool,
+    /// None when the source does not tell us whether sound was present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expects_audio: Option<bool>,
     /// Identifier supplied by the optional site extractor.
     pub source_id: String,
     pub format_id: String,

@@ -155,8 +155,8 @@ fn card(app: &KlippoApp, ui: &Ui, item: &DownloadItem, rect: Rect, events: &mut 
     let (icon, action, tip) = match status {
         DownloadStatus::Completed => (Icon::Play, TableAction::Open, "Play video"),
         DownloadStatus::Blocked => (Icon::Retry, TableAction::ResumeOne, "Check file again"),
-        DownloadStatus::Failed if item.error_message.as_deref().is_some_and(crate::gui::refresh::looks_expired) => {
-            (Icon::Retry, TableAction::RefreshAddress, "Refresh expired link")
+        DownloadStatus::Failed if crate::gui::refresh::recommend_refresh(item) => {
+            (Icon::Retry, TableAction::RefreshAddress, "Refresh download link")
         }
         s if item.media.live && s.transferring() => (Icon::Stop, TableAction::PauseOne, "Stop & save recording"),
         s if s.transferring() && item.media.selected_chapters() > 0 && !item.resumable_transfer() => (Icon::Stop, TableAction::PauseOne, "Stop download"),

@@ -264,13 +264,18 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
                     ui.label(item.last_try_string());
                     ui.add_space(20.0);
                     let result = match (&item.error_message, item.status) {
-                        (Some(e), DownloadStatus::Failed) => format!("Result: {}", e),
+                        (Some(e), DownloadStatus::Failed | DownloadStatus::Blocked) => format!("Result: {}", e),
                         (Some(note), DownloadStatus::Completed) => format!("Result: {}. {}", DownloadStatus::Completed.display_text(), note),
                         (_, status) => format!("Result: {}", status.display_text()),
                     };
                     ui.add(egui::Label::new(result).truncate());
                 });
                 ui.end_row();
+                if let Some(report) = &item.video_check {
+                    ui.label("Playback");
+                    ui.add(egui::Label::new(report).wrap());
+                    ui.end_row();
+                }
                 ui.label("Checksum");
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("prop_algo").width(92.0).selected_text(buffer.algo.label()).show_ui(ui, |ui| {

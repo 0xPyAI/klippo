@@ -90,6 +90,43 @@ test("HLS adds the byte ranges of the preferred language only", async () => {
   }
 });
 
+test("saving a site language immediately changes HLS audio and DASH estimates without reloading manifests", async () => {
+  const es = root + "es.m3u8";
+  const dash = root + "language.mpd";
+  const ranged = bytes => "#EXTM3U\n#EXTINF:8,\n#EXT-X-BYTERANGE:" + bytes + "@0\nclip.ts\n#EXT-X-ENDLIST\n";
+  const { bg, media, row, playlist, download, requests } = session({
+    [master]: '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8",LANGUAGE="en",DEFAULT=YES\n' +
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="es.m3u8",LANGUAGE="es"\n' +
+      '#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="a",BANDWIDTH=2000000\nvideo.m3u8\n',
+    [audio]: ranged(100000), [es]: ranged(200000), [video]: ranged(1000000),
+    [dash]: '<MPD mediaPresentationDuration="PT8S"><Period>' +
+      '<AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>' +
+      '<AdaptationSet mimeType="audio/mp4" lang="en"><Role value="main"/><Representation bandwidth="64000"/></AdaptationSet>' +
+      '<AdaptationSet mimeType="audio/mp4" lang="es"><Representation bandwidth="128000"/></AdaptationSet>' +
+      '</Period></MPD>',
+  }, { extension_build: 12, audio_languages: ["en"] });
+  for (const url of [master, audio, es, video]) await playlist(url);
+  media.push({ kind: "dash", key: dash, url: dash });
+  await bg.context.inspectManifest(1, dash);
+  const key = dash + "#height=720";
+  const before = requests.length;
+  assert.equal(row(key).size, 864000);
+  assert.equal(row(video).size, 1100000);
+  const edit = preset => bg.context.handleMessage({ type: "save-preset", host: "example.com", tabId: 1, preset }, {});
+  const saved = await edit({ quality: "Hd", format: "Any", languages: "es" });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.items.find(item => item.url === key).size, 928000);
+  assert.equal(saved.items.find(item => item.url === video).size, 1200000);
+  const sent = await download(video);
+  assert.equal(sent.audio_url, es);
+  assert.equal(sent.media.estimate, 1200000);
+  assert.equal(sent.media.expects_audio, true);
+  assert.equal((await edit(null)).ok, true);
+  assert.equal(row(key).size, 864000);
+  assert.equal(row(video).size, 1100000);
+  assert.equal(requests.length, before);
+});
+
 test("incomplete HLS ranges and peak bandwidth alone do not give a file size", async () => {
   const { row, playlist, download } = session({
     [master]: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3145728\nvideo.m3u8\n',
@@ -169,6 +206,31 @@ test("HLS audio never supplies a video's duration or container, regardless of re
     assert.equal((await download(low)).media.estimate, 750000);
     await playlist(low);
     assert.equal(row(low).size, 750000);
+  }
+});
+
+test("DASH WebM presets preserve sound and only send the format choice to compatible hosts", async () => {
+  const url = root + "mixed.mpd";
+  for (const [build, compatible] of [[12, true], [12, false], [0, true]]) {
+    const { bg, media, download } = session({
+      [url]: '<MPD mediaPresentationDuration="PT8S"><Period>' +
+        '<AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>' +
+        '<AdaptationSet mimeType="audio/mp4"><Representation bandwidth="64000"/></AdaptationSet>' +
+        '<AdaptationSet mimeType="video/webm"><Representation height="720" bandwidth="650000"/></AdaptationSet>' +
+        (compatible ? '<AdaptationSet mimeType="audio/webm"><Representation bandwidth="96000"/></AdaptationSet>' : "") +
+        '</Period></MPD>',
+    }, { extension_build: build, site_presets: build ? { "example.com": { quality: "Hd", format: "Webm" } } : {} });
+    media.push({ kind: "dash", key: url, url });
+    await bg.context.inspectManifest(1, url);
+    const { items } = await bg.context.handleMessage({ type: "get-media", tabId: 1 }, {});
+    const webm = !!build && compatible;
+    assert.equal(items.length, webm ? 2 : 1);
+    assert.equal(items[0].key, url + "#height=720" + (webm ? "&format=webm" : ""));
+    assert.equal(items[0].size, webm ? 746000 : 864000);
+    const msg = await download(items[0].key);
+    assert.equal(msg.url, items[0].key);
+    assert.equal(msg.media.expects_audio, true);
+    assert.equal(msg.filename.endsWith(webm ? ".webm" : ".mp4"), true);
   }
 });
 

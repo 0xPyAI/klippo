@@ -30,9 +30,15 @@ struct Resource {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    let mut revision = None;
     for browser in ["chromium", "firefox"] {
         package_extension(browser).expect("Could not package the bundled browser extension");
+        let script = fs::read_to_string(format!("extension/{browser}/background.js")).expect("extension background script");
+        let build: u32 = script.lines().find_map(|line| line.strip_prefix("const EXTENSION_BUILD = ")?.strip_suffix(';')?.parse().ok())
+            .expect("extension build number");
+        assert_eq!(*revision.get_or_insert(build), build, "both extensions must ship the same build");
     }
+    println!("cargo:rustc-env=KLIPPO_EXTENSION_BUILD={}", revision.unwrap());
     println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-env-changed=KLIPPO_NO_RESOURCES");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || env::var_os("KLIPPO_NO_RESOURCES").is_some() {
@@ -67,7 +73,7 @@ fn package_extension(browser: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut archive = zip::ZipWriter::new(fs::File::create(out)?);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for name in [
-        "manifest.json", "background.js", "content.js", "media_head.js", "popup.html", "popup.js",
+        "manifest.json", "background.js", "transfers.js", "content.js", "media_head.js", "popup.html", "popup.js",
         "youtube_main.js", "icons/icon16.png", "icons/icon32.png", "icons/icon48.png", "icons/icon128.png",
     ] {
         let path = src.join(name);

@@ -413,6 +413,8 @@ pub struct DownloadItem {
     /// Result of the checksum check: Some(true) = matched, Some(false) = mismatch.
     #[serde(default)]
     pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_check: Option<String>,
     /// The server's size, date and ETag at the last download (for synchronization queues).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version: Option<crate::gui::sync::ServerVersion>,
@@ -493,7 +495,8 @@ impl DownloadItem {
         }
     }
 
-    fn record_output(&mut self, path: PathBuf) {
+    pub(super) fn record_output(&mut self, path: PathBuf) {
+        self.video_check = None;
         if let Some(name) = path.file_name() {
             self.filename = name.to_string_lossy().into_owned();
         }
@@ -2072,6 +2075,7 @@ pub struct KlippoApp {
     pub bridge: DownloadManagerBridge,
     pub clipboard_watcher: ClipboardWatcher,
     pub ipc: Option<IpcServer>,
+    pub(super) browser: super::browser::BrowserTransfers,
     pub next_id: u64,
     pub probe_seq: u64,
 
@@ -2223,6 +2227,7 @@ impl KlippoApp {
             bridge,
             clipboard_watcher,
             ipc,
+            browser: Default::default(),
             next_id: max_id + 1,
             probe_seq: 0,
 
@@ -2913,6 +2918,7 @@ impl KlippoApp {
             expected_hash: String::new(),
             hash_algo: HashAlgo::default(),
             verified: None,
+            video_check: None,
             server_version: None,
             subtitles: new.subtitles,
             master_url: new.master_url,
@@ -2927,9 +2933,10 @@ impl KlippoApp {
     }
 
     /// A path no other list item or unrelated file uses.
-    fn new_item_path(&self, wanted: &Path, kind: DownloadKind) -> PathBuf {
+    pub(super) fn new_item_path(&self, wanted: &Path, kind: DownloadKind) -> PathBuf {
         http::unique_path(wanted, |p| {
             p.exists()
+                || self.browser.reserved(p)
                 || ResumeManager::state_path_for(p).exists()
                 || self.downloads.iter().any(|d| d.save_path == p)
                 || match kind {
@@ -2939,54 +2946,6 @@ impl KlippoApp {
                     _ => false,
                 }
         })
-    }
-
-    /// A file that the browser saved itself (from a blob: or data: address,
-    /// which only the page can make): it goes to the folder of its category
-    /// and is listed as complete, as if Klippo had downloaded it.
-    pub fn adopt_browser_file(&mut self, path: &Path, msg: &IpcMessage) -> Result<u64, String> {
-        let size = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()).ok_or_else(|| format!("{} is not there", path.display()))?;
-        let name = msg
-            .filename
-            .as_deref()
-            .map(http::sanitize_filename)
-            .filter(|f| !f.is_empty())
-            .or_else(|| path.file_name().map(|n| http::sanitize_filename(&n.to_string_lossy())))
-            .unwrap_or_else(|| "download".to_string());
-        let category = Category::from_filename(&name);
-        let dir = msg.dir.clone().map(PathBuf::from).unwrap_or_else(|| self.settings.category_dir(category));
-        // Already in that folder (the browser saves to the same Downloads folder): it stays.
-        let in_place = path.parent().is_some_and(|p| p.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\')));
-        let new = NewDownload {
-            private: msg.private,
-            explicit_dir: msg.dir.is_some(),
-            url: msg.url.clone(),
-            filename: name,
-            dir,
-            category,
-            connections: 1,
-            referer: msg.referer.clone(),
-            total_size: Some(size),
-            ..Default::default()
-        };
-        let id = self.add_item(new, StartMode::Later);
-        let target = if in_place {
-            path.to_path_buf()
-        } else {
-            let target = self.item(id).map(|i| i.save_path.clone()).unwrap_or_default();
-            let moved = target
-                .parent()
-                .map_or(Ok(()), fs::create_dir_all)
-                .and_then(|_| crate::gui::views::file_properties_modal::move_path(path, &target));
-            if let Err(e) = moved {
-                self.downloads.retain(|d| d.id != id);
-                self.save_downloads();
-                return Err(e.to_string());
-            }
-            target
-        };
-        self.on_download_completed(id, target);
-        Ok(id)
     }
 
     pub fn add_from_message(&mut self, msg: IpcMessage) {
@@ -3100,7 +3059,7 @@ impl KlippoApp {
             audio_url: item.audio_url.clone(),
             ftp,
             ts_to_mp4: self.settings.ts_to_mp4,
-            audio_langs: self.settings.audio_langs(),
+            audio_langs: self.settings.audio_for(&item.media.page, &item.url),
             subtitle_langs: self.settings.subtitle_langs(),
             subtitles: item.subtitles.clone(),
             master_url: item.master_url.clone(),
@@ -3519,7 +3478,10 @@ impl KlippoApp {
     fn on_download_failed(&mut self, id: u64) {
         self.retry_not_before.insert(id, Instant::now() + Duration::from_secs(5));
         let fallback = self.settings.browser_proxy_fallback
-            && self.item(id).is_some_and(|i| i.browser_proxy.is_some() && !i.via_browser_proxy && i.kind == DownloadKind::Http);
+            && self.item(id).is_some_and(|i| {
+                i.browser_proxy.is_some() && !i.via_browser_proxy && i.kind == DownloadKind::Http
+                    && !i.error_message.as_deref().is_some_and(crate::gui::refresh::looks_expired)
+            });
         if fallback {
             if let Some(item) = self.item_mut(id) {
                 item.via_browser_proxy = true;
@@ -3556,7 +3518,7 @@ impl KlippoApp {
         }
     }
 
-    fn on_download_completed(&mut self, id: u64, save_path: PathBuf) {
+    pub(super) fn on_download_completed(&mut self, id: u64, save_path: PathBuf) {
         let mut save_path = save_path;
         if let Some(target) = self.item_mut(id).and_then(|i| i.move_to.take()) {
             if let Some(dir) = target.parent() {
@@ -3676,16 +3638,29 @@ impl KlippoApp {
 
     /// Requests from other Klippo processes and the browser extension.
     pub fn process_ipc_messages(&mut self, ctx: &egui::Context) {
-        let messages: Vec<IpcMessage> = match self.ipc {
+        self.poll_browser_imports();
+        let messages: Vec<_> = match self.ipc {
             Some(ref server) => server.rx.try_iter().collect(),
             None => return,
         };
-        for msg in messages {
-            self.handle_message(msg, Some(ctx));
+        for (msg, receipt) in messages {
+            if let Some(receipt) = receipt {
+                if let Some(edit) = msg.site_edit {
+                    receipt.finish(!msg.private && self.save_site_preset(edit).is_ok());
+                } else {
+                    self.begin_browser_import(msg, receipt);
+                }
+            } else {
+                self.handle_message(msg, Some(ctx));
+            }
         }
     }
 
     pub fn handle_message(&mut self, msg: IpcMessage, ctx: Option<&egui::Context>) {
+        if let Some(activity) = msg.browser_activity {
+            self.browser.update(activity);
+            return;
+        }
         if msg.browser_ping {
             self.browser_setup.extension_replied(msg.browser_info);
             return;

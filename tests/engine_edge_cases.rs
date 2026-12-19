@@ -234,11 +234,16 @@ async fn torupload_pages_and_expired_redirects_never_complete_as_archives() {
     const REDIRECT: &str = "302 Found\r\nLocation: http://files.example.org/sample.zip\r\nContent-Length: 0\r\n\r\n";
     const FILE: &str = "200 OK\r\nContent-Type: application/zip\r\nContent-Length: 6\r\n\r\nPKdata";
     const HTML: &str = "200 OK\r\nContent-Type: Text/HTML; charset=UTF-8\r\nContent-Length: 6\r\n\r\n<html>";
-    for (path, replies, valid) in [
-        ("filedl/sample#fragment", vec![], false),
-        ("d/file.zip", vec![HTML], false),
-        ("d/file.zip", vec![REDIRECT, FILE, HTML], false),
-        ("d/file.zip", vec![REDIRECT, FILE, FILE], true),
+    const FAKE: &str = "200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 6\r\n\r\n<html>";
+    for (path, filename, replies, expected) in [
+        ("torupload.com/filedl/sample#fragment", "sample.zip", vec![], "TorUpload"),
+        ("torupload.com/d/file.zip", "sample.zip", vec![HTML], "TorUpload"),
+        ("torupload.com/d/file.zip", "sample.zip", vec![REDIRECT, FILE, HTML], "TorUpload"),
+        ("torupload.com/d/file.zip", "sample.zip", vec![REDIRECT, FILE, FILE], "PKdata"),
+        ("files.example.org/get", "sample.zip", vec![HTML], "web page"),
+        ("files.example.org/get", "sample.zip", vec![FILE, HTML], "web page"),
+        ("files.example.org/get", "sample.zip", vec![FILE, FAKE], "web page"),
+        ("files.example.org/index.html", "index.html", vec![HTML, HTML], "<html>"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -253,17 +258,18 @@ async fn torupload_pages_and_expired_redirects_never_complete_as_archives() {
                 socket.shutdown().await.unwrap();
             }
         });
-        let url = format!("http://torupload.com/{path}");
-        let mut engine = DownloadEngine::new(&url, Some(dir.path()), Some("sample.zip"), 1, 0);
+        let url = format!("http://{path}");
+        let mut engine = DownloadEngine::new(&url, Some(dir.path()), Some(filename), 1, 0);
         engine.set_proxy(Some(ProxyConfig { http: Some(address), ..Default::default() }));
         engine.set_max_retries(0);
         let result = tokio::time::timeout(Duration::from_secs(5), engine.run()).await.unwrap();
-        let bytes = fs::read(dir.path().join("sample.zip")).unwrap_or_default();
-        if valid {
+        let bytes = fs::read(dir.path().join(filename)).unwrap_or_default();
+        if matches!(expected, "PKdata" | "<html>") {
             result.unwrap();
-            assert_eq!(bytes, b"PKdata");
+            assert_eq!(bytes, expected.as_bytes());
         } else {
-            assert!(result.unwrap_err().to_string().contains("TorUpload"), "{path}");
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{path}: {error}");
             assert!(!bytes.starts_with(b"<html>"));
         }
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();

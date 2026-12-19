@@ -7,6 +7,10 @@ const hostLabel = byId("host");
 const list = byId("list");
 const rows = new Map();
 let tabId = null;
+let siteHost = "";
+let sitePreference = null;
+let quickKey = null;
+let latestItems = [];
 let receivedUpdate = false;
 
 async function send(message) {
@@ -54,6 +58,13 @@ function createRow(item) {
 }
 
 function render(items) {
+  latestItems = items;
+  const first = items[0];
+  const preset = sitePreference?.preset;
+  const audioOnly = first?.audioOnly || first?.text?.startsWith("Audio only");
+  quickKey = preset && first && !first.disabled && (preset.quality === "Audio") === !!audioOnly ? first.key : null;
+  byId("quick").hidden = !quickKey;
+  if (quickKey) byId("quickLabel").textContent = "Download · " + first.text;
   const focused = document.activeElement;
   const keys = new Set(items.map((item) => item.key));
   for (const [key, row] of rows) {
@@ -75,7 +86,7 @@ function render(items) {
     } catch {
       sub.textContent = "";
     }
-    sub.title = item.url;
+    sub.title = sub.textContent;
     const note = node.querySelector(".note");
     note.textContent = item.note || "";
     note.hidden = !item.note;
@@ -94,14 +105,64 @@ async function loadMedia() {
   tabId = tab?.id ?? null;
   try {
     const url = new URL(tab?.url);
+    if (/^https?:$/.test(url.protocol) && !tab.incognito) {
+      siteHost = url.hostname;
+      const { browserSites } = await api.storage.local.get("browserSites");
+      byId("browserSite").textContent = "Then import files from " + siteHost;
+      byId("browserMode").checked = Array.isArray(browserSites) && browserSites.includes(siteHost);
+      byId("browserMode").disabled = false;
+      byId("browserSiteRow").hidden = false;
+    }
     if (/^https?:$/.test(url.protocol) && /(^|\.)torupload\.com\.?$/i.test(url.hostname)) {
       byId("captureHint").textContent = "TorUpload files appear in Klippo after your browser finishes saving them.";
     }
   } catch {} // The browser can omit the address for a restricted tab.
   const media = await send({ type: "get-media", tabId });
+  if (media?.site) showPreset(media.site);
   // New media can arrive while the initial request is in flight.
-  if (!receivedUpdate) render(media?.items || []);
+  render(receivedUpdate ? latestItems : media?.items || []);
 }
+
+function showPreset(site) {
+  sitePreference = site;
+  byId("presets").hidden = false;
+  byId("presetName").textContent = " · " + site.host + (site.preset ? " · Saved" : "");
+  byId("quality").value = site.preset?.quality || site.quality || "Best";
+  byId("container").value = site.preset?.format || "Any";
+  byId("languages").value = site.preset?.languages || "";
+  byId("resetPreset").disabled = !site.preset;
+}
+
+async function editPreset(reset) {
+  if (!sitePreference) return;
+  const preset = reset ? null : {
+    quality: byId("quality").value, format: byId("container").value, languages: byId("languages").value.trim(),
+  };
+  showError("");
+  byId("savePreset").disabled = byId("resetPreset").disabled = true;
+  const response = await send({ type: "save-preset", tabId, host: sitePreference.host, preset });
+  byId("savePreset").disabled = false;
+  if (!response?.ok) {
+    byId("resetPreset").disabled = !sitePreference.preset;
+    showError(response?.error || "Could not save this preset.");
+    return;
+  }
+  showPreset({ ...sitePreference, preset });
+  byId("presets").open = false;
+  render(response.items || []);
+}
+
+byId("savePreset").addEventListener("click", () => editPreset(false));
+byId("resetPreset").addEventListener("click", () => editPreset(true));
+byId("quick").addEventListener("click", async () => {
+  if (!quickKey) return;
+  byId("quick").disabled = true;
+  showError("");
+  const response = await send({ type: "download-media", tabId, key: quickKey });
+  byId("quick").disabled = false;
+  if (response?.ok) window.close();
+  else showError(response?.error || "Klippo could not start this download.");
+});
 
 async function loadSettings() {
   const store = await api.storage.local.get("showMedia");
@@ -120,7 +181,71 @@ async function loadStatus() {
   hostLabel.className = connected ? "ok" : "err";
   hostLabel.title = status?.host?.message || status?.error || "";
   byId("hint").hidden = !!connected;
+  const update = byId("update");
+  const desktop = status?.host?.build || 0;
+  update.hidden = !connected || !status?.build || status.build === desktop;
+  if (!update.hidden) {
+    update.textContent = status.build < desktop
+      ? "A newer extension is bundled with Klippo. Download it from Browser integration, extract it and reload."
+      : "This extension is newer than your desktop app. Update Klippo for live progress and confirmed imports.";
+  }
+  if (status?.build) hostLabel.title += " · Extension build " + status.build;
 }
+
+let activityRequest = 0;
+async function loadActivity() {
+  const seq = ++activityRequest;
+  const response = await send({ type: "capture-diagnostics" });
+  if (seq !== activityRequest || !response?.recent) return;
+  byId("latest").textContent = response.recent[0]?.text || "No recent downloads";
+  const recent = byId("recent");
+  const recover = byId("recover");
+  recent.replaceChildren();
+  recover.replaceChildren();
+  for (const entry of response.actions || []) {
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = name.title = entry.filename;
+    const button = document.createElement("button");
+    button.textContent = entry.kind === "resume" ? "Resume in browser" : "Retry import";
+    button.setAttribute("aria-label", button.textContent + " " + entry.filename);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      showError("");
+      const result = await send({ type: "recover-download", id: entry.id });
+      if (!result?.ok) showError(result?.error || "Could not recover this transfer.");
+      await loadActivity();
+    });
+    row.append(name, button);
+    recover.append(row);
+  }
+  if (response.actions?.length) byId("activity").open = true;
+  for (const entry of response.recent) {
+    const row = document.createElement("li");
+    const time = document.createElement("time");
+    time.textContent = new Date(entry.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    row.append(time, entry.text);
+    recent.append(row);
+  }
+}
+
+byId("browserMode").addEventListener("change", async () => {
+  if (!siteHost) return;
+  const box = byId("browserMode");
+  box.disabled = true;
+  showError("");
+  try {
+    const { browserSites } = await api.storage.local.get("browserSites");
+    const sites = new Set(Array.isArray(browserSites) ? browserSites : []);
+    if (box.checked) sites.add(siteHost);
+    else sites.delete(siteHost);
+    await api.storage.local.set({ browserSites: [...sites] });
+  } catch {
+    box.checked = !box.checked;
+    showError("Could not save this site's download setting.");
+  }
+  box.disabled = false;
+});
 
 enabledBox.addEventListener("change", async () => {
   enabledBox.disabled = true;
@@ -148,10 +273,11 @@ showMediaBox.addEventListener("change", async () => {
 });
 
 api.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === "klippo-captures-changed") loadActivity();
   if (msg?.type === "klippo-popup-media" && msg.tabId === tabId) {
     receivedUpdate = true;
     render(msg.items);
   }
 });
 
-Promise.all([loadSettings(), loadMedia(), loadStatus()]).catch(() => showError("Could not load the browser settings. Reopen Klippo to try again."));
+Promise.all([loadSettings(), loadMedia(), loadStatus(), loadActivity()]).catch(() => showError("Could not load the browser settings. Reopen Klippo to try again."));

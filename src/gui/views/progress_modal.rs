@@ -29,6 +29,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
             continue;
         };
         let frac = item.progress_fraction();
+        let refresh_first = crate::gui::refresh::recommend_refresh(item);
         let title = if let Some(step) = item.chapter_progress() {
             format!("{step} · {}", item.filename)
         } else if item.total_size.is_some() {
@@ -102,6 +103,11 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 progress_track(ui.painter(), bar, frac, color, look.progress_bg);
                 if let Some(error) = item.error_message.as_deref().filter(|_| matches!(item.status, DownloadStatus::Failed | DownloadStatus::Blocked)) {
                     ui.colored_label(look.danger, error);
+                    if refresh_first && !error.contains(crate::core::http::WEBPAGE_HELP) && !error.contains(crate::core::http::TORUPLOAD_HELP) {
+                        note(ui, "Get a fresh link from the source. Klippo checks it before reusing saved parts.");
+                    } else if !refresh_first && item.status == DownloadStatus::Failed && item.downloaded_bytes > 0 && item.resumable_transfer() {
+                        note(ui, "Resume to continue from the saved parts when the connection is available.");
+                    }
                 }
                 ui.add_space(10.);
                 tabs(ui, &[(0u8, "Download status"), (1u8, "Speed limiter"), (2u8, "On completion")], &mut tab);
@@ -170,7 +176,10 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                     if item.can_preview() && button(ui, true, "Preview").clicked() {
                         actions.push(ProgressAction::Preview(id));
                     }
-                    if item.status == DownloadStatus::Failed && crate::gui::refresh::refreshable(item)
+                    if refresh_first && button(ui, true, "Retry same link").clicked() {
+                        actions.push(ProgressAction::Resume(id));
+                    }
+                    if !refresh_first && item.status == DownloadStatus::Failed && crate::gui::refresh::refreshable(item)
                         && button(ui, true, "Refresh link").clicked()
                     {
                         actions.push(ProgressAction::Refresh(id));
@@ -186,6 +195,10 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                             let action = if item.media.live { "Stop & save" } else if item.kind == DownloadKind::Http && item.media.selected_chapters() > 0 { "Stop" } else { "Pause" };
                             if primary_button(ui, true, action).clicked() {
                                 actions.push(ProgressAction::Pause(id));
+                            }
+                        } else if refresh_first {
+                            if primary_button(ui, true, "Refresh link").clicked() {
+                                actions.push(ProgressAction::Refresh(id));
                             }
                         } else if item.status == DownloadStatus::Blocked {
                             if primary_button(ui, true, "Check again").clicked() {

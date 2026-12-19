@@ -27,6 +27,11 @@ impl AppSettings {
         tracks::parse_languages(&self.audio_languages)
     }
 
+    pub(crate) fn audio_for(&self, page: &str, fallback: &str) -> Vec<String> {
+        let source = if page.is_empty() { fallback } else { page };
+        self.video.for_page(source).audio(&self.audio_langs())
+    }
+
     /// The subtitle languages to download (None: subtitles are off; empty: all).
     pub fn subtitle_langs(&self) -> Option<Vec<String>> {
         self.subtitles_enabled.then(|| tracks::parse_languages(&self.subtitle_languages))
@@ -34,7 +39,7 @@ impl AppSettings {
 
     /// Apply the same language preference to interactive and queued downloads.
     pub fn prepare_youtube(&self, spec: &mut YoutubeSpec, media: &mut crate::core::video::Media) {
-        let langs = self.audio_langs();
+        let langs = self.audio_for(&media.page, &spec.watch_url());
         if !langs.is_empty() && spec.audio_tracks.len() > 1 {
             let (indices, available): (Vec<_>, Vec<_>) = spec.audio_tracks.iter().enumerate()
                 .filter(|(i, _)| spec.audio_format(*i).is_some())
@@ -77,7 +82,8 @@ impl KlippoApp {
         self.probe_seq += 1;
         let probe_id = self.probe_seq;
         let options = self.request_options_for(&url, None);
-        self.bridge.probe_tracks(probe_id, url, self.add.master_url.clone(), self.settings.audio_langs(), options);
+        let languages = self.settings.audio_for(&self.add.media.page, &url);
+        self.bridge.probe_tracks(probe_id, url, self.add.master_url.clone(), languages, options);
         self.add.tracks = TracksState::Pending { probe_id };
     }
 
@@ -101,7 +107,7 @@ impl KlippoApp {
             self.add.media.estimate = None;
             self.add.media.duration = 0;
         }
-        let langs = self.settings.audio_langs();
+        let langs = self.settings.audio_for(&self.add.media.page, &self.add.url);
         let from_browser = if langs.is_empty() { self.add.audio_url.as_ref().and_then(|a| found.audio.iter().position(|t| &t.url == a)) } else { None };
         self.add.audio_choice = found.selected_audio.or(from_browser)
             .or_else(|| tracks::choose_audio(&found.audio, &langs).and_then(|t| found.audio.iter().position(|x| x == t)))

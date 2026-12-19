@@ -140,7 +140,7 @@ $firefox = Join-Path $root "firefox"
 $version = ((Read-Text (Join-Path $chromium "manifest.json")) | ConvertFrom-Json).version
 $ffVersion = ((Read-Text (Join-Path $firefox "manifest.json")) | ConvertFrom-Json).version
 if ($version -ne $ffVersion) { throw "The versions differ: chromium $version, firefox $ffVersion" }
-foreach ($name in @("background.js", "content.js", "media_head.js", "popup.html", "popup.js", "youtube_main.js")) {
+foreach ($name in @("background.js", "transfers.js", "content.js", "media_head.js", "popup.html", "popup.js", "youtube_main.js")) {
   if ((Read-Text (Join-Path $chromium $name)) -ne (Read-Text (Join-Path $firefox $name))) { throw "$name differs between chromium and firefox: copy it again" }
 }
 

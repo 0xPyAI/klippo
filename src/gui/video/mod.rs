@@ -26,8 +26,8 @@ impl Media {
 }
 
 impl AppSettings {
-    pub(crate) fn inspection_preferences(&self) -> Preferences {
-        Preferences { audio_languages: self.audio_langs(), ..self.video.clone() }
+    pub(crate) fn inspection_preferences(&self, preset: &video::presets::SitePreset) -> Preferences {
+        Preferences { quality: preset.quality, audio_languages: preset.audio(&self.audio_langs()), ..self.video.clone() }
     }
 
     pub fn media_directory(&self, category: Category, kind: DownloadKind, url: &str, media: &Media) -> PathBuf {
@@ -41,6 +41,33 @@ impl AppSettings {
 }
 
 impl KlippoApp {
+    pub(crate) fn save_site_preset(&mut self, edit: video::presets::SiteEdit) -> Result<(), String> {
+        if !edit.valid() {
+            return Err("Enter a website and a list of audio languages.".into());
+        }
+        if self.settings_backup.is_some() {
+            return Err("Close Settings before editing a website preset.".into());
+        }
+        let previous = self.settings.video.sites.clone();
+        if let Some(preset) = edit.preset {
+            if previous.len() >= 256 && !previous.contains_key(&edit.host) {
+                return Err("Remove an unused website preset before adding another.".into());
+            }
+            self.settings.video.sites.insert(edit.host, preset);
+        } else {
+            self.settings.video.sites.remove(&edit.host);
+        }
+        self.save_downloads();
+        if let Some(message) = crate::gui::privacy::warning() {
+            self.settings.video.sites = previous;
+            // The settings write can succeed before the history write fails.
+            // Keep a fresh config request consistent with the failed receipt.
+            self.save_downloads();
+            return Err(message.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn media_duplicate(&self, url: &str, media: &Media, private: bool, started: Option<u64>) -> Option<&DownloadItem> {
         duplicate_in(&self.downloads, url, media, private, started)
     }
@@ -117,6 +144,7 @@ fn show_automatic_helper(ui: &mut egui::Ui, name: &'static str, label: &str, ref
 }
 
 pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
+    use video::integrity::Mode;
     let mut automatic = Vec::new();
     egui::Grid::new("video_preferences").spacing([15., 7.]).num_columns(2).show(ui, |ui| {
         ui.label("Preferred quality");
@@ -129,6 +157,14 @@ pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
             }
         });
         name_combo(&combo, "Group videos by", prefs.organize.label());
+        ui.end_row();
+        ui.label("Check videos");
+        let combo = egui::ComboBox::from_id_salt("video_integrity").selected_text(prefs.integrity.label()).width(176.).show_ui(ui, |ui| {
+            for mode in [Mode::Quick, Mode::Full, Mode::Off] {
+                ui.selectable_value(&mut prefs.integrity, mode, mode.label());
+            }
+        });
+        name_combo(&combo, "Check videos after download", prefs.integrity.label());
         ui.end_row();
         for (name, label, path) in [("ffmpeg", "FFmpeg", &mut prefs.ffmpeg), ("yt-dlp", "yt-dlp", &mut prefs.extractor)] {
             let title = ui.label(label);
@@ -162,6 +198,24 @@ pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
         show_automatic_helper(ui, name, label, refresh);
     }
     note(ui, "FFmpeg enables previews and conversion. Optional yt-dlp supports additional video pages and playlists.");
+    if !prefs.sites.is_empty() {
+        ui.collapsing(format!("Website presets ({})", prefs.sites.len()), |ui| {
+            prefs.sites.retain(|host, preset| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(host);
+                    ui.label(preset.quality.label());
+                    ui.label(preset.format.label());
+                    ui.label(preset.languages.as_str());
+                    !ui.button("Remove").clicked()
+                }).inner
+            });
+        });
+    }
+    match prefs.integrity {
+        Mode::Quick => note(ui, "Quick checks sample the beginning and end if FFmpeg and FFprobe are available."),
+        Mode::Full => note(ui, "Full checks decode the entire video before opening. FFmpeg and FFprobe are required."),
+        Mode::Off => note(ui, "Right-click a finished video to check it manually."),
+    }
     ui.add_space(6.);
 }
 

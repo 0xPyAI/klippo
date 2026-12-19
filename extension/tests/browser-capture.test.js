@@ -21,7 +21,7 @@ function setup({ session = {}, current = initial, firefox = false, enabled = tru
       if (message.action === "config") return { status: "ok", ...config };
       requests.push(plain(message));
       if (result === "offline") throw new Error("offline");
-      return { status: result };
+      return { status: result, imported: result === "ok" };
     },
     "downloads.search": async ({ id }) => state.current?.id === id ? [state.current] : [],
     "storage.local.get": async () => ({ enabled: state.enabled }),
@@ -150,7 +150,8 @@ test("TorUpload forms and page fetches never trigger a second download, even wit
   bg.listeners["webRequest.onBeforeRequest"][0]({
     url: initial.finalUrl, initiator: page, method: "POST", requestId: "cross-site", requestBody: { formData: { step: ["two"] } },
   });
-  assert.equal(bg.get("formBodies.size"), 0);
+  assert.equal(bg.get("typeof formBodies"), "undefined");
+  assert.doesNotMatch(bg.get("JSON.stringify([...formRoutes])"), /temporary=1|step|browser-only/);
   const response = {
     type: "xmlhttprequest", method: "GET", statusCode: 200, tabId: 12, requestId: "attachment",
     url: initial.finalUrl, documentUrl: page,
@@ -158,7 +159,7 @@ test("TorUpload forms and page fetches never trigger a second download, even wit
   };
   await bg.context.maybeCaptureAttachment(response);
   assert.deepEqual(requests, []);
-  await bg.context.maybeCaptureAttachment({ ...response, documentUrl: "https://example.org" });
+  await bg.context.maybeCaptureAttachment({ ...response, documentUrl: "https://example.org", url: "https://example.org/regular.zip" });
   assert.equal(requests[0].action, "download");
 });
 

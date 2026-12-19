@@ -5,6 +5,7 @@ pub mod manager;
 pub mod clipboard;
 pub mod queues;
 pub mod ipc;
+mod browser;
 pub mod system;
 #[cfg(windows)]
 pub mod tray;
@@ -169,6 +170,7 @@ impl eframe::App for KlippoApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 render_toolbar(self, ui);
+                self.browser.show(ui);
                 render_downloads_table(self, ui);
             });
 

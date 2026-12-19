@@ -24,6 +24,9 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
     let filename = item.filename.clone();
     let is_video = stream || youtube || !item.media.is_empty();
     let problem = item.error_message.as_deref() == Some(crate::core::video::resume::CHANGED);
+    let browser_file = item.error_message.as_deref().is_some_and(|message| {
+        message.contains(crate::core::http::TORUPLOAD_HELP) || message.contains(crate::core::http::WEBPAGE_HELP)
+    });
     let Some(r) = app.refresh.as_mut() else {
         return;
     };
@@ -63,6 +66,9 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
                 ui.label("Play this video again. Use the Klippo button and choose the original quality and audio.");
             } else if stream {
                 ui.label("Recheck the page, paste a new playlist link, or capture this video with the Klippo button.");
+            } else if browser_file {
+                ui.label("Use the final download button on the original page. Enable Always finish in browser in the Klippo extension to import the completed file.");
+                note(ui, "A browser import creates a separate entry. To resume this entry, paste a fresh direct file link below.");
             } else {
                 ui.label("Get a new link from the original page or paste it below. Klippo will check the file before resuming.");
             }
