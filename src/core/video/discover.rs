@@ -338,7 +338,9 @@ fn m3u(text: &str, url: &Url) -> Vec<Video> {
                 }
                 item.info.duration = duration.parse().unwrap_or(0);
             }
-            if page_or_manifest(link.as_str()) && !media_extension(&url_type(&link)) {
+            if page_or_manifest(link.as_str()) {
+                // A nested manifest can have multiple qualities. Resolve it
+                // only after the user has selected this entry.
                 item.deferred = true;
             } else {
                 item.variants.push(variant(link, false));
@@ -354,12 +356,22 @@ fn m3u(text: &str, url: &Url) -> Vec<Video> {
 
 /// Best effort enrichment on small result sets. Avoid opening a request per
 /// playlist entry, and do not download any of the media bodies for file sizes.
-async fn enrich(videos: &mut [Video], client: &reqwest::Client, options: &RequestOptions, quality: Quality) -> Result<(), String> {
+async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &RequestOptions, quality: Quality) -> Result<(), String> {
     if videos.len() > 4 {
+        for item in videos {
+            if let [v] = item.variants.as_slice() {
+                if v.stream && v.master.is_none() && item.info.page != v.url {
+                    item.info.page.clone_from(&v.url);
+                    item.variants.clear();
+                    item.deferred = true;
+                }
+            }
+        }
         return Ok(());
     }
     let mut budget = 6;
-    for item in videos {
+    let mut failed = None;
+    for item in videos.iter_mut() {
         if item.deferred {
             continue;
         }
@@ -401,7 +413,8 @@ async fn enrich(videos: &mut [Video], client: &reqwest::Client, options: &Reques
             variants.push(v);
         }
         if variants.is_empty() {
-            return Err(failure.unwrap_or_else(|| "No downloadable video found.".into()));
+            failed = Some(failure.unwrap_or_else(|| "No downloadable video found.".into()));
+            continue;
         }
         item.variants = variants;
         let choice = &item.variants[item.preferred(quality)];
@@ -410,10 +423,20 @@ async fn enrich(videos: &mut [Video], client: &reqwest::Client, options: &Reques
             if let Some(url) = web_url(&choice.url) {
                 match manifest(client, &url, options).await {
                     Ok(child) => item.info.duration = child.info.duration,
-                    Err(error) if error == hls::LIVE_STREAM || error.contains("Protected") => return Err(error),
+                    Err(error) if error == hls::LIVE_STREAM || error.contains("Protected") => {
+                        failed = Some(error);
+                        item.variants.clear();
+                    }
                     Err(_) => {}
                 }
             }
+        }
+    }
+    // A page can include an unavailable trailer beside a valid episode.
+    videos.retain(|item| item.deferred || !item.variants.is_empty());
+    if videos.is_empty() {
+        if let Some(reason) = failed {
+            return Err(reason);
         }
     }
     Ok(())
@@ -477,6 +500,7 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
     let data = read_limited(resp, MAX_INFO).await?;
     let text = String::from_utf8_lossy(&data);
     let text = text.trim_start_matches('\u{feff}').trim_start();
+    let mut page_info = None;
     let mut videos = if dash::looks_like_mpd(text) {
         vec![dash_video(text, &base)?]
     } else if (text.starts_with("#EXTM3U") || ext == "m3u") && !text.contains("#EXT-X-") {
@@ -484,7 +508,8 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
     } else if text.starts_with("#EXTM3U") {
         vec![hls_video(text, &base)?]
     } else if html || text.starts_with('<') {
-        let videos = html::parse(text, &base);
+        let (videos, page) = html::parse(text, &base);
+        page_info = Some(page);
         if videos.is_empty() {
             if extractor_ready {
                 return extractor::inspect(&url, prefs, flat).await;
@@ -498,6 +523,9 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         return Ok(vec![]);
     };
     enrich(&mut videos, &client, options, prefs.quality).await?;
+    if let Some(page) = page_info {
+        html::apply_page(&mut videos, &page, &base);
+    }
     for v in &mut videos {
         if v.info.page == base.as_str() {
             v.info.page = url.to_string();
@@ -520,7 +548,7 @@ mod tests {
     #[test]
     fn plain_pages_keep_quality_choices_grouped_and_scripts_inert() {
         let url = Url::parse("https://media.example.org/clip").unwrap();
-        let videos = html::parse(
+        let (mut videos, page) = html::parse(
             r#"
             <script>let decoy='<video src="bad.mp4">';</script>
             <!-- <video src="bad.mp4"> -->
@@ -530,6 +558,7 @@ mod tests {
             <a href="file:///D:/secret.mp4">Local</a>"#,
             &url,
         );
+        html::apply_page(&mut videos, &page, &url);
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0].info.channel, "Studio");
         assert_eq!(videos[0].info.title, "First & second");
@@ -537,7 +566,7 @@ mod tests {
         assert_eq!(videos[0].variants.len(), 2);
         assert!(videos[0].variants[0].url.ends_with("?one=1&two=2"));
         assert_eq!(videos[0].preferred(Quality::Hd), 1);
-        let list = html::parse(
+        let (list, _) = html::parse(
             r#"<script type="application/ld+json">{"@type":"ItemList","itemListElement":[
         {"item":{"@type":"VideoObject","contentUrl":"/one.mp4","name":"First","duration":"PT1M2S","author":{"name":"Pat"}}},
         {"@type":"VideoObject","url":"/second","name":"Second"}]}</script>"#,
@@ -568,6 +597,8 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].info.title, "A track");
         assert!(items[0].variants[0].audio_only);
+        let nested = m3u("#EXTM3U\nshow.m3u8\nshow.mpd\nshow.mp4", &url);
+        assert!(nested[0].deferred && nested[1].deferred && !nested[2].deferred);
         let protected = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"secret\"\n#EXTINF:5,\nclip.ts\n#EXT-X-ENDLIST";
         assert!(hls_video(protected, &url).is_err());
         let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n";
@@ -580,13 +611,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let mut b = [0; 4096];
                 let n = s.read(&mut b).await.unwrap();
                 let req = String::from_utf8_lossy(&b[..n]);
                 let (mime,body)=match req.split_whitespace().nth(1).unwrap(){
-                    "/watch"=>("text/html","<title>Demo</title><video src='master.m3u8'></video>"),
+                    "/watch"=>("text/html","<title>Demo</title><video src='live.m3u8'></video><video src='master.m3u8'></video>"),
+                    "/live.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n"),
                     "/master.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"audio\"\nsmall.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1920x1080,AUDIO=\"audio\"\nlarge.m3u8\n"),
                     "/large.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n#EXT-X-ENDLIST\n"),
                     "/direct"=>("video/mp4","mp4"),
@@ -602,6 +634,7 @@ mod tests {
         });
         let videos =
             inspect(&format!("{base}/watch"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
+        assert_eq!(videos.len(), 1, "skip the unavailable live stream and keep the episode");
         let v = &videos[0];
         assert_eq!(v.info.title, "Demo");
         assert_eq!(v.info.duration, 5);

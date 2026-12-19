@@ -194,6 +194,11 @@ impl Inspector {
                     let row = &mut self.rows[i];
                     match result {
                         Ok(mut v) => {
+                            if !row.video.info.title.is_empty()
+                                && video::web_url(&v.info.page).is_some_and(|u| Video::for_page(&u).info.title == v.info.title)
+                            {
+                                v.info.title.clone_from(&row.video.info.title);
+                            }
                             if v.info.channel.is_empty() {
                                 v.info.channel.clone_from(&row.video.info.channel);
                             }

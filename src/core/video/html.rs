@@ -104,7 +104,7 @@ fn json_ld(data: &Value, base: &Url, videos: &mut Vec<Video>, depth: u8) {
     }
 }
 
-pub(super) fn parse(text: &str, base: &Url) -> Vec<Video> {
+pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
     let mut page = Media { page: base.to_string(), ..Default::default() };
     let mut videos = Vec::new();
     let mut active = None;
@@ -227,8 +227,13 @@ pub(super) fn parse(text: &str, base: &Url) -> Vec<Video> {
     });
     videos.truncate(MAX_ENTRIES);
     page.normalize();
+    (videos, page)
+}
+
+/// Apply page-wide defaults only after unavailable streams have been removed.
+pub(super) fn apply_page(videos: &mut [Video], page: &Media, base: &Url) {
     let single = videos.len() == 1;
-    for v in &mut videos {
+    for v in videos {
         if v.info.title.is_empty() {
             v.info.title = if single && !page.title.is_empty() {
                 page.title.clone()
@@ -247,5 +252,4 @@ pub(super) fn parse(text: &str, base: &Url) -> Vec<Video> {
         }
         v.info.normalize();
     }
-    videos
 }
