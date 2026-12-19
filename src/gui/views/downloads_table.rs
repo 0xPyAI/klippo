@@ -556,6 +556,12 @@ mod tests {
         file.kind = DownloadKind::Hls;
         file.referer = None;
         assert_eq!(media_list::source(&file), "HLS  ·  cdn.example.org");
+        file.audio_url = Some("https://cdn.example.org/audio.m4a".into());
+        assert_eq!(media_list::source(&file), "Stream  ·  cdn.example.org");
+        file.url = "https://cdn.example.org/stream.m3u8?token=secret".into();
+        assert_eq!(media_list::source(&file), "HLS  ·  cdn.example.org");
+        file.url = "https://cdn.example.org/stream.mpd?token=secret#height=1080".into();
+        assert_eq!(media_list::source(&file), "DASH  ·  cdn.example.org");
         file.kind = DownloadKind::Torrent;
         file.url = "magnet:?xt=urn:btih:example".into();
         assert_eq!(media_list::source(&file), "BitTorrent");

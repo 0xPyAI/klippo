@@ -192,10 +192,10 @@ pub(super) fn source(item: &DownloadItem) -> String {
             let path = item.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
             Some(if path.ends_with(".mpd") || item.url.contains("#height=") {
                 "DASH"
-            } else if path.ends_with(".m3u8") || path.ends_with(".m3u") || item.master_url.is_some() {
-                "HLS"
-            } else {
+            } else if item.audio_url.is_some() && item.master_url.is_none() && !path.ends_with(".m3u8") && !path.ends_with(".m3u") {
                 "Stream"
+            } else {
+                "HLS"
             })
         }
         DownloadKind::Torrent => Some("BitTorrent"),
