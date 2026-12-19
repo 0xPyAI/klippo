@@ -37,6 +37,9 @@ pub struct PostBody {
 /// Everything needed to build a request: client options plus per-download headers.
 #[derive(Debug, Clone)]
 pub struct RequestOptions {
+    /// Browser and login credentials belong to the original site, even if
+    /// a media playlist or the HTTP probe later selects a different server.
+    pub credential_origin: Option<url::Origin>,
     /// In-memory progress for a private transfer. Never sent in an HTTP request.
     pub private_session: Option<super::resume::PrivateSession>,
     pub user_agent: String,
@@ -52,6 +55,7 @@ pub struct RequestOptions {
 impl Default for RequestOptions {
     fn default() -> Self {
         Self {
+            credential_origin: None,
             private_session: None,
             user_agent: DEFAULT_USER_AGENT.to_string(),
             headers: HeaderMap::new(),
@@ -65,8 +69,28 @@ impl Default for RequestOptions {
 }
 
 impl RequestOptions {
+    pub(crate) fn scope_credentials(&mut self, address: &str) {
+        if self.credential_origin.is_none() && (!self.headers.is_empty() || self.basic_auth.is_some() || self.post.is_some()) {
+            self.credential_origin = url::Url::parse(address).ok().map(|u| u.origin());
+        }
+    }
+
+    fn same_site(&self, address: &str) -> bool {
+        self.credential_origin.as_ref().is_none_or(|origin| url::Url::parse(address).is_ok_and(|url| &url.origin() == origin))
+    }
+
     pub fn build_client(&self) -> reqwest::Result<Client> {
-        self.client_with_redirects(reqwest::redirect::Policy::limited(15))
+        let form = self.post.is_some();
+        self.client_with_redirects(reqwest::redirect::Policy::custom(move |attempt| {
+            if let Some(previous) = attempt.previous().last() {
+                let insecure = previous.scheme() == "https" && attempt.url().scheme() != "https";
+                let repeat_form = form && matches!(attempt.status().as_u16(), 307 | 308) && previous.origin() != attempt.url().origin();
+                if insecure || repeat_form {
+                    return attempt.stop();
+                }
+            }
+            reqwest::redirect::Policy::limited(15).redirect(attempt)
+        }))
     }
 
     /// Keep the configured proxy and timeouts for requests with a stricter redirect policy.
@@ -76,6 +100,7 @@ impl RequestOptions {
         let mut builder = Client::builder()
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout)
+            .referer(false)
             .redirect(policy);
 
         if let Some(ref proxy) = self.proxy {
@@ -107,21 +132,28 @@ impl RequestOptions {
 
     /// GET request with the agent, identity encoding, custom headers and credentials.
     pub fn get(&self, client: &Client, url: &str) -> RequestBuilder {
-        self.finish(client.get(url))
+        self.finish(client.get(url), self.same_site(url))
     }
 
     /// The request for the file itself: a GET, or the form's POST again for a
     /// download that a form started.
     pub fn download(&self, client: &Client, url: &str) -> RequestBuilder {
         match self.post {
-            Some(ref post) => self.finish(client.post(url)).header(CONTENT_TYPE, &post.content_type).body(post.data.clone()),
-            None => self.get(client, url),
+            Some(ref post) if self.same_site(url) => self.finish(client.post(url), true).header(CONTENT_TYPE, &post.content_type).body(post.data.clone()),
+            _ => self.get(client, url),
         }
     }
 
-    fn finish(&self, req: RequestBuilder) -> RequestBuilder {
+    fn finish(&self, req: RequestBuilder, same_site: bool) -> RequestBuilder {
         // Identity encoding keeps byte offsets valid for range requests.
         let mut req = req.header(USER_AGENT, &self.user_agent).header(ACCEPT_ENCODING, "identity");
+        if !same_site {
+            // Only the public page origin may be needed for a separate CDN.
+            if let Some(page) = self.headers.get(reqwest::header::REFERER).and_then(|h| h.to_str().ok()).and_then(super::video::web_url) {
+                req = req.header(reqwest::header::REFERER, format!("{}/", page.origin().ascii_serialization()));
+            }
+            return req;
+        }
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
@@ -452,6 +484,29 @@ mod tests {
         let later = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc2822();
         let wait = with(&later).unwrap();
         assert!(wait > Duration::from_secs(80) && wait <= Duration::from_secs(90), "{:?}", wait);
+    }
+
+    #[test]
+    fn media_requests_keep_credentials_and_form_fields_on_the_original_origin() {
+        use reqwest::header::{AUTHORIZATION, COOKIE, REFERER};
+        let mut options = RequestOptions {
+            post: Some(PostBody { data: b"private=1".to_vec(), content_type: "text/plain".into() }),
+            basic_auth: Some(("login".into(), "password".into())),
+            ..Default::default()
+        };
+        options.headers.insert(COOKIE, HeaderValue::from_static("a=b"));
+        options.headers.insert(REFERER, HeaderValue::from_static("https://example.org/page?token=secret"));
+        options.scope_credentials("https://site.example/master.m3u8");
+        let client = options.build_client().unwrap();
+        let wanted = options.download(&client, "https://site.example:443/clip").build().unwrap();
+        assert!(wanted.headers().contains_key(COOKIE) && wanted.headers().contains_key(AUTHORIZATION));
+        assert!(wanted.body().is_some());
+        for link in ["https://cdn.example/sound", "https://site.example:444/next", "http://site.example/clip"] {
+            let other = options.download(&client, link).build().unwrap();
+            assert!(!other.headers().contains_key(COOKIE) && !other.headers().contains_key(AUTHORIZATION));
+            assert_eq!(other.headers()[REFERER], "https://example.org/");
+            assert!(other.body().is_none());
+        }
     }
 
     #[test]

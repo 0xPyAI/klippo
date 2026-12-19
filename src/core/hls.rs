@@ -214,7 +214,8 @@ impl HLSGrabber {
         super::parts::parts_dir(output_path, ".hls_parts")
     }
 
-    pub fn set_request_options(&mut self, options: RequestOptions) {
+    pub fn set_request_options(&mut self, mut options: RequestOptions) {
+        options.scope_credentials(&self.m3u8_url);
         self.request = options;
     }
 

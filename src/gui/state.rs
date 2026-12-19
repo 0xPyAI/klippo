@@ -2489,6 +2489,7 @@ impl KlippoApp {
             Some(i) => post_body(i.post_data.as_deref(), i.post_type.as_deref()),
             None => post_body(self.add.post_data.as_deref(), self.add.post_type.as_deref()),
         };
+        options.scope_credentials(url);
         options
     }
 

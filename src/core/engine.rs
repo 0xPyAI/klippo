@@ -290,6 +290,7 @@ impl DownloadEngine {
     /// Probe remote HTTP server for size, range support, validators and file name.
     pub async fn probe_server(&mut self) -> Result<(), BoxError> {
         *self.status.write().await = EngineStatus::Connecting;
+        self.request.scope_credentials(&self.url);
 
         let client = self.request.build_client()?;
         let mut cancel_rx = self.cancel_rx.clone();
