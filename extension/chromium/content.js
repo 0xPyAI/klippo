@@ -459,6 +459,7 @@
       type: "download-media",
       key: item.key,
       url: item.fromElement ? item.url : undefined,
+      poster: target?.poster || "",
       frameUrl: location.href,
     });
     if (resp && resp.ok) showStatus("Sent to Klippo", "ok", 2500);

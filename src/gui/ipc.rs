@@ -27,6 +27,8 @@ pub struct BrowserInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct IpcMessage {
+    #[serde(skip_serializing_if = "crate::core::video::Media::is_empty")]
+    pub media: crate::core::video::Media,
     pub private: bool,
     /// Download address; empty means "show the window".
     pub url: String,

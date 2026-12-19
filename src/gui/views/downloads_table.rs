@@ -20,6 +20,9 @@ fn matches_download(d: &DownloadItem, category: CategoryFilter, status: Option<D
         && (query.is_empty()
             || d.filename.to_lowercase().contains(query)
             || d.description.to_lowercase().contains(query)
+            || d.media.channel.to_lowercase().contains(query)
+            || d.media.title.to_lowercase().contains(query)
+            || d.media.quality_text().to_lowercase().contains(query)
             || d.url.to_lowercase().contains(query)
             || d.referer.as_deref().is_some_and(|site| site.to_lowercase().contains(query)))
 }

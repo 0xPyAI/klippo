@@ -827,6 +827,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                 }
                 OptionsSub::Streams => {
                     page_header(ui, PageIcon::Video, "Video streams");
+                    crate::gui::video::settings(ui, &mut s.video);
                     let muted = crate::gui::theme::current(ui.ctx()).text_secondary;
                     ui.checkbox(&mut s.ts_to_mp4, "Save TS video streams as MP4 (H.264 and AAC)")
                         .on_hover_text("HLS streams in MPEG-TS become MP4 files without encoding again. Other codecs stay .ts.");

@@ -156,7 +156,7 @@ fn write_all_at(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
 
 /// Sparse files and free space on Windows.
 #[cfg(windows)]
-mod sparse {
+pub(crate) mod sparse {
     use std::fs::File;
     use std::io;
     use std::mem::size_of;

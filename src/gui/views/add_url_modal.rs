@@ -153,7 +153,8 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                         (None, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
                         _ => None,
                     };
-                    let size = size.unwrap_or_else(|| "Size unknown".to_owned());
+                    let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{}", format_bytes(n))))
+                        .unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
                         DownloadKind::Hls => "HLS stream".to_string(),
                         DownloadKind::Torrent => "BitTorrent".to_string(),
@@ -165,7 +166,8 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                         (DownloadKind::Http, ProbeState::Done(_)) => "  ·  Cannot resume",
                         _ => "",
                     };
-                    note(ui, &format!("{kind}  ·  {size}{resume}"));
+                    let details = [kind, app.add.media.quality_text(), app.add.media.duration_text(), format!("{size}{resume}")];
+                    note(ui, &details.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  "));
                 });
             });
             ui.separator();
@@ -237,6 +239,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 .labelled_by(description.id);
             });
             privacy_choice(app, ui);
+            crate::gui::video::storage_hint(app, ui);
             tracks_rows(app, ui, label_w);
             torrent_rows(app, ui, label_w);
 

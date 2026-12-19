@@ -106,6 +106,7 @@ function loadConfig(force) {
       const r = await sendToHost({ action: "config" });
       if (!r || r.status !== "ok") return;
       hostConfig.keys = r.keys || null;
+      hostConfig.quality = r.video_quality || "Best";
       hostConfig.panel = r.panel || null;
       hostConfig.captureFetched = r.capture_fetched === true;
       // An older Klippo sends no "magnet": magnet links then stay with the browser.
@@ -1087,11 +1088,26 @@ function describe(item, tabId) {
   };
 }
 
+// Preserve the order of distinct videos. The user's preference only orders
+// representations of the same video, and every quality stays selectable.
+function preferredFirst(items, preference = hostConfig.quality) {
+  if (items.length < 2 || !preference || preference === "Best") return items;
+  const cap = { UltraHd: 2160, FullHd: 1080, Hd: 720 }[preference] || Infinity;
+  function score(item) {
+    if (item.disabled) return -1;
+    if (item.audioOnly) return preference === "Audio" ? 1e8 : 0;
+    const height = parseInt(item.quality || item.qualityHint || "", 10) || 0;
+    if (!height) return 1;
+    return height <= cap ? 1e6 + height : 1e5 - height;
+  }
+  return [...items].sort((a,b) => score(b) - score(a));
+}
+
 function visibleItems(tabId) {
   // The newest video first; the qualities of one video best first.
   let first = [];
   // klippo:youtube-start
-  first = youtubeItems(tabId); // YouTube qualities come before the other videos
+  first = preferredFirst(youtubeItems(tabId)); // YouTube qualities come before the other videos
   // klippo:youtube-end
   const groups = new Map();
   // Files that are parts of an HLS stream are offered through the stream.
@@ -1108,7 +1124,7 @@ function visibleItems(tabId) {
       const audio = g.filter((m) => m.audioOnly).sort((a, b) => (b.audioRank || 0) - (a.audioRank || 0));
       const videos = g.filter((m) => !m.audioOnly).sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
       // A video's audio renditions differ only in bitrate: offer the best one.
-      return videos.concat(videos.length ? audio.slice(0, 1) : audio);
+      return preferredFirst(videos.concat(videos.length ? audio.slice(0, 1) : audio));
     })
     .map((m) => describe(m, tabId));
   return first.concat(found);
@@ -1459,6 +1475,7 @@ function youtubeItems(tabId) {
   const url = `https://www.youtube.com/watch?v=${info.videoId}`;
   const items = pickVideos(info.formats).map((v) => ({
     key: `yt:${info.videoId}:${v.itag}`,
+    quality: v.height,
     kind: "youtube",
     url,
     text: [v.quality || `${v.height}p`, isWebm(v) ? "WebM" : "MP4", videoCodecLabel(v), formatBytes(streamSize(v, info.lengthSeconds) + streamSize(audioFor(info.formats, v), info.lengthSeconds))]
@@ -1471,6 +1488,7 @@ function youtubeItems(tabId) {
   }));
   items.push({
     key: `yt:${info.videoId}:audio`,
+    audioOnly: true,
     kind: "youtube",
     url,
     text: ["Audio only", "M4A", formatBytes(streamSize(audio, info.lengthSeconds))].filter(Boolean).join(" · "),
@@ -1551,6 +1569,7 @@ async function downloadYoutube(tabId, key) {
       user_agent: navigator.userAgent,
       filename: `${name}.${!video ? "m4a" : isWebm(video) ? "webm" : "mp4"}`,
       media_type: "youtube",
+      media: { page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "", height: video?.height || 0, audio_only: !video },
       youtube: spec,
     });
   } catch (e) {
@@ -1621,7 +1640,7 @@ function mediaFileName(item, title) {
 const recentSends = new Map();
 const REPEAT_MS = 4000;
 
-async function downloadMedia(tabId, key, frameUrl) {
+async function downloadMedia(tabId, key, frameUrl, poster) {
   const id = `${tabId}|${key}`;
   if (Date.now() - (recentSends.get(id) || 0) < REPEAT_MS) return { ok: true };
   recentSends.set(id, Date.now());
@@ -1649,6 +1668,15 @@ async function downloadMedia(tabId, key, frameUrl) {
       cookies: await cookieHeader(item.url, privateTab),
       user_agent: navigator.userAgent,
       filename,
+      media: {
+        page: tab?.url || frameUrl || item.referer || "",
+        title: tab?.title || filename,
+        poster: /^https?:/i.test(poster || "") ? poster : "",
+        height: parseInt(item.quality || item.qualityHint || "", 10) || 0,
+        duration: Math.max(0, Math.round(item.duration || 0)),
+        estimate: Math.round(item.size || ((item.bandwidth || 0) * (item.duration || 0)) / 8) || null,
+        audio_only: !!item.audioOnly || isAudioFile(item),
+      },
       file_size: item.size || null,
       mime: item.mime || "",
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
@@ -1731,7 +1759,7 @@ async function handleMessage(msg, sender) {
         await addElementMedia(tabId, { url: msg.url, pageUrl: msg.frameUrl });
         return downloadMedia(tabId, mediaKey(msg.url), msg.frameUrl);
       }
-      return downloadMedia(tabId, msg.key, msg.frameUrl);
+      return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster);
     case "status": {
       let host;
       try {

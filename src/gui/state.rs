@@ -323,6 +323,8 @@ impl SegmentSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadItem {
+    #[serde(default, skip_serializing_if = "crate::core::video::Media::is_empty")]
+    pub media: crate::core::video::Media,
     #[serde(skip)]
     pub private: bool,
     pub id: u64,
@@ -671,6 +673,7 @@ impl PanelSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub video: crate::core::video::Preferences,
     pub default_dir: PathBuf,
     pub category_dirs: HashMap<Category, PathBuf>,
     pub max_connections: usize,
@@ -913,6 +916,7 @@ impl Default for AppSettings {
         let temp_dir = app_data_dir().join("Temp");
 
         Self {
+            video: Default::default(),
             default_dir,
             category_dirs,
             max_connections: 8,
@@ -1455,6 +1459,8 @@ pub enum AddStep {
 /// State of the "Enter new address to download" / "Download File Info" dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
+    pub media: crate::core::video::Media,
+    pub space: super::video::SpaceCheck,
     pub private: bool,
     pub open: bool,
     pub step: AddStep,
@@ -1703,6 +1709,9 @@ impl HashAlgo {
 /// What a new download needs, from any source (dialog, batch, browser).
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {
+    pub media: crate::core::video::Media,
+    /// An explicit folder wins over automatic video subfolders.
+    pub explicit_dir: bool,
     pub private: bool,
     pub url: String,
     pub filename: String,
@@ -1747,15 +1756,7 @@ pub enum StartMode {
 pub fn is_hls_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
-    path.ends_with(".m3u8") || path.ends_with(".m3u")
-}
-
-/// The download in `list` with the address `url` (the "Duplicate download
-/// link"). `started` is the download that "Download File Info" started while it
-/// shows: it is not a duplicate of itself.
-fn duplicate_in<'a>(list: &'a [DownloadItem], url: &str, started: Option<u64>) -> Option<&'a DownloadItem> {
-    let url = url.trim();
-    list.iter().find(|d| d.url == url && Some(d.id) != started)
+    path.ends_with(".m3u8") || path.ends_with(".m3u") || path.ends_with(".mpd")
 }
 
 /// Whether a download that just finished is the one "Download File Info" started
@@ -2204,6 +2205,10 @@ impl KlippoApp {
         self.add.cookies = msg.cookies.clone();
         self.add.user_agent = msg.user_agent.clone();
         self.on_add_url_changed();
+        self.add.media = msg.media.clone();
+        if let Some(yt) = &msg.youtube {
+            self.add.media.read_youtube(yt);
+        }
         if let Some(ref f) = msg.filename {
             let clean = http::sanitize_filename(f);
             if !clean.is_empty() {
@@ -2245,6 +2250,7 @@ impl KlippoApp {
             }
             self.add.audio_url = Some(audio.clone());
         }
+        self.update_add_dir_for_category();
         if let Some(ref d) = msg.dir {
             self.add.dir = PathBuf::from(d);
             self.add.dir_edited = true;
@@ -2263,6 +2269,7 @@ impl KlippoApp {
     }
 
     pub fn on_add_url_changed(&mut self) {
+        self.add.media = Default::default();
         let url = self.add.url.trim().to_string();
         if !self.add.filename_edited {
             self.add.filename = http::filename_from_url(&url).unwrap_or_else(|| "download".to_string());
@@ -2302,12 +2309,12 @@ impl KlippoApp {
 
     pub fn update_add_dir_for_category(&mut self) {
         if !self.add.dir_edited {
-            self.add.dir = self.settings.category_dir(self.add.category);
+            self.add.dir = self.settings.media_directory(self.add.category, self.add.kind, &self.add.url, &self.add.media);
         }
     }
 
     pub fn add_dialog_duplicate(&self) -> Option<&DownloadItem> {
-        duplicate_in(&self.downloads, &self.add.url, self.add.started_id).filter(|d| d.private == self.add.private)
+        self.media_duplicate(&self.add.url, &self.add.media, self.add.private, self.add.started_id)
     }
 
     /// The proxy from Options > Proxy / Socks for `url`.
@@ -2473,6 +2480,8 @@ impl KlippoApp {
         }
         let mut new = NewDownload {
             private: self.add.private,
+            media: self.add.media.clone(),
+            explicit_dir: true,
             url: self.add.url.trim().to_string(),
             filename,
             // Let the server name the file if neither the user nor a probe did.
@@ -2522,11 +2531,11 @@ impl KlippoApp {
             return;
         }
         let new = self.new_download_from_dialog();
-        if !self.add.private && (self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited)) {
+        if !self.add.private && self.add.dir_edited && (self.add.remember_path || self.settings.remember_last_path) {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
-        if let Some(existing) = self.downloads.iter().find(|d| d.private == new.private && d.url == new.url).map(|d| d.id) {
+        if let Some(existing) = self.media_duplicate(&new.url, &new.media, new.private, None).map(|d| d.id) {
             let action = self.add.dup_action;
             if self.add.dup_remember {
                 self.settings.duplicate_action = action;
@@ -2564,7 +2573,7 @@ impl KlippoApp {
 
     /// The user answered "Download File Info" for a download that already runs.
     fn finish_early_add(&mut self, id: u64, mode: StartMode) {
-        if !self.add.private && (self.add.remember_path || (self.settings.remember_last_path && self.add.dir_edited)) {
+        if !self.add.private && self.add.dir_edited && (self.add.remember_path || self.settings.remember_last_path) {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
@@ -2602,7 +2611,13 @@ impl KlippoApp {
     }
 
     /// Adds a download to the list and starts or queues it.
-    pub fn add_item(&mut self, new: NewDownload, mode: StartMode) -> u64 {
+    pub fn add_item(&mut self, mut new: NewDownload, mode: StartMode) -> u64 {
+        if let Some(yt) = &new.youtube {
+            new.media.read_youtube(yt);
+        }
+        if !new.explicit_dir && new.dir == self.settings.category_dir(new.category) {
+            new.dir = self.settings.media_directory(new.category, new.kind, &new.url, &new.media);
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -2613,10 +2628,11 @@ impl KlippoApp {
         let speed_limit_kbps = if new.kind == DownloadKind::Http { self.settings.remembered_limit(&new.url).unwrap_or(0) } else { 0 };
 
         let item = DownloadItem {
+            media: new.media,
             private: new.private,
             id,
             url: new.url,
-            category: if new.kind == DownloadKind::Hls { Category::Video } else { new.category },
+            category: if new.kind == DownloadKind::Hls && new.category != Category::Music { Category::Video } else { new.category },
             filename,
             save_path,
             total_size: new.total_size,
@@ -2700,6 +2716,7 @@ impl KlippoApp {
         let in_place = path.parent().is_some_and(|p| p.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\')));
         let new = NewDownload {
             private: msg.private,
+            explicit_dir: msg.dir.is_some(),
             url: msg.url.clone(),
             filename: name,
             dir,
@@ -2769,6 +2786,8 @@ impl KlippoApp {
         });
         let new = NewDownload {
             private: msg.private,
+            media: msg.media.clone(),
+            explicit_dir: msg.dir.is_some(),
             total_size: youtube.as_ref().and_then(YoutubeSpec::total_size),
             resumable: youtube.is_some(),
             youtube,
@@ -2796,7 +2815,8 @@ impl KlippoApp {
         } else {
             StartMode::Now
         };
-        if let Some(existing) = self.downloads.iter().find(|d| d.private == new.private && d.url == new.url).map(|d| d.id) {
+        // An approximate match must never silently replace a different address.
+        if let Some(existing) = self.media_duplicate(&new.url, &new.media, new.private, None).filter(|d| d.url == new.url).map(|d| d.id) {
             if self.handle_duplicate(existing, self.settings.duplicate_action, mode, &new) {
                 return;
             }
@@ -3909,6 +3929,9 @@ mod tests {
 
     #[test]
     fn the_dialogs_own_download_is_no_duplicate() {
+        fn duplicate_in<'a>(list: &'a [DownloadItem], url: &str, started: Option<u64>) -> Option<&'a DownloadItem> {
+            crate::gui::video::duplicate_in(list, url, &Default::default(), false, started)
+        }
         let item = |id: u64, url: &str| -> DownloadItem {
             serde_json::from_value(serde_json::json!({
                 "id": id, "url": url, "filename": "f", "save_path": "p", "category": "General", "total_size": null,

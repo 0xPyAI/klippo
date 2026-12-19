@@ -32,6 +32,7 @@ fn host_names() -> impl Iterator<Item = &'static str> {
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct ExtensionRequest {
+    pub media: crate::core::video::Media,
     pub browser_info: Option<crate::gui::ipc::BrowserInfo>,
     pub private: bool,
     pub action: Option<String>,
@@ -87,11 +88,13 @@ pub struct ExtensionResponse {
     /// Whether the extension sends clicked magnet links to Klippo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnet: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_quality: Option<crate::core::video::Quality>,
 }
 
 impl ExtensionResponse {
     fn new(status: &str, message: impl Into<String>) -> Self {
-        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None }
+        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None, video_quality: None }
     }
 }
 
@@ -154,6 +157,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             panel: Some(settings.panel.to_json()),
             capture_fetched: Some(settings.capture_fetched_files),
             magnet: Some(settings.torrent_capture_magnets),
+            video_quality: Some(settings.video.quality),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -189,7 +193,10 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             if !req.force && !captured {
                 return ExtensionResponse::new("ignored", "file type or site is not captured");
             }
+            let mut media = req.media;
+            media.normalize();
             let msg = IpcMessage {
+                media,
                 url,
                 filename: req.suggested_filename.filter(|f| !f.trim().is_empty()),
                 referer: req.referer.filter(|r| !r.is_empty()),

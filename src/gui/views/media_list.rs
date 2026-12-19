@@ -187,6 +187,9 @@ pub(super) fn source(item: &DownloadItem) -> String {
     if item.private {
         format = format!("Private  ·  {format}");
     }
+    for text in [item.media.quality_text(), item.media.duration_text()] {
+        if !text.is_empty() { format.push_str(&format!("  ·  {text}")); }
+    }
     match site {
         Some(host) => format!("{format}  ·  {host}"),
         None => format,

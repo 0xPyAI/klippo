@@ -32,6 +32,16 @@ test("a missing private cookie store never falls back to the normal store", asyn
   assert.equal(await bg.context.cookieHeader("https://example.org", true), "");
 });
 
+test("preferred quality orders one video without hiding alternatives", () => {
+  const { bg } = withHost();
+  const variants = [{ quality: "2160p" }, { quality: "1080p" }, { quality: "720p" }, { audioOnly: true }];
+  const preferred = bg.context.preferredFirst(variants, "FullHd");
+  assert.equal(preferred[0].quality, "1080p");
+  assert.equal(preferred.length, 4);
+  assert.equal(bg.context.preferredFirst(variants, "Audio")[0].audioOnly, true);
+  assert.equal(variants[0].quality, "2160p");
+});
+
 /** A background whose native host records each message and answers "ok". */
 function withHost(api = {}) {
   const sentToHost = [];
@@ -57,6 +67,8 @@ test("a video of a private window goes to Klippo with the private window's cooki
   const download = sentToHost.find((msg) => msg.action === "download");
   assert.equal(download.cookies, "who=private");
   assert.equal(download.private, true);
+  assert.equal(download.media.title, "Private video");
+  assert.equal(download.media.estimate, 5e6);
 });
 
 test("a video of a normal window goes with the normal cookies", async () => {

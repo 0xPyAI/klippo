@@ -19,6 +19,7 @@ pub mod torrents;
 pub mod speed_rules;
 pub mod sync;
 pub mod update;
+pub mod video;
 pub mod views;
 
 use std::time::Duration;

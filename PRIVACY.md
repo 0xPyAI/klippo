@@ -9,7 +9,8 @@ Firefox Add-ons, and the unpacked folders in `extension/`).
 To hand a download or a video from the browser to Klippo, the extension reads:
 
 - the address of the download, link or video, and the address and title of
-  the page it is on (the referrer);
+  the page it is on (the referrer). Video downloads can include the channel,
+  duration, quality, estimated size and poster address;
 - the cookies of the site that serves the file, the browser's user agent and
   its proxy setting, so that Klippo can fetch the file like the browser;
 - the fields of a form when sending that form starts a download (the form's
