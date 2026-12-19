@@ -1771,10 +1771,10 @@ fn early_download_waits(dialog_open: bool, started: Option<u64>, finished: u64) 
 pub fn hls_filename(name: &str) -> String {
     let lower = name.to_lowercase();
     // The download keeps the name; it becomes .mp4, .m4a or .ts to match the stream.
-    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") {
+    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") || lower.ends_with(".webm") {
         return name.to_string();
     }
-    let stem = [".m3u8", ".m3u"]
+    let stem = [".m3u8", ".m3u", ".mpd"]
         .iter()
         .find_map(|ext| lower.ends_with(ext).then(|| &name[..name.len() - ext.len()]))
         .unwrap_or(name);
@@ -1804,6 +1804,7 @@ pub struct KlippoApp {
 
     // Dialogs
     pub add: AddDialog,
+    pub inspector: Option<super::video::inspector::Inspector>,
     pub pending_adds: VecDeque<IpcMessage>,
     pub grabber: GrabberDialog,
     pub site_grabber: crate::gui::views::site_grabber_modal::SiteGrabberDialog,
@@ -1968,6 +1969,7 @@ impl KlippoApp {
             sort: None,
 
             add: AddDialog::default(),
+            inspector: None,
             pending_adds: VecDeque::new(),
             grabber: GrabberDialog::default(),
             site_grabber: Default::default(),
@@ -2199,6 +2201,15 @@ impl KlippoApp {
     }
 
     pub fn open_add_dialog_with(&mut self, msg: &IpcMessage) {
+        self.prepare_add_dialog(msg);
+        self.start_add_early();
+    }
+
+    pub(crate) fn open_inspected_video(&mut self, msg: &IpcMessage) {
+        self.prepare_add_dialog(msg);
+    }
+
+    fn prepare_add_dialog(&mut self, msg: &IpcMessage) {
         self.reset_add_dialog();
         self.add.url = msg.url.trim().to_string();
         self.add.referer = msg.referer.clone();
@@ -2250,6 +2261,9 @@ impl KlippoApp {
             }
             self.add.audio_url = Some(audio.clone());
         }
+        if self.add.media.audio_only {
+            self.add.category = Category::Music;
+        }
         self.update_add_dir_for_category();
         if let Some(ref d) = msg.dir {
             self.add.dir = PathBuf::from(d);
@@ -2265,7 +2279,6 @@ impl KlippoApp {
         self.add.step = AddStep::Info;
         self.add.to_front = true;
         self.add.open = true;
-        self.start_add_early();
     }
 
     pub fn on_add_url_changed(&mut self) {
@@ -2399,7 +2412,7 @@ impl KlippoApp {
 
     /// Sends a probe for the dialog URL once typing has paused.
     pub fn tick_add_probe(&mut self) {
-        if !self.add.open || self.add.kind != DownloadKind::Http {
+        if !self.add.open || self.inspector.is_some() || self.add.kind != DownloadKind::Http {
             return;
         }
         let url = self.add.url.trim().to_string();
@@ -2432,7 +2445,7 @@ impl KlippoApp {
                     self.add.category = Category::from_filename(&info.filename);
                     self.update_add_dir_for_category();
                 }
-                let is_playlist = info.content_type.as_deref().is_some_and(|ct| ct.to_lowercase().contains("mpegurl"));
+                let is_playlist = info.content_type.as_deref().is_some_and(crate::core::video::discover::manifest_type);
                 if is_playlist {
                     self.add.kind = DownloadKind::Hls;
                     if !self.add.filename_edited {
@@ -2496,7 +2509,7 @@ impl KlippoApp {
             cookies: self.add.cookies.clone(),
             user_agent: self.add.user_agent.clone(),
             description: self.add.description.clone(),
-            total_size,
+            total_size: total_size.or(self.add.media.estimate),
             resumable,
             youtube: self.add.youtube.clone(),
             audio_url: self.add.audio_url.clone(),
@@ -2569,6 +2582,7 @@ impl KlippoApp {
             }
         }
         self.add.open = false;
+        self.inspector = None;
     }
 
     /// The user answered "Download File Info" for a download that already runs.
@@ -2611,7 +2625,17 @@ impl KlippoApp {
     }
 
     /// Adds a download to the list and starts or queues it.
-    pub fn add_item(&mut self, mut new: NewDownload, mode: StartMode) -> u64 {
+    pub fn add_item(&mut self, new: NewDownload, mode: StartMode) -> u64 {
+        let id = self.insert_item(new, mode);
+        self.save_downloads();
+        if mode == StartMode::Now {
+            self.start_item(id, false);
+        }
+        id
+    }
+
+    /// A playlist can insert many items before saving the encrypted list once.
+    pub(crate) fn insert_item(&mut self, mut new: NewDownload, mode: StartMode) -> u64 {
         if let Some(yt) = &new.youtube {
             new.media.read_youtube(yt);
         }
@@ -2681,11 +2705,6 @@ impl KlippoApp {
         self.downloads.push(item);
         self.select_only(id);
         self.reveal_row = Some(id);
-        self.save_downloads();
-
-        if mode == StartMode::Now {
-            self.start_item(id, false);
-        }
         id
     }
 

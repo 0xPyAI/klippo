@@ -16,6 +16,10 @@ pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
     if !app.add.open {
         return;
     }
+    if app.inspector.is_some() {
+        crate::gui::video::inspector::show(app, ctx);
+        return;
+    }
     match app.add.step {
         AddStep::Address => address_step(app, ctx),
         AddStep::Info => info_step(app, ctx),
@@ -31,6 +35,7 @@ fn url_ok(url: &str) -> bool {
 fn address_step(app: &mut KlippoApp, ctx: &Context) {
     let mut is_open = true;
     let mut ok = false;
+    let mut inspect = false;
     let mut cancel = false;
     dialog_window("Enter new address to download", ctx, 466.0)
         .id(egui::Id::new("add_url_dialog"))
@@ -100,6 +105,8 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
                     ok = primary_button(ui, valid, "Continue").clicked();
+                    let video = !app.add.auth_enabled && crate::core::video::web_url(&app.add.url).is_some();
+                    inspect = button(ui, video, "Find videos").clicked();
                     cancel = button(ui, true, "Cancel").clicked();
                 });
             });
@@ -111,7 +118,9 @@ fn address_step(app: &mut KlippoApp, ctx: &Context) {
             }
         });
     app.add.to_front = false;
-    if ok {
+    if inspect || (ok && crate::gui::video::inspector::should_inspect(app)) {
+        crate::gui::video::inspector::open(app, ctx, true);
+    } else if ok {
         app.add.step = AddStep::Info;
     } else if cancel || !is_open {
         app.close_add_dialog();

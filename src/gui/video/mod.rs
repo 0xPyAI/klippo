@@ -8,6 +8,9 @@ use crate::gui::state::{format_bytes, AppSettings, Category, DownloadItem, Downl
 use crate::gui::views::dialog_ui::{name_combo, note};
 use eframe::egui;
 
+pub mod inspector;
+mod job;
+
 impl Media {
     pub fn read_youtube(&mut self, yt: &crate::core::YoutubeSpec) {
         self.audio_only = yt.video.is_none();

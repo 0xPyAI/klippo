@@ -80,11 +80,13 @@ fn add_commands(app: &mut KlippoApp, ui: &mut Ui, small: bool, width: f32) {
     {
         app.open_add_url_dialog();
     }
-    if action_button(ui, Icon::Stream, "Grab stream", ButtonStyle::Outline, small || width < 510.)
-        .on_hover_text("Download a video from an HLS playlist (.m3u8)")
+    if action_button(ui, Icon::Stream, "Find videos", ButtonStyle::Outline, small || width < 510.)
+        .on_hover_text("Select formats or download videos from a page, HLS, DASH or playlist link")
         .clicked()
+        && !app.add.open
     {
-        app.grabber.open = true;
+        app.open_add_url_dialog();
+        crate::gui::video::inspector::open(app, ui.ctx(), false);
     }
 }
 
