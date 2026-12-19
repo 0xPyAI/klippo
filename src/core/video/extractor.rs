@@ -79,10 +79,13 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
         .map(Into::into)
         .unwrap_or_default();
     let provider = ["extractor_key", "ie_key", "extractor"].iter().map(|k| field(data, k)).find(|s| !s.is_empty());
-    // The generic extractor often reports just a basename (e.g. "index"),
-    // which is unrelated across different pages. Match its media URLs instead.
-    if let Some(provider) = provider.filter(|p| !p.eq_ignore_ascii_case("generic") && !field(data, "id").is_empty()) {
-        info.source_id = format!("{}:{}", provider.to_ascii_lowercase(), field(data, "id"));
+    // Generic players often report just a basename ("index" or "watch-1"),
+    // which is unrelated across different pages. Match their media URLs.
+    if let Some(provider) = provider.filter(|_| !field(data, "id").is_empty()) {
+        let provider = provider.to_ascii_lowercase();
+        if !matches!(provider.as_str(), "generic" | "html5" | "html5mediaembed") {
+            info.source_id = format!("{}:{}", provider, field(data, "id"));
+        }
     }
     info.normalize();
     if flat && !data["formats"].is_array() {
@@ -198,6 +201,11 @@ mod tests {
         let data = br#"{"id":"index","extractor":"generic","url":"/video.mp4","ext":"mp4"}"#;
         let videos = parse(data, &url).unwrap();
         assert!(videos[0].info.source_id.is_empty());
+        let data = br#"{"extractor":"html5","extractor_key":"HTML5MediaEmbed","id":"watch-1","formats":[
+            {"format_id":"0","ext":"mp4","protocol":"https","url":"/movie.mp4"}]}"#;
+        let videos = parse(data, &url).unwrap();
+        assert!(videos[0].info.source_id.is_empty());
+        assert_eq!(videos[0].variants[0].url, "https://video.example.org/movie.mp4");
     }
     #[test]
     fn extractor_only_resolves_selected_playlist_entries_later() {
