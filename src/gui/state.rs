@@ -373,6 +373,9 @@ pub struct DownloadItem {
     /// Automatic queue retries used after errors.
     #[serde(default)]
     pub retries_done: u32,
+    /// Preserve an approved restart if Download Later spans an app restart.
+    #[serde(default)]
+    pub restart_requested: bool,
     /// Stream session recorded by the browser for a YouTube download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<YoutubeSpec>,
@@ -2122,12 +2125,25 @@ impl KlippoApp {
     /// Applies "Overwrite" or "use the existing download" to a duplicate link.
     /// Returns true when the existing entry handled the request.
     fn handle_duplicate(&mut self, existing: u64, action: DuplicateAction, mode: StartMode, new: &NewDownload) -> bool {
+        // Different transfer engines cannot share partial files. Also keep
+        // active verification and conversion jobs in control of their target.
+        let Some(item) = self.item(existing) else { return false };
+        if item.kind != new.kind || (item.status.is_active() && !item.status.transferring()) {
+            return false;
+        }
         match action {
             DuplicateAction::Ask | DuplicateAction::Numbered => false,
             DuplicateAction::ResumeExisting => {
-                let completed = self.item(existing).is_some_and(|d| d.status == DownloadStatus::Completed);
-                if completed {
+                if item.status == DownloadStatus::Completed {
                     self.show_complete_dialog = Some(existing);
+                } else if item.status.can_start() && crate::gui::refresh::refreshable(item)
+                    && (item.url != new.url || item.youtube != new.youtube || item.audio_url != new.audio_url || item.cookies != new.cookies)
+                {
+                    self.open_refresh_dialog(existing);
+                    if let (Some(r), StartMode::Queue(q)) = (&mut self.refresh, mode) {
+                        r.queue_after = Some(q);
+                    }
+                    self.refresh_check(crate::gui::refresh::NewAddress::from_new(new));
                 } else {
                     match mode {
                         StartMode::Queue(q) => self.set_queue(&[existing], Some(q)),
@@ -2140,9 +2156,12 @@ impl KlippoApp {
             DuplicateAction::Overwrite => {
                 // Reuse the entry so the old run releases the file first.
                 if let Some(item) = self.item_mut(existing) {
-                    item.referer = new.referer.clone().or(item.referer.take());
-                    item.cookies = new.cookies.clone().or(item.cookies.take());
-                    item.user_agent = new.user_agent.clone().or(item.user_agent.take());
+                    if matches!(new.kind, DownloadKind::Http | DownloadKind::Hls | DownloadKind::Youtube) {
+                        crate::gui::refresh::apply_address(item, &crate::gui::refresh::NewAddress::from_new(new));
+                        item.total_size = new.total_size;
+                        item.subtitles.clone_from(&new.subtitles);
+                        item.server_version = None;
+                    }
                     if new.username.is_some() {
                         item.username = new.username.clone();
                         item.password = new.password.clone();
@@ -2685,6 +2704,7 @@ impl KlippoApp {
             password: new.password,
             description: new.description,
             retries_done: 0,
+            restart_requested: false,
             youtube: new.youtube,
             audio_url: new.audio_url,
             move_to: None,
@@ -2930,6 +2950,8 @@ impl KlippoApp {
         item.verified = None;
         item.error_message = None;
         item.last_try = now;
+        let fresh = fresh || item.restart_requested;
+        item.restart_requested = false;
         if fresh {
             item.downloaded_bytes = 0;
             item.segments.clear();
@@ -3278,9 +3300,8 @@ impl KlippoApp {
         }
         let name = self.item(id).map(|i| i.filename.clone()).unwrap_or_default();
         let err = self.item(id).and_then(|i| i.error_message.clone()).unwrap_or_default();
-        let http = self.item(id).is_some_and(|i| i.kind == DownloadKind::Http);
-        if http && crate::gui::refresh::looks_expired(&err) {
-            self.set_status(format!("{name}: {err}. If the link expired: right-click the file > Refresh download address"));
+        if self.item(id).is_some_and(crate::gui::refresh::refreshable) && crate::gui::refresh::looks_expired(&err) {
+            self.set_status(format!("{name} · Right-click and choose Refresh download address to recover this download."));
         } else {
             self.set_status(format!("{}: {}", name, err));
         }
@@ -3434,7 +3455,6 @@ impl KlippoApp {
         }
         // "Refresh download address" waits for the link that the user clicks in the browser.
         if self.refresh_take_message(&msg) {
-            self.set_status("New address from the browser: Klippo checks it");
             return;
         }
         if let Some(ref path) = msg.adopt_path {

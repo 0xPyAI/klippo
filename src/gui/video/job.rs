@@ -7,7 +7,7 @@ use std::sync::{
     mpsc, Arc,
 };
 
-pub(super) struct Job<T> {
+pub(crate) struct Job<T> {
     _cancel: tokio::sync::oneshot::Sender<()>,
     progress: Arc<AtomicUsize>,
     result: mpsc::Receiver<Result<T, String>>,

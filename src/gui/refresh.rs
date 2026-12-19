@@ -1,16 +1,18 @@
-//! "Refresh download address": a download whose link expired gets a new
-//! address, from the browser (the user clicks the download link again on the
-//! web page) or typed in, and continues where it stopped.
-
+//! Renew expired file and video sessions without renaming the output. A
+//! refreshed stream must also pass the on-disk revision check in the engine.
+use crate::core::{
+    video::{self, Media},
+    ResumeManager, YoutubeSpec,
+};
 use crate::gui::ipc::IpcMessage;
 use crate::gui::manager::ProbeInfo;
-use crate::gui::state::{format_bytes, DownloadKind, KlippoApp};
+use crate::gui::state::{format_bytes, DownloadItem, DownloadKind, KlippoApp, NewDownload};
+use crate::gui::video::job::Job;
+use eframe::egui;
 
-/// A new address with the browser's data for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewAddress {
     pub url: String,
-    /// The name that the browser gave the file, when it came from the browser.
     pub filename: Option<String>,
     pub referer: Option<String>,
     pub cookies: Option<String>,
@@ -18,13 +20,17 @@ pub struct NewAddress {
     pub post_data: Option<String>,
     pub post_type: Option<String>,
     pub browser_proxy: Option<String>,
+    pub media: Media,
+    pub youtube: Option<YoutubeSpec>,
+    pub audio_url: Option<String>,
+    pub master_url: Option<String>,
+    pub stream: bool,
+    pub captured: bool,
 }
-
 impl NewAddress {
     pub fn typed(url: &str) -> Self {
         Self { url: url.trim().to_string(), ..Default::default() }
     }
-
     pub fn from_message(msg: &IpcMessage) -> Self {
         Self {
             url: msg.url.trim().to_string(),
@@ -35,23 +41,119 @@ impl NewAddress {
             post_data: msg.post_data.clone(),
             post_type: msg.post_type.clone(),
             browser_proxy: msg.browser_proxy.clone(),
+            media: msg.media.clone(),
+            youtube: msg.youtube.clone(),
+            audio_url: msg.audio_url.clone(),
+            master_url: msg.master_url.clone(),
+            stream: msg.hls || msg.audio_url.is_some() || crate::gui::state::is_hls_url(&msg.url),
+            captured: msg.from_browser,
+        }
+    }
+
+    pub fn from_new(new: &NewDownload) -> Self {
+        Self {
+            url: new.url.clone(),
+            filename: Some(new.filename.clone()),
+            referer: new.referer.clone(),
+            cookies: new.cookies.clone(),
+            user_agent: new.user_agent.clone(),
+            post_data: new.post_data.clone(),
+            post_type: new.post_type.clone(),
+            browser_proxy: new.browser_proxy.clone(),
+            media: new.media.clone(),
+            youtube: new.youtube.clone(),
+            audio_url: new.audio_url.clone(),
+            master_url: new.master_url.clone(),
+            stream: new.kind == DownloadKind::Hls,
+            captured: true,
+        }
+    }
+
+    fn compatible_kind(&self, item: &DownloadItem) -> bool {
+        match item.kind {
+            DownloadKind::Youtube => self.youtube.as_ref().zip(item.youtube.as_ref()).is_some_and(|(a, b)| {
+                !a.live && !a.video_id.is_empty() && a.video_id == b.video_id && a.video.is_some() == b.video.is_some()
+            }),
+            DownloadKind::Hls => self.youtube.is_none() && self.stream,
+            DownloadKind::Http => self.youtube.is_none() && !self.stream,
+            _ => false,
+        }
+    }
+
+    fn same_source(&self, item: &DownloadItem) -> bool {
+        if !self.compatible_kind(item) {
+            return false;
+        }
+        if item.kind == DownloadKind::Youtube {
+            return true;
+        }
+        if !self.media.source_id.is_empty() && !item.media.source_id.is_empty() {
+            return self.media.source_id == item.media.source_id;
+        }
+        let same = |a: &str, b: &str| video::identity(a).is_some_and(|id| video::identity(b).as_deref() == Some(&id));
+        let page = self.referer.as_deref().unwrap_or(&self.media.page);
+        same(&self.url, &item.url)
+            || same(&self.media.page, &item.media.page)
+            || same(page, item.referer.as_deref().unwrap_or(&item.media.page))
+            || (item.kind == DownloadKind::Http && self.filename.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&item.filename)))
+    }
+
+    pub fn label(&self) -> String {
+        let title = if self.media.title.is_empty() { self.filename.as_deref().unwrap_or("Media") } else { &self.media.title };
+        let hint = if self.media.format_id.is_empty() {
+            self.media.estimate.map(format_bytes).unwrap_or_default()
+        } else {
+            self.media.format_id.clone()
+        };
+        [title.to_string(), self.media.quality_text(), hint].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+#[derive(Default)]
+pub struct RefreshDialog {
+    pub id: u64,
+    pub typed: String,
+    pub checking: Option<(u64, NewAddress)>,
+    pub mismatch: Option<(NewAddress, String)>,
+    pub error: Option<String>,
+    pub(crate) lookup: Option<Job<Vec<NewAddress>>>,
+    pub choices: Vec<NewAddress>,
+    pub selected: usize,
+    pub restart: bool,
+    pub queue_after: Option<u32>,
+}
+
+impl RefreshDialog {
+    pub fn busy(&self) -> bool {
+        self.checking.is_some() || self.mismatch.is_some() || self.lookup.is_some()
+    }
+    pub fn poll(&mut self) {
+        if let Some(result) = self.lookup.as_ref().and_then(Job::poll) {
+            self.lookup = None;
+            match result {
+                Ok(choices) if !choices.is_empty() => {
+                    self.choices = choices;
+                    self.selected = 0;
+                }
+                Ok(_) => self.error = Some("No compatible format found. Capture this video again in your browser.".into()),
+                Err(e) => self.error = Some(e),
+            }
         }
     }
 }
 
-/// The open "Refresh download address" dialog.
-#[derive(Debug, Clone, Default)]
-pub struct RefreshDialog {
-    pub id: u64,
-    /// The address in the text box.
-    pub typed: String,
-    /// The new address that waits for the server's answer (probe id).
-    pub checking: Option<(u64, NewAddress)>,
-    /// The new address gives a file of another size: it needs the user's OK.
-    pub mismatch: Option<(NewAddress, String)>,
-    pub error: Option<String>,
+pub fn refreshable(item: &DownloadItem) -> bool {
+    matches!(item.kind, DownloadKind::Http | DownloadKind::Hls | DownloadKind::Youtube)
+        && (item.status.can_start() || item.status.transferring())
 }
-
+pub fn page_for(item: &DownloadItem) -> Option<String> {
+    item.youtube
+        .as_ref()
+        .map(YoutubeSpec::watch_url)
+        .or_else(|| video::web_url(&item.media.page).map(Into::into))
+        .or_else(|| video::web_url(item.referer.as_deref()?).map(Into::into))
+        .or_else(|| item.master_url.as_deref().and_then(video::web_url).map(Into::into))
+}
 /// What to do with a new address after the server answered. `old_size` is the
 /// size of the download, `new_size` the size at the new address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,46 +179,164 @@ pub fn refresh_verdict(old_size: Option<u64>, new_size: Option<u64>) -> RefreshV
     }
 }
 
-/// True for an error that an expired or changed link can cause.
 pub fn looks_expired(error: &str) -> bool {
     let e = error.to_lowercase();
-    ["http 403", "http 404", "http 410", "expired", "forbidden", "gone"].iter().any(|k| e.contains(k))
+    ["http 401", "http 403", "http 404", "http 410", "expired", "forbidden", "gone", "no recorded stream", "saved parts do not match"]
+        .iter()
+        .any(|k| e.contains(k))
+}
+
+fn file_verdict(item: &DownloadItem, address: &NewAddress, probe: &ProbeInfo) -> RefreshVerdict {
+    let verdict = refresh_verdict(item.total_size, probe.total_size);
+    if verdict != RefreshVerdict::Continue || item.downloaded_bytes == 0 {
+        return verdict;
+    }
+    let state = ResumeManager::new(&item.save_path).load_state();
+    let same = video::identity(&item.url).is_some_and(|id| video::identity(&address.url).as_deref() == Some(&id));
+    let Some(state) = state else {
+        return RefreshVerdict::AskFirst("The partial file has no valid resume information.".into());
+    };
+    if !probe.resumable || !state.matches_remote(probe.total_size, probe.etag.as_deref(), probe.last_modified.as_deref(), false) {
+        return RefreshVerdict::AskFirst("The file version changed or the server no longer supports resuming.".into());
+    }
+    let strong =
+        state.etag.as_deref().is_some_and(|tag| !tag.trim().is_empty() && !tag.starts_with("W/") && Some(tag) == probe.etag.as_deref());
+    if !strong && (!same || state.etag.is_some() && probe.etag.is_none()) {
+        return RefreshVerdict::AskFirst("The server could not confirm that this link points to the original file.".into());
+    }
+    RefreshVerdict::Continue
+}
+
+fn renew_audio(old: &YoutubeSpec, new: &mut YoutubeSpec) {
+    if new.audio == old.audio {
+        return;
+    }
+    if let Some(index) =
+        new.audio_tracks.iter().position(|track| track.m4a.as_ref() == Some(&old.audio) || track.opus.as_ref() == Some(&old.audio))
+    {
+        new.use_audio_track(index);
+    }
+}
+
+fn stream_verdict(item: &DownloadItem, address: &mut NewAddress) -> RefreshVerdict {
+    if let (Some(old), Some(new)) = (&item.youtube, &mut address.youtube) {
+        renew_audio(old, new);
+        address.media.read_youtube(new);
+        if old.video != new.video || old.audio != new.audio {
+            return RefreshVerdict::AskFirst(
+                "The format or audio track has changed. Capture the original quality and language to keep your progress.".into(),
+            );
+        }
+    } else {
+        let current = &item.media;
+        let next = &address.media;
+        if !address.same_source(item)
+            || (!next.is_empty() && current.audio_only != next.audio_only)
+            || (current.height > 0 && next.height > 0 && current.height != next.height)
+            || (!current.format_id.is_empty() && !next.format_id.is_empty() && current.format_id != next.format_id)
+        {
+            return RefreshVerdict::AskFirst("The source or quality differs from your original selection.".into());
+        }
+    }
+    RefreshVerdict::Continue
 }
 
 impl KlippoApp {
-    /// Opens the dialog for a download from a web address (not for streams).
     pub fn open_refresh_dialog(&mut self, id: u64) {
-        let Some(item) = self.item(id) else { return };
-        if item.kind != DownloadKind::Http || item.status.has_finished_file() {
+        let Some(item) = self.item(id).filter(|i| refreshable(i)) else {
             return;
-        }
-        if item.status.is_active() {
+        };
+        if item.status.transferring() {
             self.pause_download(id);
         }
         self.refresh = Some(RefreshDialog { id, ..Default::default() });
     }
 
-    /// Takes a link that the browser sent while the dialog waits. False when
-    /// the message is not for the dialog.
+    pub fn lookup_video(&mut self, page: String, ctx: &egui::Context) {
+        let Some(id) = self.refresh.as_ref().map(|r| r.id) else {
+            return;
+        };
+        let Some(item) = self.item(id) else {
+            return;
+        };
+        let media = item.media.clone();
+        let original = item.url.clone();
+        let hls = item.kind == DownloadKind::Hls;
+        let prefs = self.settings.video.clone();
+        let options = self.page_request_options(&page);
+        let Some(r) = self.refresh.as_mut() else {
+            return;
+        };
+        r.error = None;
+        r.choices.clear();
+        r.lookup = Some(Job::start(ctx, "renew", move |_| async move {
+            let videos = video::discover::inspect(&page, &options, &prefs, false).await?;
+            let mut choices = Vec::new();
+            for v in videos {
+                if !v.info.source_id.is_empty() && !media.source_id.is_empty() && media.source_id != v.info.source_id {
+                    continue;
+                }
+                for (i, c) in v.variants.iter().enumerate() {
+                    if c.stream != hls || c.audio_only != media.audio_only {
+                        continue;
+                    }
+                    let next = v.metadata(i);
+                    choices.push(NewAddress {
+                        url: c.url.clone(),
+                        audio_url: c.audio.clone(),
+                        master_url: c.master.clone(),
+                        stream: hls,
+                        referer: (next.page != c.url).then(|| next.page.clone()),
+                        media: next,
+                        ..Default::default()
+                    });
+                }
+            }
+            let old_key = video::identity(&original);
+            choices.sort_by_key(|a| {
+                let format = !media.format_id.is_empty() && media.format_id == a.media.format_id;
+                let same = old_key.is_some() && video::identity(&a.url) == old_key;
+                (!same, !format, media.height.abs_diff(a.media.height), media.title != a.media.title)
+            });
+            Ok(choices)
+        }));
+    }
+
     pub(crate) fn refresh_take_message(&mut self, msg: &IpcMessage) -> bool {
-        let waiting = self.refresh.as_ref().is_some_and(|r| {
-            r.checking.is_none() && r.mismatch.is_none() && self.item(r.id).is_some_and(|i| i.private == msg.private)
-        });
-        if !waiting || !msg.from_browser || msg.url.trim().is_empty() || !msg.batch_urls.is_empty() || msg.adopt_path.is_some() {
+        if !msg.from_browser || msg.url.trim().is_empty() || !msg.batch_urls.is_empty() || msg.adopt_path.is_some() {
             return false;
         }
-        self.refresh_check(NewAddress::from_message(msg));
+        let Some(r) = self.refresh.as_ref().filter(|r| !r.busy()) else {
+            return false;
+        };
+        let Some(item) = self.item(r.id).filter(|i| i.private == msg.private) else {
+            return false;
+        };
+        let address = NewAddress::from_message(msg);
+        if !address.same_source(item) {
+            return false;
+        }
+        self.refresh_check(address);
         true
     }
 
-    /// Asks the server about the new address, with the browser's data for it.
-    pub fn refresh_check(&mut self, address: NewAddress) {
-        let Some(id) = self.refresh.as_ref().map(|r| r.id) else { return };
-        let Some(mut item) = self.item(id).cloned() else { return };
-        if url::Url::parse(&address.url).map(|u| !matches!(u.scheme(), "http" | "https" | "ftp")).unwrap_or(true) {
+    pub fn refresh_check(&mut self, mut address: NewAddress) {
+        let Some(id) = self.refresh.as_ref().map(|r| r.id) else {
+            return;
+        };
+        let Some(mut item) = self.item(id).cloned().filter(refreshable) else {
+            self.refresh = None;
+            return;
+        };
+        if video::web_url(&address.url).is_none() || !address.compatible_kind(&item) {
             if let Some(r) = self.refresh.as_mut() {
-                r.error = Some("This is not a web address (http, https or ftp).".to_string());
+                r.error = Some("Use a matching video or file link without a username or password.".into());
             }
+            return;
+        }
+        if item.kind != DownloadKind::Http {
+            let verdict = stream_verdict(&item, &mut address);
+            self.offer_refresh(address, verdict);
             return;
         }
         apply_address(&mut item, &address);
@@ -131,71 +351,158 @@ impl KlippoApp {
         }
     }
 
-    /// Takes the server's answer for the new address; false for other probes.
+    fn offer_refresh(&mut self, address: NewAddress, verdict: RefreshVerdict) {
+        let Some(r) = self.refresh.as_mut() else {
+            return;
+        };
+        if r.restart {
+            r.mismatch = Some((address, "Starting over will discard the partial download.".into()));
+        } else if let RefreshVerdict::AskFirst(text) = verdict {
+            r.mismatch = Some((address, text));
+        } else {
+            self.refresh_apply(address, false);
+        }
+    }
+
     pub(crate) fn take_refresh_probe(&mut self, probe_id: u64, result: &Result<Box<ProbeInfo>, String>) -> bool {
-        let Some(refresh) = self.refresh.as_mut() else { return false };
-        let Some((_, address)) = refresh.checking.take().filter(|(p, _)| *p == probe_id) else { return false };
-        let id = refresh.id;
+        let Some(r) = self.refresh.as_mut() else {
+            return false;
+        };
+        if r.checking.as_ref().is_none_or(|(id, _)| *id != probe_id) {
+            return false;
+        }
+        let (_, address) = r.checking.take().unwrap();
+        let id = r.id;
         match result {
-            Err(e) => refresh.error = Some(format!("The new address does not work: {e}")),
+            Err(e) => r.error = Some(format!("The new address did not work. {e}")),
+            Ok(info)
+                if info
+                    .content_type
+                    .as_ref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("html") || video::discover::manifest_type(t)) =>
+            {
+                r.error = Some("This address returned a web page or a playlist. Choose a direct file link.".into());
+            }
             Ok(info) => {
-                let old_size = self.item(id).and_then(|i| i.total_size);
-                match refresh_verdict(old_size, info.total_size) {
-                    RefreshVerdict::Continue => self.refresh_apply(address, false),
-                    RefreshVerdict::AskFirst(text) => {
-                        if let Some(r) = self.refresh.as_mut() {
-                            r.mismatch = Some((address, text));
-                        }
-                    }
+                if let Some(item) = self.item(id) {
+                    let verdict = file_verdict(item, &address, info);
+                    self.offer_refresh(address, verdict);
                 }
             }
         }
         true
     }
 
-    /// Puts the new address in the download and starts it: from where it
-    /// stopped, or from the start when `fresh`.
     pub fn refresh_apply(&mut self, address: NewAddress, fresh: bool) {
-        let Some(id) = self.refresh.take().map(|r| r.id) else { return };
-        let Some(item) = self.item_mut(id) else { return };
+        let Some(refresh) = self.refresh.take() else {
+            return;
+        };
+        let id = refresh.id;
+        let Some(item) = self.item_mut(id).filter(|i| i.status.can_start()) else {
+            return;
+        };
+        if !address.compatible_kind(item) {
+            return;
+        }
         apply_address(item, &address);
-        let name = item.filename.clone();
+        if fresh {
+            item.server_version = None;
+            item.total_size = address.media.estimate;
+        }
+        if let Some(queue) = refresh.queue_after {
+            item.restart_requested = fresh;
+            if fresh {
+                item.segments.clear();
+                item.downloaded_bytes = 0;
+            }
+            item.status = crate::gui::state::DownloadStatus::Queued;
+            item.queue = Some(queue);
+            self.queue_skip.remove(&id);
+            self.save_downloads();
+            self.set_status("Updated the link in the queue.");
+            return;
+        }
         self.save_downloads();
         if fresh {
             self.redownload(id);
         } else {
             self.resume_download(id);
         }
-        self.set_status(format!("{name}: new address; the download continues"));
+        self.set_status("Using the refreshed link.");
     }
 }
 
-/// Puts the new address and the browser's data for it in a download. The
-/// file name stays: the server's name for the new address does not rename it.
-fn apply_address(item: &mut crate::gui::state::DownloadItem, address: &NewAddress) {
+pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
+    let same_origin = video::web_url(&item.url).zip(video::web_url(&address.url)).is_some_and(|(a, b)| a.origin() == b.origin());
+    // Never forward an old site's cookies, login or form to a new origin.
+    if !same_origin {
+        item.cookies = None;
+        item.username = None;
+        item.password = None;
+        item.referer = None;
+        item.post_type = None;
+        item.post_data = None;
+        item.browser_proxy = None;
+        item.user_agent = None;
+    }
     item.url = address.url.clone();
     if address.referer.is_some() {
         item.referer = address.referer.clone();
     }
-    if address.cookies.is_some() {
+    if address.captured || address.cookies.is_some() {
         item.cookies = address.cookies.clone();
     }
     if address.user_agent.is_some() {
         item.user_agent = address.user_agent.clone();
     }
-    if address.post_data.is_some() || address.filename.is_some() {
-        // A link from the browser brings its own form data, or none.
+    if address.captured || address.post_data.is_some() || address.filename.is_some() {
         item.post_data = address.post_data.clone();
         item.post_type = address.post_type.clone();
     }
     if address.browser_proxy.is_some() {
         item.browser_proxy = address.browser_proxy.clone();
     }
+    if !address.media.is_empty() {
+        let mut next = address.media.clone();
+        if next.title.is_empty() {
+            next.title.clone_from(&item.media.title);
+        }
+        if next.page.is_empty() {
+            next.page.clone_from(&item.media.page);
+        }
+        if next.channel.is_empty() {
+            next.channel.clone_from(&item.media.channel);
+        }
+        if next.poster.is_empty() {
+            next.poster.clone_from(&item.media.poster);
+        }
+        if next.height == 0 {
+            next.height = item.media.height;
+        }
+        next.normalize();
+        item.media = next;
+    }
+    if let Some(yt) = &address.youtube {
+        item.youtube = Some(yt.clone());
+        item.media.read_youtube(yt);
+        item.total_size = yt.total_size();
+        if let Some(chosen) = &mut item.subtitles {
+            *chosen =
+                chosen.iter().filter_map(|old| yt.captions.iter().find(|t| t.lang == old.lang && t.name == old.name).cloned()).collect();
+        }
+    } else if address.stream {
+        item.master_url = address.master_url.clone();
+        item.audio_url = address.audio_url.clone();
+        // Old caption URLs often carry the same expired token. Resolve the
+        // refreshed playlist's language preferences at transfer time.
+        if item.subtitles.as_ref().is_some_and(|s| !s.is_empty()) {
+            item.subtitles = None;
+        }
+    }
     item.via_browser_proxy = false;
     item.error_message = None;
     item.filename_auto = false;
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,8 +547,70 @@ mod tests {
         assert_eq!(item.error_message, None);
         assert!(!item.filename_auto, "the name stays movie.mp4");
         assert!(!item.via_browser_proxy);
-        // A typed address changes only the address.
+        // Credentials stay on the original host.
         apply_address(&mut item, &NewAddress::typed("https://mirror.example.org/movie.mp4"));
-        assert_eq!(item.cookies.as_deref(), Some("new=2"));
+        assert_eq!(item.cookies, None);
+        assert_eq!(item.referer, None);
+    }
+
+    fn partial() -> DownloadItem {
+        serde_json::from_value(serde_json::json!({
+            "id":1,"url":"https://cdn.example.com/old.mp4?sig=secret","filename":"movie.mp4","save_path":"C:/d/movie.mp4",
+            "category":"Video","total_size":1000,"downloaded_bytes":500,"status":"Failed","speed_bps":0.,
+            "eta_seconds":null,"date_added":"","resumable":true,"connections":4,"segments":[]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn refresh_matches_identity_and_checks_remote_version_before_reusing_bytes() {
+        let mut item = partial();
+        let dir = tempfile::tempdir().unwrap();
+        item.save_path = dir.path().join("movie.mp4");
+        let next = NewAddress::typed("https://cdn.example.com/old.mp4?sig=new");
+        let other = NewAddress::typed("https://cdn.example.com/unrelated.mp4");
+        assert!(next.same_source(&item));
+        assert!(!other.same_source(&item));
+        let mut probe = ProbeInfo {
+            url: next.url.clone(),
+            filename: item.filename.clone(),
+            total_size: Some(1000),
+            resumable: true,
+            content_type: None,
+            etag: Some("version".into()),
+            last_modified: None,
+        };
+        ResumeManager::new(&item.save_path).save_state(&item.url, Some(1000), Some("version"), None, &[]).unwrap();
+        assert_eq!(file_verdict(&item, &next, &probe), RefreshVerdict::Continue);
+        probe.etag = Some("other version".into());
+        assert!(matches!(file_verdict(&item, &next, &probe), RefreshVerdict::AskFirst(_)));
+        probe.etag = None;
+        assert!(matches!(file_verdict(&item, &other, &probe), RefreshVerdict::AskFirst(_)));
+    }
+
+    #[test]
+    fn fresh_youtube_session_keeps_selected_language_and_refreshes_caption_links() {
+        use crate::core::{tracks::Track, youtube::YoutubeAudioTrack, YoutubeFormat};
+        let audio = YoutubeFormat { itag: 140, xtags: "es".into(), ..Default::default() };
+        let old = YoutubeSpec { video_id: "abcdefghijk".into(), audio: audio.clone(), ..Default::default() };
+        let mut item = partial();
+        item.kind = DownloadKind::Youtube;
+        item.youtube = Some(old.clone());
+        item.subtitles = Some(vec![Track { lang: "en".into(), url: "expired".into(), ..Default::default() }]);
+        let new = YoutubeSpec {
+            audio: YoutubeFormat { itag: 140, xtags: "original".into(), ..Default::default() },
+            audio_tracks: vec![YoutubeAudioTrack { m4a: Some(audio.clone()), ..Default::default() }],
+            captions: vec![Track { lang: "en".into(), url: "fresh".into(), ..Default::default() }],
+            sabr_url: "https://example.com/fresh".into(),
+            ..old
+        };
+        let mut next = NewAddress { youtube: Some(new), url: "https://www.youtube.com/watch?v=abcdefghijk".into(), ..Default::default() };
+        assert!(next.same_source(&item));
+        assert_eq!(stream_verdict(&item, &mut next), RefreshVerdict::Continue);
+        apply_address(&mut item, &next);
+        assert_eq!(item.youtube.as_ref().unwrap().audio, audio);
+        assert_eq!(item.subtitles.as_ref().unwrap()[0].url, "fresh");
+        next.youtube.as_mut().unwrap().video_id = "other".into();
+        assert!(!next.same_source(&item));
     }
 }

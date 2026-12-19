@@ -235,6 +235,7 @@ impl KlippoApp {
         self.downloads
             .iter()
             .filter(|d| d.queue == Some(queue) && d.status.can_start() && !self.queue_skip.contains(&d.id))
+            .filter(|d| self.refresh.as_ref().is_none_or(|r| r.id != d.id))
             .filter(|d| d.status != DownloadStatus::Failed || d.retries_done < retries)
             .filter(|d| self.retry_not_before.get(&d.id).is_none_or(|t| now >= *t))
             .map(|d| d.id)
