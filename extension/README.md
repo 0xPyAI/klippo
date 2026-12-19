@@ -113,9 +113,16 @@ form's fields.
 
 ## What the video button finds
 
+Sizes marked with `~` estimate how much data Klippo will download. For HLS,
+Klippo uses complete byte ranges or the playlist's average bitrate and
+duration. A peak bitrate alone leaves the size unknown. When tracks are
+separate, the estimate includes both video and audio. Joining tracks or
+saving the stream as MP4 can change the size. Klippo shows the saved file's
+actual size when the download finishes.
+
 - Direct files (MP4, WebM, MKV, MOV, FLV, MP3, M4A, ...) that a page plays,
   with the picture height, codec, file size and length, for example
-  "720p · H.264 · MP4 · 45.3 MB · 3:12". The extension reads these details
+  "720p · H.264 · MP4 · 45.30 MB · 3:12". The extension reads these details
   from the first 64 KB of the file (`media_head.js`: MP4, also with the
   index at the end or fragmented, and WebM). A file without a sound track
   says "no sound in this video"; a file with only sound is "Audio only".

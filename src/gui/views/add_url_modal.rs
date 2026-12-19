@@ -167,12 +167,12 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                             TorrentProbe::Pending { .. } => Some("Checking size…".to_string()),
                             _ => None,
                         },
-                        (Some(yt), _) => yt.total_size().map(format_bytes),
+                        (Some(yt), _) => yt.total_size().map(|n| format!("~{} to download", format_bytes(n))),
                         (None, ProbeState::Done(info)) => info.total_size.map(format_bytes),
                         (None, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
                         _ => None,
                     };
-                    let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{}", format_bytes(n))))
+                    let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{} to download", format_bytes(n))))
                         .unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
                         DownloadKind::Hls => "Media stream".to_string(),
@@ -449,9 +449,9 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
         note(ui, "BitTorrent: the pieces come from other computers (peers). Klippo shares pieces only while it downloads.");
     }
     if app.add.audio_url.is_some() {
-        note(ui, "Video with a separate audio stream: both are downloaded and joined into one file.");
+        note(ui, "Klippo joins video and audio. The saved file size may differ from the download estimate.");
     } else if app.add.kind == DownloadKind::Hls && app.add.youtube.is_none() {
-        note(ui, "Video stream: the parts are downloaded and joined into one file.");
+        note(ui, "Klippo joins the video parts. The saved file size may differ from the download estimate.");
     }
     if app.add.youtube.as_ref().is_some_and(|y| y.captions_need_player && y.captions.is_empty()) {
         note(ui, "This video has subtitles. To get them, turn on subtitles (CC) in the YouTube player, then choose the quality again.");
@@ -460,7 +460,7 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
         let what = if yt.live {
             crate::core::hls::LIVE_STREAM
         } else if yt.video.is_some() {
-            "YouTube video: the video and audio streams are downloaded and joined into one file."
+            "Klippo joins video and audio. The saved file size may differ from the download estimate."
         } else {
             "YouTube audio only (M4A)."
         };

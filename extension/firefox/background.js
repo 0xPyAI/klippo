@@ -526,6 +526,21 @@ function dispositionName(value) {
   return plain ? plain[1].trim() : "";
 }
 
+function validBytes(n) {
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+// A 206 Content-Length covers only the requested slice. Compressed response
+// lengths describe the wire encoding, not the saved file.
+function responseSize(status, range, length, encoding, partial) {
+  if (encoding && encoding.toLowerCase() !== "identity") return null;
+  if (range) {
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+)\s*$/i.exec(range);
+    return m && +m[1] <= +m[2] && +m[2] < +m[3] ? validBytes(+m[3]) : null;
+  }
+  return status === 200 && !partial && /^\d+$/.test(length) ? validBytes(Number(length)) : null;
+}
+
 /** Returns a media item for a response, or null. */
 function classify(details) {
   if (details.tabId < 0 || SKIP_TYPES.has(details.type)) return null;
@@ -573,23 +588,19 @@ function classify(details) {
   if (!type && urlMime && /^(video|audio)\//.test(urlMime)) type = urlMime;
   if (!type) return null;
 
-  const range = /\/(\d+)\s*$/.exec(h["content-range"] || "");
-  let size = range ? Number(range[1]) : null;
-  // A part that the address asks for (bytestart/byteend) has the length of the
-  // part, not of the file. The file size comes from the file's details.
-  const part = hasRangeParams(details.url);
-  if (size === null && !part && details.statusCode === 200 && h["content-length"]) size = Number(h["content-length"]) || null;
-  if (size === null && params && params.get("clen")) size = Number(params.get("clen")) || null;
+  const size = responseSize(details.statusCode, h["content-range"], h["content-length"], h["content-encoding"], hasRangeParams(details.url));
+  // A URL hint must never replace a measured length on later range requests.
+  const sizeHint = !size && params ? validBytes(Number(params.get("clen"))) : null;
   // Separate audio of a short video can be small.
   const minimum = type.startsWith("audio/") || AUDIO_NAME.test(fileName(details.url)) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE;
   if (size !== null && size < minimum) return null;
   const height = qualityFromUrl(details.url);
-  return { ...base, kind: "file", mime: type, size, qualityHint: height ? `${height}p` : "" };
+  return { ...base, kind: "file", mime: type, size, sizeHint, qualityHint: height ? `${height}p` : "" };
 }
 
 function attr(attrs, key) {
-  const match = new RegExp(`(?:^|,)${key}=("[^"]*"|[^,]*)`).exec(attrs);
-  return match ? match[1].replace(/^"|"$/g, "") : "";
+  const match = new RegExp(`(?:^|,)\\s*${key}\\s*=\\s*("[^"]*"|[^,]*)`).exec(attrs);
+  return match ? match[1].trim().replace(/^"|"$/g, "") : "";
 }
 
 /** tabId -> files that are parts of an HLS stream (hidden from the list). */
@@ -626,6 +637,11 @@ function codecName(codecs) {
   if (/(^|,)\s*(vp09|vp9)/.test(c)) return "VP9";
   if (/(^|,)\s*av01/.test(c)) return "AV1";
   return "";
+}
+
+function byteRangeLength(value) {
+  const match = /^(\d+)(?:@\d+)?$/.exec(value);
+  return match && validBytes(Number(match[1]));
 }
 
 /** Reads an HLS playlist: a master gives one entry per quality, each with its audio. */
@@ -683,12 +699,13 @@ async function inspectPlaylist(tabId, key) {
       const codecs = attr(attrs, "CODECS").toLowerCase();
       const aac = !/(^|,)\s*(ac-3|ec-3)/.test(codecs) || codecs.includes("mp4a");
       const rank = (a, isAac) => (a ? (isAac ? 1e9 : 0) + audioScore(a.url || a) : -1);
+      const bandwidth = validBytes(Number(attr(attrs, "BANDWIDTH"))) || 0;
+      const averageBandwidth = validBytes(Number(attr(attrs, "AVERAGE-BANDWIDTH"))) || 0;
       const known = seen.get(vkey);
       if (known) {
         // The same quality listed for another audio group: keep the better audio.
         if (audio && rank(audio, aac) > rank(known.audioUrl, known.aac)) {
-          known.audioUrl = audio.url;
-          known.aac = aac;
+          Object.assign(known, { audioUrl: audio.url, aac, bandwidth, averageBandwidth });
         }
         continue;
       }
@@ -696,7 +713,8 @@ async function inspectPlaylist(tabId, key) {
       const variant = {
         key: vkey,
         noAudio: !audio && codecs !== "" && !hasAudioCodec,
-        bandwidth: Number(attr(attrs, "BANDWIDTH")) || 0,
+        bandwidth,
+        averageBandwidth,
         quality: height ? `${height}p` : "",
         codec: codecName(attr(attrs, "CODECS")),
         resolution,
@@ -710,6 +728,8 @@ async function inspectPlaylist(tabId, key) {
     const master = list.find((m) => m.key === key);
     if (master) master.hidden = true; // the qualities below replace it
     for (const m of list) markAudio(tabId, m);
+    // Preloaded media playlists can finish inspection before their master.
+    const duration = list.find(m => seen.has(m.key) && m.duration && !m.live)?.duration;
     variants.sort((a, b) => b.bandwidth - a.bandwidth);
     for (const v of variants) {
       await addMedia(tabId, {
@@ -721,6 +741,8 @@ async function inspectPlaylist(tabId, key) {
         codec: v.codec,
         resolution: v.resolution,
         bandwidth: v.bandwidth,
+        averageBandwidth: v.averageBandwidth,
+        duration: list.find(m => m.key === v.key)?.duration || duration,
         audioUrl: v.audioUrl,
         noAudio: v.noAudio,
         parent: key,
@@ -734,14 +756,23 @@ async function inspectPlaylist(tabId, key) {
 
   // Media playlist: length, container, live or encrypted.
   let duration = 0;
+  let initBytes = 0, segmentBytes = 0, nextRange = null;
   const parts = tabSet(segmentFiles, tabId);
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const m = /^#EXTINF:([\d.]+)/.exec(l);
     if (m) duration += Number(m[1]);
+    if (l.startsWith("#EXT-X-BYTERANGE:")) nextRange = byteRangeLength(l.slice(17).trim());
     const map = l.startsWith("#EXT-X-MAP:") && attr(l.slice(11), "URI");
     const uri = map || (l && !l.startsWith("#") ? l : "");
     if (uri) {
+      // The downloader writes the initialization section once. Never report
+      // a partial sum when one of the media ranges is missing.
+      if (map) initBytes = byteRangeLength(attr(l.slice(11), "BYTERANGE"));
+      else {
+        segmentBytes = segmentBytes !== null && nextRange ? segmentBytes + nextRange : null;
+        nextRange = null;
+      }
       try {
         parts.add(withoutQuery(new URL(uri, key).toString()));
       } catch (e) {}
@@ -760,6 +791,7 @@ async function inspectPlaylist(tabId, key) {
   const item = list.find((m) => m.key === key);
   if (!item) return;
   item.duration = live ? null : duration;
+  item.rangeBytes = !live && segmentBytes && initBytes !== null ? validBytes(initBytes + segmentBytes) : null;
   item.live = live;
   item.encrypted = encrypted;
   item.fmp4 = fmp4;
@@ -848,7 +880,7 @@ async function inspectManifest(tabId, key) {
       mime: "application/dash+xml",
       quality: short ? `${short}p` : "",
       codec: codecName(v.codecs),
-      bandwidth: v.bandwidth + (audio ? audio.bandwidth : 0),
+      bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
       duration: duration || null,
       withAudio: !!audio,
       encrypted: drm,
@@ -884,7 +916,7 @@ async function addMedia(tabId, item) {
   // The picture size, the codecs and the length of a new file.
   if (!existing && item.kind === "file") learnDetails(tabId, item.key);
   // Qualities from a master playlist are read only when the player loads them.
-  if (item.kind === "hls" && !item.parent) inspectPlaylist(tabId, item.key);
+  if (item.kind === "hls" && (!item.parent || item.audioOnly)) inspectPlaylist(tabId, item.key);
   if (item.kind === "dash" && !item.parent) inspectManifest(tabId, item.key);
 }
 
@@ -915,8 +947,7 @@ async function readRange(url, offset, length, incognito) {
     });
     const whole = resp.status === 200; // the server ignores the range and sends the whole file
     if (!resp.body || !(resp.status === 206 || (whole && offset === 0))) return null;
-    const total = /\/(\d+)\s*$/.exec(resp.headers.get("content-range") || "");
-    const size = total ? Number(total[1]) : whole ? Number(resp.headers.get("content-length")) || null : null;
+    const size = responseSize(resp.status, resp.headers.get("content-range"), resp.headers.get("content-length"), resp.headers.get("content-encoding"), hasRangeParams(url));
     // Take `length` bytes and stop, also when the server sends the whole file.
     const bytes = new Uint8Array(length);
     let got = 0;
@@ -986,7 +1017,7 @@ async function applyDetails(tabId, key) {
   const m = find(); // the list can change while the file is read
   if (!d || !m) return;
   if (d.segment) m.hidden = true; // a part of an HLS or DASH stream, not a whole file
-  if (d.size && !m.size) m.size = d.size;
+  if (d.size) m.size = d.size;
   const short = d.width && d.height ? Math.min(d.width, d.height) : 0;
   if (short) {
     m.quality = `${short}p`; // the short side: a portrait 720x1280 video is "720p"
@@ -1004,6 +1035,11 @@ async function applyDetails(tabId, key) {
   changed(tabId);
 }
 
+// Match the desktop's binary units, decimal precision and rounding at ties.
+const byteFormats = [0, 1, 2].map(digits => new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false, roundingMode: "halfEven",
+}));
+
 function formatBytes(n) {
   if (!n) return "";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -1012,7 +1048,7 @@ function formatBytes(n) {
     n /= 1024;
     i++;
   }
-  return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  return `${byteFormats[Math.min(i, 2)].format(n)} ${units[i]}`;
 }
 
 function formatDuration(s) {
@@ -1062,18 +1098,48 @@ function pairedAudio(tabId, item) {
   return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
 }
 
+function estimatedSizeText(bytes) {
+  return bytes ? "~" + formatBytes(bytes) + " to download" : "Size unknown";
+}
+
+function combinedSize(video, audio) {
+  return validBytes(video) && validBytes(audio) ? validBytes(video + audio) : null;
+}
+
+function bitrateSize(rate, seconds) {
+  return rate > 0 && seconds > 0 ? validBytes(Math.round((rate * seconds) / 8)) : null;
+}
+
+// Use the same tracks and byte count for the panel, popup and native request.
+// A stream may be remuxed, so even a complete sum of its input bytes is an estimate.
+function mediaSize(item, tabId) {
+  const audioUrl = item.audioUrl || pairedAudio(tabId, item)?.url || "";
+  const audio = audioUrl && (media.get(tabId) || []).find(m => m.url === audioUrl);
+  let bytes;
+  if (item.kind === "file") {
+    bytes = item.size || item.sizeHint || null;
+    if (audioUrl) bytes = combinedSize(bytes, audio?.size || audio?.sizeHint);
+  } else if (item.kind === "hls") {
+    // BANDWIDTH is the peak. AVERAGE-BANDWIDTH already covers the audio group.
+    const ranges = audioUrl ? combinedSize(item.rangeBytes, audio?.rangeBytes) : item.rangeBytes;
+    bytes = ranges || bitrateSize(item.averageBandwidth, item.duration);
+  } else {
+    bytes = bitrateSize(item.bandwidth, item.duration);
+  }
+  return { bytes, estimated: item.kind !== "file" || !!audioUrl || !item.size, audioUrl };
+}
+
 /** What content.js and popup.js show for an item. */
 function describe(item, tabId) {
   const parts = [];
-  const paired = pairedAudio(tabId, item);
+  const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
   parts.push(formatName(item));
-  if (item.size) parts.push(formatBytes(item.size));
-  else if (item.bandwidth && item.duration) parts.push("~" + formatBytes((item.bandwidth * item.duration) / 8));
+  if (bytes || item.kind !== "file" || audioUrl) parts.push(estimated ? estimatedSizeText(bytes) : formatBytes(bytes));
   if (item.duration) parts.push(formatDuration(item.duration));
-  if (item.audioUrl || item.withAudio || paired) parts.push("with audio");
+  if (audioUrl || item.withAudio) parts.push("with audio");
   else if (item.noAudio || (item.hasVideo && item.hasAudio === false)) parts.push("no sound in this video");
 
   return {
@@ -1082,7 +1148,7 @@ function describe(item, tabId) {
     url: item.url,
     text: parts.join(" · "),
     type: panelType(item),
-    size: item.size || null,
+    size: bytes,
     disabled: !!item.encrypted,
     note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" : "",
   };
@@ -1446,9 +1512,9 @@ function videoCodecLabel(f) {
   return { avc1: "H.264", av01: "AV1", vp09: "VP9", vp9: "VP9" }[codecOf(f.mime)] || "";
 }
 
-function streamSize(f, seconds) {
-  if (!f) return 0;
-  return f.size || Math.round(((f.bitrate || 0) * seconds) / 8);
+function youtubeSize(info, video, audio) {
+  const size = f => validBytes(f.size) || bitrateSize(f.averageBitrate || f.bitrate, f.durationMs / 1000 || info.lengthSeconds);
+  return video ? combinedSize(size(video), size(audio)) : size(audio);
 }
 
 function youtubeItems(tabId) {
@@ -1473,27 +1539,29 @@ function youtubeItems(tabId) {
   if (!audio) return [];
   const note = latestTemplate(yt) ? "" : "Play the video for a moment, then choose again";
   const url = `https://www.youtube.com/watch?v=${info.videoId}`;
-  const items = pickVideos(info.formats).map((v) => ({
-    key: `yt:${info.videoId}:${v.itag}`,
-    quality: v.height,
-    kind: "youtube",
-    url,
-    text: [v.quality || `${v.height}p`, isWebm(v) ? "WebM" : "MP4", videoCodecLabel(v), formatBytes(streamSize(v, info.lengthSeconds) + streamSize(audioFor(info.formats, v), info.lengthSeconds))]
-      .filter(Boolean)
-      .join(" · "),
-    type: isWebm(v) ? "webm" : "mp4",
-    size: streamSize(v, info.lengthSeconds) + streamSize(audioFor(info.formats, v), info.lengthSeconds) || null,
-    disabled: !!note,
-    note,
-  }));
+  const items = pickVideos(info.formats).map((v) => {
+    const size = youtubeSize(info, v, audioFor(info.formats, v));
+    return {
+      key: `yt:${info.videoId}:${v.itag}`,
+      quality: v.height,
+      kind: "youtube",
+      url,
+      text: [v.quality || `${v.height}p`, isWebm(v) ? "WebM" : "MP4", videoCodecLabel(v), estimatedSizeText(size)].filter(Boolean).join(" · "),
+      type: isWebm(v) ? "webm" : "mp4",
+      size,
+      disabled: !!note,
+      note,
+    };
+  });
+  const size = youtubeSize(info, null, audio);
   items.push({
     key: `yt:${info.videoId}:audio`,
     audioOnly: true,
     kind: "youtube",
     url,
-    text: ["Audio only", "M4A", formatBytes(streamSize(audio, info.lengthSeconds))].filter(Boolean).join(" · "),
+    text: ["Audio only", "M4A", estimatedSizeText(size)].join(" · "),
     type: "m4a",
-    size: streamSize(audio, info.lengthSeconds) || null,
+    size,
     disabled: !!note,
     note,
   });
@@ -1569,7 +1637,10 @@ async function downloadYoutube(tabId, key) {
       user_agent: navigator.userAgent,
       filename: `${name}.${!video ? "m4a" : isWebm(video) ? "webm" : "mp4"}`,
       media_type: "youtube",
-      media: { page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "", height: video?.height || 0, audio_only: !video },
+      media: {
+        page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "",
+        height: video?.height || 0, audio_only: !video, estimate: youtubeSize(yt.info, video, audio),
+      },
       youtube: spec,
     });
   } catch (e) {
@@ -1656,6 +1727,7 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
+  const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
   const privateTab = tab ? !!tab.incognito : await isIncognitoTab(tabId);
   let resp;
   try {
@@ -1674,13 +1746,13 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
         poster: /^https?:/i.test(poster || "") ? poster : "",
         height: parseInt(item.quality || item.qualityHint || "", 10) || 0,
         duration: Math.max(0, Math.round(item.duration || 0)),
-        estimate: Math.round(item.size || ((item.bandwidth || 0) * (item.duration || 0)) / 8) || null,
+        estimate: bytes,
         audio_only: !!item.audioOnly || isAudioFile(item),
       },
-      file_size: item.size || null,
+      file_size: estimated ? null : bytes,
       mime: item.mime || "",
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
-      audio_url: item.audioUrl || (pairedAudio(tabId, item) || {}).url || "",
+      audio_url: audioUrl,
       // The master playlist of an HLS quality: Klippo reads its audio languages and subtitles.
       master_url: item.kind === "hls" && /^https?:/i.test(item.parent || "") ? item.parent : "",
     });

@@ -645,7 +645,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            deferred: false,
+            ..Default::default()
         };
         let row = Row::new(video, Quality::Hd);
         let msg = row.message(true).unwrap();

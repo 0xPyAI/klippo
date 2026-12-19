@@ -101,7 +101,7 @@ impl NewAddress {
     pub fn label(&self) -> String {
         let title = if self.media.title.is_empty() { self.filename.as_deref().unwrap_or("Media") } else { &self.media.title };
         let hint = if self.media.format_id.is_empty() {
-            self.media.estimate.map(format_bytes).unwrap_or_default()
+            self.media.estimate.map(|n| format!("~{}", format_bytes(n))).unwrap_or_default()
         } else {
             self.media.format_id.clone()
         };

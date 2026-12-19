@@ -41,6 +41,8 @@ pub struct DownloadRequest {
     pub set_file_time: bool,
     /// Stream session for `DownloadKind::Youtube`.
     pub youtube: Option<YoutubeSpec>,
+    /// Estimated input bytes for streams before the final container is written.
+    pub stream_estimate: Option<u64>,
     /// Separate audio stream of an HLS or DASH-style video.
     pub audio_url: Option<String>,
     /// How `DownloadKind::Ftp` connects.
@@ -473,6 +475,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             grabber.set_master_url(req.master_url.clone());
             let control = grabber.control();
             let progress = grabber.progress();
+            progress.size_hint.store(req.stream_estimate.unwrap_or(0), Ordering::Relaxed);
             let (id, notes_sink) = (req.id, sink.clone());
             let job = async move {
                 if let Some(dir) = reset {
@@ -499,6 +502,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             grabber.set_request_options(req.request.clone());
             let control = grabber.control();
             let progress = grabber.progress();
+            progress.size_hint.store(req.stream_estimate.unwrap_or(0), Ordering::Relaxed);
             let (id, notes_sink, request) = (req.id, sink.clone(), req.request.clone());
             let job = async move {
                 if let Some(dir) = reset {

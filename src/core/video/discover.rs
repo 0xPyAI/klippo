@@ -15,6 +15,8 @@ pub struct Variant {
     pub ext: String,
     pub height: u32,
     pub bandwidth: u64,
+    /// HLS peak bandwidth can rank variants, but cannot predict their size.
+    pub peak_only: bool,
     pub bytes: Option<u64>,
     pub audio_only: bool,
     pub audio: Option<String>,
@@ -26,12 +28,19 @@ pub struct Variant {
 #[derive(Clone, Debug, Default)]
 pub struct Video {
     pub info: Media,
+    /// Keep fractional seconds for size estimates. The UI shows whole seconds.
+    pub duration_ms: u64,
     pub variants: Vec<Variant>,
     /// A flat playlist entry whose stream URLs should be resolved just before use.
     pub deferred: bool,
 }
 
 impl Video {
+    pub(super) fn set_duration(&mut self, seconds: f64) {
+        self.duration_ms = (seconds * 1000.).round() as u64;
+        self.info.duration = seconds.round() as u64;
+    }
+
     pub fn for_page(url: &Url) -> Self {
         Self { info: Media { page: url.to_string(), title: title(url), ..Default::default() }, ..Default::default() }
     }
@@ -45,7 +54,9 @@ impl Video {
         if let Some(format) = self.variants.get(i) {
             info.height = format.height;
             info.audio_only = format.audio_only;
-            info.estimate = format.bytes.or_else(|| estimate(format.bandwidth, info.duration)).or(info.estimate);
+            let millis = if self.duration_ms > 0 { self.duration_ms } else { info.duration.saturating_mul(1000) };
+            let projected = if format.peak_only { None } else { estimate(format.bandwidth, millis) };
+            info.estimate = format.bytes.or(projected).or(info.estimate);
             info.format_id.clone_from(&format.format_id);
         }
         info.normalize();
@@ -53,8 +64,15 @@ impl Video {
     }
 }
 
-pub(super) fn estimate(bps: u64, seconds: u64) -> Option<u64> {
-    bps.checked_mul(seconds).map(|bits| bits / 8).filter(|n| *n > 0)
+pub(super) fn estimate(bps: u64, millis: u64) -> Option<u64> {
+    bps.checked_mul(millis)?.checked_add(4000).map(|n| n / 8000).filter(|n| *n > 0)
+}
+
+pub(super) fn track_bandwidth(video: u64, audio: Option<u64>) -> u64 {
+    if video == 0 || audio == Some(0) {
+        return 0;
+    }
+    video.checked_add(audio.unwrap_or(0)).unwrap_or(0)
 }
 
 pub(super) fn title(url: &Url) -> String {
@@ -151,7 +169,7 @@ pub fn related(base: &Url, address: &str) -> Option<Url> {
 fn dash_video(text: &str, url: &Url) -> Result<Video, String> {
     let mpd = dash::parse(text, url).map_err(|e| e.to_string())?;
     let mut video = Video::for_page(url);
-    video.info.duration = mpd.duration.round() as u64;
+    video.set_duration(mpd.duration);
     let mut heights = HashSet::new();
     for rep in mpd.representations.iter().filter(|rep| rep.is_video()).take(256) {
         let (choice, audio) = mpd.choose(Some(rep.height), &[]).map_err(|e| e.to_string())?;
@@ -164,7 +182,7 @@ fn dash_video(text: &str, url: &Url) -> Result<Video, String> {
             url: address.into(),
             height: choice.height,
             stream: true,
-            bandwidth: choice.bandwidth.saturating_add(audio.map_or(0, |a| a.bandwidth)),
+            bandwidth: track_bandwidth(choice.bandwidth, audio.map(|a| a.bandwidth)),
             ext: if choice.mime.contains("webm") { "webm" } else { "mp4" }.into(),
             format_id: choice.id.clone(),
             ..Default::default()
@@ -209,7 +227,7 @@ fn hls_video(text: &str, url: &Url) -> Result<Video, String> {
             }
         }
     }
-    video.info.duration = seconds.round() as u64;
+    video.set_duration(seconds);
     if streams.is_empty() {
         let media = hls::media_playlist(text, url).map_err(|e| e.to_string())?;
         if media.live {
@@ -218,7 +236,7 @@ fn hls_video(text: &str, url: &Url) -> Result<Video, String> {
         if media.segments.is_empty() {
             return Err("The playlist has no media parts.".into());
         }
-        video.variants.push(Variant { url: url.to_string(), stream: true, ext: "mp4".into(), ..Default::default() });
+        video.variants.push(Variant { url: url.to_string(), stream: true, bytes: media.range_bytes(), ext: "mp4".into(), ..Default::default() });
     } else {
         for (attrs, target) in streams {
             let group = attr(attrs, "AUDIO");
@@ -228,13 +246,15 @@ fn hls_video(text: &str, url: &Url) -> Result<Video, String> {
                 .max_by_key(|(_, default, _)| default)
                 .map(|(_, _, u)| u.to_string());
             let height = attr(attrs, "RESOLUTION").and_then(|res| res.split_once(['x', 'X'])?.1.parse().ok()).unwrap_or_default();
-            let bandwidth = attr(attrs, "AVERAGE-BANDWIDTH").or_else(|| attr(attrs, "BANDWIDTH")).and_then(|n| n.parse().ok()).unwrap_or(0);
+            let average = attr(attrs, "AVERAGE-BANDWIDTH").and_then(|n| n.parse().ok()).filter(|&n| n > 0);
+            let bandwidth = average.or_else(|| attr(attrs, "BANDWIDTH").and_then(|n| n.parse().ok())).unwrap_or(0);
             video.variants.push(Variant {
                 url: target.into(),
                 stream: true,
                 ext: "mp4".into(),
                 height,
                 bandwidth,
+                peak_only: average.is_none(),
                 audio: sound,
                 master: Some(url.to_string()),
                 ..Default::default()
@@ -385,6 +405,7 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
                     Ok(child) => {
                         if item.info.duration == 0 {
                             item.info.duration = child.info.duration;
+                            item.duration_ms = child.duration_ms;
                         }
                         for mut child_v in child.variants {
                             if child_v.height == 0 && !child_v.audio_only {
@@ -417,12 +438,19 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
             continue;
         }
         item.variants = variants;
-        let choice = &item.variants[item.preferred(quality)];
+        let index = item.preferred(quality);
+        let choice = &item.variants[index];
         if budget > 0 && item.info.duration == 0 && choice.master.is_some() {
             budget -= 1;
             if let Some(url) = web_url(&choice.url) {
                 match manifest(client, &url, options).await {
-                    Ok(child) => item.info.duration = child.info.duration,
+                    Ok(child) => {
+                        item.info.duration = child.info.duration;
+                        item.duration_ms = child.duration_ms;
+                        if choice.audio.is_none() {
+                            item.variants[index].bytes = child.variants.first().and_then(|v| v.bytes);
+                        }
+                    }
                     Err(error) if error == hls::LIVE_STREAM || error.contains("Protected") => {
                         failed = Some(error);
                         item.variants.clear();
@@ -579,6 +607,23 @@ mod tests {
     }
 
     #[test]
+    fn playlist_estimates_keep_fractional_time_and_ignore_peak_only_rates() {
+        let url = Url::parse("https://media.example.org/index.m3u8").unwrap();
+        let mut video = hls_video(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3145728,AVERAGE-BANDWIDTH=2097152,RESOLUTION=1280x720\nvideo.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=1572864,RESOLUTION=854x480\nlow.m3u8\n", &url,
+        ).unwrap();
+        video.set_duration(10.25);
+        assert_eq!(video.metadata(0).estimate, Some(2_686_976));
+        assert_eq!(video.metadata(1).estimate, None);
+        assert_eq!(video.variants[1].bandwidth, 1_572_864);
+        let ranged = hls_video("#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:1024@0\nv.ts\n#EXT-X-ENDLIST", &url).unwrap();
+        assert_eq!(ranged.metadata(0).estimate, Some(1024));
+        assert_eq!(track_bandwidth(800_000, Some(128_000)), 928_000);
+        assert_eq!(track_bandwidth(800_000, Some(0)), 0);
+    }
+
+    #[test]
     fn discovery_blocks_private_destinations_and_bad_playlist_references() {
         let url = Url::parse("https://media.example.org/m.m3u").unwrap();
         for entry in [
@@ -619,7 +664,7 @@ mod tests {
                 let (mime,body)=match req.split_whitespace().nth(1).unwrap(){
                     "/watch"=>("text/html","<title>Demo</title><video src='live.m3u8'></video><video src='master.m3u8'></video>"),
                     "/live.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n"),
-                    "/master.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"audio\"\nsmall.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1920x1080,AUDIO=\"audio\"\nlarge.m3u8\n"),
+                    "/master.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"audio\"\nsmall.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1200000,RESOLUTION=1920x1080,AUDIO=\"audio\"\nlarge.m3u8\n"),
                     "/large.m3u8"=>("application/vnd.apple.mpegurl","#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n#EXT-X-ENDLIST\n"),
                     "/direct"=>("video/mp4","mp4"),
                     other=>panic!("Unexpected request {other}")

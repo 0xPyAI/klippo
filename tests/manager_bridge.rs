@@ -88,6 +88,7 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         ignore_time_changes: true,
         set_file_time: false,
         youtube: None,
+        stream_estimate: None,
         audio_url: None,
         ftp: Default::default(),
         ts_to_mp4: true,
@@ -247,6 +248,7 @@ fn bridge_runs_hls_streams() {
     let target = dir.path().join("stream.ts");
     let mut req = request(9, &format!("http://{}/live/index.m3u8", addr), target.clone());
     req.kind = DownloadKind::Hls;
+    req.stream_estimate = Some(12_000); // deliberately different from the 7000-byte output
 
     let bridge = DownloadManagerBridge::new();
     bridge.start_download(req);

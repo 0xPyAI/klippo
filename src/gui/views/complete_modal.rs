@@ -36,8 +36,7 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
                 }
                 ui.vertical(|ui| {
                     ui.add(egui::Label::new(RichText::new(&item.filename).font(crate::gui::theme::semibold(16.))).truncate()).on_hover_text(&item.filename);
-                    let bytes = std::fs::metadata(&item.save_path).map(|m| m.len()).ok().or(item.total_size);
-                    let text = match bytes {
+                    let text = match item.total_size {
                         Some(b) => format!("Downloaded {} ({} Bytes)", item.size_string(), group_digits(b)),
                         None => format!("Downloaded {}", item.size_string()),
                     };

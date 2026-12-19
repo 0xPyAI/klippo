@@ -39,6 +39,7 @@
       height: f.height || 0,
       fps: f.fps || 0,
       bitrate: f.bitrate || 0,
+      averageBitrate: f.averageBitrate || 0,
       lmt: String(f.lastModified || "0"),
       xtags: f.xtags || "",
       size: f.contentLength ? Number(f.contentLength) : null,

@@ -441,12 +441,23 @@ impl DownloadItem {
 
     pub fn size_string(&self) -> String {
         match self.total_size {
-            Some(total) if self.kind == DownloadKind::Hls && self.status != DownloadStatus::Completed => {
+            Some(total) if matches!(self.kind, DownloadKind::Hls | DownloadKind::Youtube) && !self.status.has_finished_file() => {
                 format!("~{}", format_bytes(total))
             }
             Some(total) => format_bytes(total),
             None if self.downloaded_bytes > 0 => format!("{}+", format_bytes(self.downloaded_bytes)),
             None => "Unknown".to_string(),
+        }
+    }
+
+    /// The final path may have changed after a move or remux. A multi-file
+    /// torrent ends in a directory, so keep the transfer's byte count there.
+    fn record_saved_size(&mut self) {
+        let size = fs::metadata(&self.save_path).ok().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(self.downloaded_bytes);
+        self.downloaded_bytes = size;
+        self.total_size = Some(size);
+        if self.media.estimate.is_some() {
+            self.media.estimate = Some(size);
         }
     }
 
@@ -1276,8 +1287,11 @@ pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;
+    const TB: u64 = 1024 * GB;
 
-    if bytes >= GB {
+    if bytes >= TB {
+        format!("{:.2} TB", bytes as f64 / TB as f64)
+    } else if bytes >= GB {
         format!("{:.2} GB", bytes as f64 / GB as f64)
     } else if bytes >= MB {
         format!("{:.2} MB", bytes as f64 / MB as f64)
@@ -2911,7 +2925,7 @@ impl KlippoApp {
             private: msg.private,
             media: msg.media.clone(),
             explicit_dir: msg.dir.is_some(),
-            total_size: youtube.as_ref().and_then(YoutubeSpec::total_size),
+            total_size: youtube.as_ref().and_then(YoutubeSpec::total_size).or(msg.media.estimate),
             resumable: youtube.is_some(),
             youtube,
             audio_url: msg.audio_url.clone(),
@@ -2973,6 +2987,7 @@ impl KlippoApp {
             ignore_time_changes: self.settings.ignore_time_changes,
             set_file_time: self.settings.set_file_time_from_server,
             youtube: item.youtube.clone(),
+            stream_estimate: item.media.estimate,
             audio_url: item.audio_url.clone(),
             ftp,
             ts_to_mp4: self.settings.ts_to_mp4,
@@ -3275,7 +3290,9 @@ impl KlippoApp {
                     }
                     if let Some(item) = self.item_mut(id) {
                         item.downloaded_bytes = downloaded;
-                        if total.is_some() {
+                        let outgrown = matches!(item.kind, DownloadKind::Hls | DownloadKind::Youtube)
+                            && item.total_size.is_some_and(|n| downloaded >= n);
+                        if total.is_some() || outgrown {
                             item.total_size = total;
                         }
                         item.speed_bps = speed_bps;
@@ -3424,9 +3441,7 @@ impl KlippoApp {
             item.speed_bps = 0.0;
             item.eta_seconds = None;
             item.retries_done = 0;
-            if let Some(total) = item.total_size {
-                item.downloaded_bytes = total;
-            }
+            item.record_saved_size();
         }
         if !self.check_before_open(id) {
             self.finish_checked_file(id, true);
@@ -3908,6 +3923,40 @@ mod tests {
         dialog.close();
         assert!(!dialog.open && !dialog.choosing_queue && !dialog.private);
         assert!(dialog.urls_text.is_empty() && dialog.pattern.is_empty() && dialog.username.is_empty() && dialog.password.is_empty());
+    }
+
+    #[test]
+    fn finished_video_sizes_follow_the_saved_file_even_after_a_remux() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("finished.mp4");
+        let mut item: DownloadItem = serde_json::from_value(serde_json::json!({
+            "id": 1, "url": "https://media.example/movie", "filename": "finished.mp4", "save_path": path,
+            "category": "Video", "kind": "Hls", "total_size": 2686976, "media": {"estimate": 2686976},
+            "downloaded_bytes": 2686976, "status": "Downloading", "speed_bps": 0.0, "eta_seconds": null,
+            "date_added": "", "resumable": false, "connections": 8, "segments": [], "error_message": null
+        })).unwrap();
+        assert_eq!(item.size_string(), "~2.56 MB");
+        item.kind = DownloadKind::Youtube;
+        assert_eq!(item.size_string(), "~2.56 MB");
+        item.kind = DownloadKind::Hls;
+        fs::File::create(&path).unwrap().set_len(1572864).unwrap();
+        item.record_saved_size();
+        for status in [DownloadStatus::Verifying, DownloadStatus::Blocked, DownloadStatus::Completed] {
+            item.status = status;
+            assert_eq!(item.size_string(), "1.50 MB");
+        }
+        assert_eq!(item.total_size, Some(1572864));
+        assert_eq!(item.downloaded_bytes, 1572864);
+        assert_eq!(item.media.estimate, item.total_size);
+        fs::write(&path, []).unwrap();
+        item.record_saved_size();
+        assert_eq!(item.size_string(), "0 B");
+
+        item.kind = DownloadKind::Torrent;
+        item.save_path = dir.path().to_path_buf();
+        item.downloaded_bytes = 123456;
+        item.record_saved_size();
+        assert_eq!(item.total_size, Some(123456));
     }
 
     #[test]

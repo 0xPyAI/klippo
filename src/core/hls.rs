@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -74,6 +74,44 @@ pub struct MediaPlaylist {
     pub live: bool,
 }
 
+impl MediaPlaylist {
+    /// Only a playlist with a length for every part describes its total bytes.
+    pub(crate) fn range_bytes(&self) -> Option<u64> {
+        self.init
+            .iter()
+            .chain(&self.segments)
+            .try_fold(0u64, |sum, part| sum.checked_add(part.byte_range?.1))
+            .filter(|&n| n > 0)
+    }
+}
+
+/// A video segment and an audio segment can differ greatly in size. Sample
+/// finished segments of each track separately, counting initialization once.
+#[derive(Debug, Default)]
+struct TrackProgress {
+    segments: u64,
+    has_init: bool,
+    init_bytes: u64,
+    done: u64,
+    bytes: u64,
+}
+
+impl TrackProgress {
+    fn new(playlist: &MediaPlaylist) -> Self {
+        Self { segments: playlist.segments.len() as u64, has_init: playlist.init.is_some(), ..Self::default() }
+    }
+
+    fn estimate(&self) -> Option<u64> {
+        if self.segments == 0 {
+            return Some(0);
+        }
+        if self.done < self.segments.min(3) {
+            return None;
+        }
+        self.bytes.checked_mul(self.segments)?.checked_div(self.done)?.checked_add(self.init_bytes)
+    }
+}
+
 /// Live counters for progress displays.
 #[derive(Debug, Default)]
 pub struct HlsProgress {
@@ -82,8 +120,11 @@ pub struct HlsProgress {
     pub total_parts: AtomicUsize,
     pub done_parts: AtomicUsize,
     pub bytes: AtomicU64,
-    /// Exact final size when the source tells it (YouTube streams); 0 = unknown.
+    /// Known transfer length, before any remux. Zero means unknown.
     pub known_total: AtomicU64,
+    /// Playlist or browser estimate. Used only for display and ETA.
+    pub(crate) size_hint: AtomicU64,
+    tracks: Mutex<[TrackProgress; 2]>,
 }
 
 impl HlsProgress {
@@ -99,23 +140,50 @@ impl HlsProgress {
         }
     }
 
-    /// Final size estimate from the average part size so far.
+    fn begin_playlists(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>) {
+        let total = video.range_bytes().and_then(|n| match audio {
+            Some(a) => n.checked_add(a.range_bytes()?),
+            None => Some(n),
+        });
+        self.known_total.store(total.unwrap_or(0), Ordering::Relaxed);
+        *self.tracks.lock().unwrap() = [TrackProgress::new(video), audio.map(TrackProgress::new).unwrap_or_default()];
+        self.done_parts.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+    }
+
+    fn finish_part(&self, stream: Stream, index: usize, bytes: u64) {
+        let mut tracks = self.tracks.lock().unwrap();
+        let track = &mut tracks[stream as usize];
+        if index == 0 && track.has_init {
+            track.init_bytes = bytes;
+        } else {
+            track.done += 1;
+            track.bytes = track.bytes.saturating_add(bytes);
+        }
+        self.done_parts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// In-flight bytes contribute to transfer speed, never to the average
+    /// segment size. Prefer a full-playlist estimate over an early sample.
     pub fn estimated_total(&self) -> Option<u64> {
         let known = self.known_total.load(Ordering::Relaxed);
         if known > 0 {
             return Some(known);
         }
-        let done = self.done_parts.load(Ordering::Relaxed) as u64;
-        let total = self.total_parts.load(Ordering::Relaxed) as u64;
-        if done == 0 || total == 0 {
-            return None;
-        }
         let bytes = self.bytes.load(Ordering::Relaxed);
-        if done >= total {
-            Some(bytes)
-        } else {
-            Some(bytes / done * total)
+        let total = self.total_parts.load(Ordering::Relaxed);
+        if total > 0 && self.done_parts.load(Ordering::Relaxed) >= total {
+            return Some(bytes);
         }
+        let hint = self.size_hint.load(Ordering::Relaxed);
+        if hint > bytes {
+            return Some(hint);
+        }
+        let tracks = self.tracks.lock().unwrap();
+        let estimate = tracks[0].estimate()?.checked_add(tracks[1].estimate()?)?;
+        // If the estimate is already too small, show bytes received until the
+        // next sample instead of reporting 100% with unfinished parts.
+        (estimate > bytes).then_some(estimate)
     }
 }
 
@@ -419,8 +487,7 @@ impl HLSGrabber {
             }
         }
         self.progress.total_parts.store(parts.len(), Ordering::Relaxed);
-        self.progress.done_parts.store(0, Ordering::Relaxed);
-        self.progress.bytes.store(0, Ordering::Relaxed);
+        self.progress.begin_playlists(&video, audio.as_ref());
 
         // AES-128 keys, fetched once each.
         let mut keys: HashMap<String, [u8; 16]> = HashMap::new();
@@ -445,7 +512,7 @@ impl HLSGrabber {
                     return Err(resume::CHANGED.into());
                 }
                 self.progress.bytes.fetch_add(meta.len(), Ordering::Relaxed);
-                self.progress.done_parts.fetch_add(1, Ordering::Relaxed);
+                self.progress.finish_part(*stream, *idx, meta.len());
                 continue;
             }
 
@@ -459,6 +526,7 @@ impl HLSGrabber {
             let progress = self.progress.clone();
             let mut stop_rx = self.cancel_rx.clone();
             let label = format!("{}{}", stream.prefix(), idx);
+            let (stream, idx) = (*stream, *idx);
             let keys = keys.clone();
             tasks.spawn(async move {
                 let _permit = permit;
@@ -476,8 +544,8 @@ impl HLSGrabber {
                         _ = wait_for_true(&mut stop_rx) => return Ok(()),
                     };
                     match res {
-                        Ok(()) => {
-                            progress.done_parts.fetch_add(1, Ordering::Relaxed);
+                        Ok(received) => {
+                            progress.finish_part(stream, idx, received);
                             return Ok(());
                         }
                         Err(PartError::Stop(e)) => return Err(format!("Segment {label} failed: {e}")),
@@ -704,7 +772,7 @@ async fn fetch_part(
     path: &Path,
     progress: &HlsProgress,
     keys: &HashMap<String, [u8; 16]>,
-) -> Result<(), PartError> {
+) -> Result<u64, PartError> {
     let mut req = request.get(client, &part.url);
     let range = if let Some((start, len)) = part.byte_range {
         let end = len.checked_sub(1).and_then(|n| start.checked_add(n)).ok_or_else(|| PartError::Stop("Invalid byte range".into()))?;
@@ -764,7 +832,8 @@ async fn fetch_part(
         }
     }
     drop(file);
-    fs::rename(&tmp, path).map_err(|e| PartError::Stop(e.to_string()))
+    fs::rename(&tmp, path).map_err(|e| PartError::Stop(e.to_string()))?;
+    Ok(received)
 }
 
 pub(crate) enum Playlist {
@@ -1048,6 +1117,48 @@ mod tests {
             Playlist::Master { audio, .. } => assert_eq!(audio.as_deref(), Some("https://x/ex/a1/prog_index.m3u8")),
             Playlist::Media(_) => panic!("expected master playlist"),
         }
+    }
+
+    #[test]
+    fn progress_uses_completed_media_parts_and_tracks_audio_separately() {
+        let part = HlsSegment { url: "https://media.example/part".into(), byte_range: None, key: None };
+        let video = MediaPlaylist { init: Some(part.clone()), segments: vec![part.clone(); 10], live: false };
+        let audio = MediaPlaylist { init: None, segments: vec![part; 5], live: false };
+        let progress = HlsProgress::default();
+        progress.total_parts.store(16, Ordering::Relaxed);
+        progress.begin_playlists(&video, Some(&audio));
+        progress.finish_part(Stream::Video, 0, 100);
+        // The first few video parts and several concurrent requests are in flight.
+        progress.bytes.store(5200, Ordering::Relaxed);
+        for i in 1..=3 {
+            progress.finish_part(Stream::Video, i, 1000);
+        }
+        assert_eq!(progress.estimated_total(), None, "no audio measured yet");
+        for i in 0..3 {
+            progress.finish_part(Stream::Audio, i, 80);
+        }
+        assert_eq!(progress.estimated_total(), Some(10500));
+        progress.size_hint.store(15000, Ordering::Relaxed);
+        assert_eq!(progress.estimated_total(), Some(15000));
+        progress.bytes.store(17500, Ordering::Relaxed);
+        assert_eq!(progress.estimated_total(), None, "discard estimates overtaken by the transfer");
+    }
+
+    #[test]
+    fn complete_ranges_override_estimates_only_when_both_tracks_are_known() {
+        let base = Url::parse("https://media.example/video.m3u8").unwrap();
+        let video = media_playlist(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"v.mp4\",BYTERANGE=\"128@0\"\n#EXT-X-BYTERANGE:2000@128\nv.mp4\n#EXT-X-BYTERANGE:1500\nv.mp4\n#EXT-X-ENDLIST",
+            &base,
+        ).unwrap();
+        let mut audio = media_playlist("#EXTM3U\n#EXT-X-BYTERANGE:400@0\na.mp4\n#EXT-X-ENDLIST", &base).unwrap();
+        let progress = HlsProgress::default();
+        progress.size_hint.store(6000, Ordering::Relaxed);
+        progress.begin_playlists(&video, Some(&audio));
+        assert_eq!(progress.estimated_total(), Some(4028));
+        audio.segments[0].byte_range = None;
+        progress.begin_playlists(&video, Some(&audio));
+        assert_eq!(progress.estimated_total(), Some(6000));
     }
 
     #[test]
