@@ -1488,6 +1488,7 @@ pub enum AddStep {
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
     pub(crate) torrent_session: crate::core::resume::PrivateSession,
+    pub reveal_url: bool,
     pub media: crate::core::video::Media,
     pub space: super::video::SpaceCheck,
     pub private: bool,
@@ -1553,6 +1554,24 @@ pub struct AddDialog {
 }
 
 impl AddDialog {
+    fn clear_capture(&mut self) {
+        self.cookies = None;
+        self.referer = None;
+        self.browser_proxy = None;
+        self.user_agent = None;
+        self.from_browser = false;
+        self.youtube = None;
+        self.audio_url = None;
+        self.post_data = None;
+        self.post_type = None;
+        self.master_url = None;
+        if self.step == AddStep::Info {
+            self.username.clear();
+            self.password.clear();
+            self.auth_enabled = false;
+        }
+    }
+
     /// A remembered overwrite preference applies to the exact address only.
     pub fn duplicate_choice(&self, existing: u64, exact: bool) -> DuplicateAction {
         if !exact && self.dup_action == DuplicateAction::Overwrite && self.overwrite_confirmed != Some(existing) {
@@ -2292,10 +2311,10 @@ impl KlippoApp {
     fn prepare_add_dialog(&mut self, msg: &IpcMessage) {
         self.reset_add_dialog();
         self.add.url = msg.url.trim().to_string();
+        self.on_add_url_changed();
         self.add.referer = msg.referer.clone();
         self.add.cookies = msg.cookies.clone();
         self.add.user_agent = msg.user_agent.clone();
-        self.on_add_url_changed();
         self.add.media = msg.media.clone();
         if let Some(yt) = &msg.youtube {
             self.add.media.read_youtube(yt);
@@ -2385,12 +2404,7 @@ impl KlippoApp {
             self.add.category = Category::Video;
             self.update_add_dir_for_category();
         }
-        // A recorded YouTube session, audio stream or form belongs to the address it came with.
-        self.add.youtube = None;
-        self.add.audio_url = None;
-        self.add.post_data = None;
-        self.add.post_type = None;
-        self.add.master_url = None;
+        self.add.clear_capture();
         self.add.tracks = crate::gui::streams::TracksState::Idle;
         self.add.torrent = crate::gui::torrents::TorrentProbe::Idle;
         self.add.torrent_session = Default::default();
@@ -4093,6 +4107,21 @@ mod tests {
         let saved = serde_json::to_string(&history(&list)).unwrap();
         assert!(saved.contains("y.zip"));
         assert!(!saved.contains("private-secret") && !saved.contains("x.zip"));
+    }
+
+    #[test]
+    fn changing_a_captured_link_drops_its_login_form_and_session() {
+        let mut add = AddDialog {
+            step: AddStep::Info, cookies: Some("private=1".into()), referer: Some("page".into()), private: true,
+            username: "account".into(), password: "secret".into(), auth_enabled: true, from_browser: true,
+            post_data: Some("secret".into()), audio_url: Some("audio".into()), browser_proxy: Some("proxy".into()),
+            ..Default::default()
+        };
+        add.clear_capture();
+        assert!(add.cookies.is_none() && add.referer.is_none() && add.post_data.is_none());
+        assert!(add.browser_proxy.is_none() && add.audio_url.is_none() && !add.from_browser);
+        assert!(add.username.is_empty() && add.password.is_empty() && !add.auth_enabled);
+        assert!(add.private);
     }
 
     #[test]

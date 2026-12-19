@@ -194,7 +194,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             ui.horizontal(|ui| {
                 let url = ui.add_sized([label_w, 20.0], egui::Label::new("URL"));
                 let edit = fixed_width(ui, f32::INFINITY, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut app.add.url).margin(theme::EDIT_MARGIN).desired_width(f32::INFINITY))
+                    super::dialog_ui::address_field(ui, &mut app.add.url, &mut app.add.reveal_url, app.add.private, app.add.started_id.is_none())
                 })
                 .labelled_by(url.id);
                 if edit.changed() {
@@ -433,9 +433,12 @@ fn torrent_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
 /// Server problems, stream kinds and duplicates, under the fields.
 fn privacy_choice(app: &mut KlippoApp, ui: &mut egui::Ui) {
     let started = app.add.started_id.is_some();
-    ui.add_enabled(!started, egui::Checkbox::new(&mut app.add.private, "Private download"))
+    if ui.add_enabled(!started, egui::Checkbox::new(&mut app.add.private, "Private download"))
         .on_hover_text("Keep this file out of saved history and exports. It cannot resume after exiting Klippo.")
-        .on_disabled_hover_text("This download already started. Turn off early start to choose privacy before downloading.");
+        .on_disabled_hover_text("This download already started. Turn off early start to choose privacy before downloading.").changed()
+    {
+        app.add.reveal_url = false;
+    }
 }
 
 fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
