@@ -228,6 +228,20 @@ version differs after an update, reload the bundled extension or extract
 the new ZIP into the folder your browser uses. Reload the extension and
 refresh any video tabs that were already open.
 
+### TorUpload downloads
+
+Use the [updated browser extension](extension/README.md#torupload-downloads)
+with **Capture downloads** on. Open the file page in your browser, complete
+the site's checks and start the download there. Watch progress in the
+browser. When the file finishes, Klippo imports it into its category folder
+and lists it as complete. The browser handles the transfer, so Klippo's
+connection count, speed limit and queue controls do not apply to it.
+
+The extension in this source tree works with the 1.9.3 desktop app. The
+extension bundled in the 1.9.3 installer predates this fix. The updated
+desktop source also recognizes pasted TorUpload file pages and offers
+**Open in browser**, or **Copy link for private window** in private mode.
+
 ### Uninstall or start fresh
 
 Finish active downloads and exit Klippo from the system tray. In Windows
@@ -590,7 +604,9 @@ older version, upgrade first to use this option.
     list. Web pages that the browser saves stay in the browser.
   - files named only by the server (`download.php?id=7` with
     Content-Disposition) and redirected addresses;
-  - **forms that answer with a file** (POST): the extension keeps the form's
+  - [**TorUpload**](#torupload-downloads) files finish in the browser and
+    enter Klippo without a second request to the file server.
+  - **Other forms that answer with a file** (POST): the extension keeps the form's
     fields, and Klippo sends the same POST again for the file;
   - **files that a page makes itself** (`blob:` and `data:` addresses), which
     no download manager can fetch: the browser saves them, then Klippo moves

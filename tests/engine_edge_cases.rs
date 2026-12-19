@@ -227,6 +227,50 @@ async fn serve_form(data: Arc<Vec<u8>>, fields: &'static str) -> (SocketAddr, Ar
 }
 
 #[tokio::test]
+async fn torupload_pages_and_expired_redirects_never_complete_as_archives() {
+    use klippo::core::ProxyConfig;
+
+    // Every request goes to a local fixture, including the redirected file server.
+    const REDIRECT: &str = "302 Found\r\nLocation: http://files.example.org/sample.zip\r\nContent-Length: 0\r\n\r\n";
+    const FILE: &str = "200 OK\r\nContent-Type: application/zip\r\nContent-Length: 6\r\n\r\nPKdata";
+    const HTML: &str = "200 OK\r\nContent-Type: Text/HTML; charset=UTF-8\r\nContent-Length: 6\r\n\r\n<html>";
+    for (path, replies, valid) in [
+        ("filedl/sample#fragment", vec![], false),
+        ("d/file.zip", vec![HTML], false),
+        ("d/file.zip", vec![REDIRECT, FILE, HTML], false),
+        ("d/file.zip", vec![REDIRECT, FILE, FILE], true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for reply in replies {
+                let (mut socket, _) = proxy.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                let (status, headers) = reply.split_once("\r\n").unwrap();
+                socket.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}").as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let url = format!("http://torupload.com/{path}");
+        let mut engine = DownloadEngine::new(&url, Some(dir.path()), Some("sample.zip"), 1, 0);
+        engine.set_proxy(Some(ProxyConfig { http: Some(address), ..Default::default() }));
+        engine.set_max_retries(0);
+        let result = tokio::time::timeout(Duration::from_secs(5), engine.run()).await.unwrap();
+        let bytes = fs::read(dir.path().join("sample.zip")).unwrap_or_default();
+        if valid {
+            result.unwrap();
+            assert_eq!(bytes, b"PKdata");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("TorUpload"), "{path}");
+            assert!(!bytes.starts_with(b"<html>"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_form_download_sends_the_post_again() {
     let data = payload(700_000);
     let (addr, posts) = serve_form(data.clone(), "token=abc&kind=csv").await;

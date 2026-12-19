@@ -30,14 +30,14 @@ function element() {
   };
 }
 
-async function popup({ visible = false, items = [], send = () => ({ ok: true }), save = async () => {} } = {}) {
+async function popup({ url, visible = false, items = [], send = () => ({ ok: true }), save = async () => {} } = {}) {
   const doc = element();
   doc.getElementById = doc.querySelector;
   const el = (id) => doc.getElementById(id);
   el("stream").content = { firstElementChild: { cloneNode: element } };
   let listener;
   const browser = {
-    tabs: { query: async () => [{ id: 42 }] },
+    tabs: { query: async () => [{ id: 42, url }] },
     storage: { local: { get: async () => ({ showMedia: visible }), set: save } },
     runtime: {
       onMessage: { addListener: (handler) => { listener = handler; } },
@@ -52,6 +52,16 @@ async function popup({ visible = false, items = [], send = () => ({ ok: true }),
   await vm.runInNewContext(script, { document: doc, window, browser, URL });
   return { el, window, update: (items, tabId = 42) => listener({ type: "klippo-popup-media", tabId, items }) };
 }
+
+test("TorUpload explains the browser transfer without showing the file address", async () => {
+  const { el } = await popup({ url: "https://www.torupload.com/filedl/sample#fragment" });
+  assert.match(el("captureHint").textContent, /after your browser finishes/);
+  assert.doesNotMatch(el("captureHint").textContent, /sample|fragment/);
+  for (const url of ["https://torupload.com.example.org/filedl/sample", "https://torupload.com:80@other.example/filedl/sample"]) {
+    const other = await popup({ url });
+    assert.equal(other.el("captureHint").textContent, undefined);
+  }
+});
 
 test("the media list starts hidden, follows the current tab and never renders signed links as labels", async () => {
   let saved;

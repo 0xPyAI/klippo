@@ -92,6 +92,12 @@ function render(items) {
 async function loadMedia() {
   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
   tabId = tab?.id ?? null;
+  try {
+    const url = new URL(tab?.url);
+    if (/^https?:$/.test(url.protocol) && /(^|\.)torupload\.com\.?$/i.test(url.hostname)) {
+      byId("captureHint").textContent = "TorUpload files appear in Klippo after your browser finishes saving them.";
+    }
+  } catch {} // The browser can omit the address for a restricted tab.
   const media = await send({ type: "get-media", tabId });
   // New media can arrive while the initial request is in flight.
   if (!receivedUpdate) render(media?.items || []);

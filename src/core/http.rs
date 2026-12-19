@@ -164,6 +164,40 @@ impl RequestOptions {
     }
 }
 
+pub(crate) const TORUPLOAD_HELP: &str =
+    "Complete TorUpload’s download steps in your browser. With capture enabled, Klippo imports the file when the browser finishes.";
+
+fn torupload_host(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.');
+            host == "torupload.com" || host.ends_with(".torupload.com")
+        })
+}
+
+/// These are interactive file pages, including when the address has a fragment.
+pub(crate) fn torupload_page(address: &str) -> bool {
+    let Ok(url) = url::Url::parse(address.trim()) else { return false };
+    if !torupload_host(&url) || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let path = url.path().trim_end_matches('/');
+    let Some((prefix, id)) = path.rsplit_once('/') else { return false };
+    matches!(prefix, "/filedl" | "/file") && !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+pub(crate) fn torupload_address(address: &str) -> bool {
+    url::Url::parse(address).is_ok_and(|url| torupload_host(&url))
+}
+
+/// An expired file link can return an HTML page with a successful HTTP status.
+pub(crate) fn torupload_html(from_torupload: bool, response: &reqwest::Response) -> bool {
+    let mime = response.headers().get(CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let mime = mime.split(';').next().unwrap_or("").trim();
+    (mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml"))
+        && (from_torupload || torupload_host(response.url()))
+}
+
 /// Short readable text for a reqwest error (timeouts, refused connections, ...).
 pub fn describe_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
@@ -466,6 +500,17 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torupload_pages_are_distinct_from_files_and_other_hosts() {
+        assert!(torupload_page("https://torupload.com/filedl/sample_42#fragment"));
+        assert!(torupload_page("https://www.torupload.com/file/sample-42/?source=test"));
+        assert!(!torupload_page("https://torupload.com/file/report.zip"));
+        assert!(!torupload_page("https://cdn.torupload.com/d/sample_42/report.zip"));
+        assert!(!torupload_page("https://nottorupload.com/file/sample"));
+        assert!(!torupload_page("https://torupload.com.example.org/filedl/sample"));
+        assert!(!torupload_page("https://torupload.com@other.example.org/filedl/sample"));
+    }
 
     #[test]
     fn content_disposition_variants() {

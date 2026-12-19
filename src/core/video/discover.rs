@@ -487,6 +487,9 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
 
 async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::Preferences, flat: bool) -> Result<Vec<Video>, String> {
     let url = web_url(address).ok_or("Enter an HTTP or HTTPS link without a password.")?;
+    if http::torupload_page(address) {
+        return Err(http::TORUPLOAD_HELP.into());
+    }
     let client = client(options)?;
     // Only look up the helper when needed. Pass the resolved command through to
     // the extractor so a second search cannot pick a different installation.

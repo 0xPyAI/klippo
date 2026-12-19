@@ -79,7 +79,8 @@ form's fields.
   "Download File Info" dialog, in front of the browser (the main window
   stays in the notification area). Sites in the exception list and web
   pages that the browser saves stay in the browser.
-- **Forms that answer with a file** (POST, for example "Export to CSV"): the
+- **TorUpload** files [finish in the browser](#torupload-downloads) before Klippo imports them.
+- **Other forms that answer with a file** (POST, for example "Export to CSV"): the
   extension keeps the form's fields for two minutes, and Klippo sends the
   same POST again for the file.
 - **Files that a page makes** (`blob:` and `data:` addresses, for example a
@@ -111,7 +112,7 @@ form's fields.
   next to a stream. If Klippo cannot take it, the row shows an error and a
   **Retry** button.
 - Right-click a link, video, audio or image and pick **Download with Klippo**
-  to send it in all cases.
+  to send it. For a TorUpload file page, this opens the page in your browser.
 - **Magnet links:** a click on a magnet link goes to Klippo when Options >
   Downloads > BitTorrent > "Take over magnet links in the browser" is on
   (Klippo shows the torrent's files in "Download File Info"). An older Klippo
@@ -119,6 +120,27 @@ form's fields.
   does not answer, the browser opens the link as before. A .torrent download
   goes to Klippo like any other download.
 - When Klippo cannot be reached, the browser keeps the download.
+
+### TorUpload downloads
+
+Use the updated [Chromium](chromium/) or [Firefox](firefox/) extension
+with the 1.9.3 desktop app. The ZIP exported by that installer contains
+the older browser code. In Brave, load the updated Chromium folder from
+`brave://extensions/` or reload the extension if it already uses that folder.
+
+1. Check that the popup shows **Connected** and **Capture downloads** is on.
+2. Open the TorUpload file page and follow the site's prompts. Complete
+   any CAPTCHA and wait for the final download button.
+3. Start the download normally and follow progress in the browser.
+   Klippo skips the initial **Download File Info** dialog for this transfer.
+4. Once the browser finishes saving the file, Klippo imports it under its
+   final filename. If Klippo is offline or declines the file, check your
+   browser's downloads list. Interrupted downloads stay in the browser.
+
+This preserves the original request without repeating the form or
+fetching a temporary link twice. The extension remembers pending imports
+in browser session memory so they survive a background worker restart.
+Keep the browser running and capture enabled until the file finishes.
 
 ### Chapters and live recording in 1.9.3
 

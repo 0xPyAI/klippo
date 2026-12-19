@@ -567,9 +567,21 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
             if button(ui, true, "Back").clicked() {
                 action = Action::Back;
             }
-            if view.rows.is_empty() && view.work.is_none() && video::web_url(&view.url).is_some() && button(ui, true, "File info").clicked()
-            {
-                action = Action::File;
+            if view.rows.is_empty() && view.work.is_none() && video::web_url(&view.url).is_some() {
+                if http::torupload_page(&view.url) {
+                    if view.private {
+                        if button(ui, true, "Copy link for private window").clicked() {
+                            ctx.copy_text(view.url.trim().to_string());
+                        }
+                    } else if primary_button(ui, true, "Open in browser").clicked() {
+                        match open::that(view.url.trim()) {
+                            Ok(()) => action = Action::Close,
+                            Err(_) => view.error = Some("Could not open the browser. Copy the link into your browser.".into()),
+                        }
+                    }
+                } else if button(ui, true, "File info").clicked() {
+                    action = Action::File;
+                }
             }
             right_buttons(ui, |ui| {
                 if !view.rows.is_empty() && view.work.is_none() {
