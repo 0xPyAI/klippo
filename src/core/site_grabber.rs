@@ -359,7 +359,7 @@ pub fn page_links(html: &str, page: &Url) -> Vec<Url> {
 }
 
 /// Position of the ASCII text `needle` in `hay`, in upper or lower case.
-fn find_ignore_case(hay: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_ignore_case(hay: &str, needle: &str) -> Option<usize> {
     let (h, n) = (hay.as_bytes(), needle.as_bytes());
     if n.is_empty() || h.len() < n.len() {
         return None;
@@ -368,7 +368,7 @@ fn find_ignore_case(hay: &str, needle: &str) -> Option<usize> {
 }
 
 /// The attributes of a tag that starts at `pos`, and the position after its `>`.
-fn attributes(html: &str, mut pos: usize) -> (Vec<(String, String)>, usize) {
+pub(crate) fn attributes(html: &str, mut pos: usize) -> (Vec<(String, String)>, usize) {
     let b = html.as_bytes();
     let mut out = Vec::new();
     loop {
@@ -419,7 +419,7 @@ fn attributes(html: &str, mut pos: usize) -> (Vec<(String, String)>, usize) {
 }
 
 /// `&amp;`, `&quot;`, `&#39;`, `&#x2F;` and the like in an attribute value.
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }

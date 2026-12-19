@@ -6,6 +6,11 @@ use url::Url;
 
 use crate::core::http::sanitize_filename;
 
+pub mod discover;
+mod html;
+mod extractor;
+pub mod tools;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -40,7 +45,7 @@ impl Quality {
 
     /// Prefer the best variant under the cap, then the nearest higher one.
     /// If no audio-only stream is present show video choices for confirmation.
-    pub fn rank(self, height: u32, audio: bool, bandwidth: u64) -> (bool, bool, u32, u64) {
+    pub fn rank(self, height: u32, audio: bool, bandwidth: u64) -> (bool, bool, bool, u32, u64) {
         let limit = match self {
             Self::UltraHd => 2160,
             Self::FullHd => 1080,
@@ -48,7 +53,7 @@ impl Quality {
             _ => u32::MAX,
         };
         let under = height <= limit;
-        (audio == (self == Self::Audio), under, if under { height } else { u32::MAX - height }, bandwidth)
+        (audio == (self == Self::Audio), height > 0 || audio, under, if under { height } else { u32::MAX - height }, bandwidth)
     }
 }
 
@@ -247,6 +252,7 @@ mod tests {
         assert_eq!(pick(Quality::Audio), (0, true));
         assert_eq!(pick(Quality::Best), (2160, false));
         assert!(Quality::Hd.rank(1080, false, 0) > Quality::Hd.rank(2160, false, 0));
+        assert!(Quality::Hd.rank(1080, false, 0) > Quality::Hd.rank(0, false, 0));
     }
 
     #[test]

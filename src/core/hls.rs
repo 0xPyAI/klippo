@@ -769,7 +769,7 @@ pub(crate) fn media_playlist(text: &str, base: &Url) -> Result<MediaPlaylist, Bo
     }
 }
 
-fn attr_value(attrs: &str, key: &str) -> Option<String> {
+pub(crate) fn attr_value(attrs: &str, key: &str) -> Option<String> {
     // Attribute lists are KEY=VALUE pairs; quoted values may contain commas.
     let mut rest = attrs;
     while !rest.is_empty() {
