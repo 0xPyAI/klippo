@@ -19,6 +19,9 @@ pub(crate) mod resume;
 #[serde(default)]
 pub struct Preferences {
     pub quality: Quality,
+    /// Copied from the download settings for an inspection, never saved twice.
+    #[serde(skip)]
+    pub audio_languages: Vec<String>,
     pub organize: Organize,
     pub ffmpeg: String,
     pub extractor: String,

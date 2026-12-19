@@ -147,7 +147,7 @@ enum Command {
     SetSpeedLimit { id: u64, bps: u64 },
     SetGlobalLimit { bps: u64 },
     Probe { probe_id: u64, url: String, dir: PathBuf, request: Box<RequestOptions> },
-    Tracks { probe_id: u64, url: String, master_url: Option<String>, request: Box<RequestOptions> },
+    Tracks { probe_id: u64, url: String, master_url: Option<String>, languages: Vec<String>, request: Box<RequestOptions> },
     TorrentProbe { probe_id: u64, url: String, request: Box<RequestOptions>, settings: crate::core::torrent::TorrentSettings },
     Hash { id: u64, path: PathBuf, algo: HashAlgo },
     Shutdown { done: Sender<()> },
@@ -254,8 +254,8 @@ impl DownloadManagerBridge {
     }
 
     /// Reads the audio languages and subtitles of a stream (`GuiEvent::Tracks`).
-    pub fn probe_tracks(&self, probe_id: u64, url: String, master_url: Option<String>, request: RequestOptions) {
-        let _ = self.cmd_tx.send(Command::Tracks { probe_id, url, master_url, request: Box::new(request) });
+    pub fn probe_tracks(&self, probe_id: u64, url: String, master_url: Option<String>, languages: Vec<String>, request: RequestOptions) {
+        let _ = self.cmd_tx.send(Command::Tracks { probe_id, url, master_url, languages, request: Box::new(request) });
     }
 
     /// Reads a torrent's name and files (`GuiEvent::TorrentProbe`). A magnet
@@ -340,10 +340,10 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
                     sink.send(GuiEvent::ProbeResult { probe_id, result });
                 });
             }
-            Command::Tracks { probe_id, url, master_url, request } => {
+            Command::Tracks { probe_id, url, master_url, languages, request } => {
                 let sink = sink.clone();
                 tokio::spawn(async move {
-                    let found = crate::core::hls::stream_tracks(&url, master_url.as_deref(), &request);
+                    let found = crate::core::hls::stream_tracks_for(&url, master_url.as_deref(), &request, &languages);
                     let result = match tokio::time::timeout(Duration::from_secs(25), found).await {
                         Err(_) => Err("Connection timed out".to_string()),
                         Ok(r) => r.map_err(|e| e.to_string()),

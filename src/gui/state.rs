@@ -2330,9 +2330,6 @@ impl KlippoApp {
         self.add.cookies = msg.cookies.clone();
         self.add.user_agent = msg.user_agent.clone();
         self.add.media = msg.media.clone();
-        if let Some(yt) = &msg.youtube {
-            self.add.media.read_youtube(yt);
-        }
         if let Some(ref f) = msg.filename {
             let clean = http::sanitize_filename(f);
             if !clean.is_empty() {
@@ -2361,7 +2358,7 @@ impl KlippoApp {
             self.add.category = if spec.video.is_some() { Category::Video } else { Category::Music };
             self.update_add_dir_for_category();
             let mut spec = spec.clone();
-            self.settings.prefer_youtube_audio(&mut spec);
+            self.settings.prepare_youtube(&mut spec, &mut self.add.media);
             self.add.youtube = Some(spec);
             self.show_youtube_tracks();
         }
@@ -2592,11 +2589,7 @@ impl KlippoApp {
     }
 
     fn new_download_from_dialog(&self) -> NewDownload {
-        let (total_size, resumable) = match (&self.add.youtube, &self.add.probe) {
-            (Some(spec), _) => (spec.total_size(), true),
-            (None, ProbeState::Done(ref info)) => (info.total_size, info.resumable),
-            _ => (None, false),
-        };
+        let resumable = self.add.youtube.is_some() || matches!(&self.add.probe, ProbeState::Done(info) if info.resumable);
         let filename_probed = matches!(self.add.probe, ProbeState::Done(_));
         let mut filename = http::sanitize_filename(self.add.filename.trim());
         if filename.is_empty() {
@@ -2621,7 +2614,7 @@ impl KlippoApp {
             cookies: self.add.cookies.clone(),
             user_agent: self.add.user_agent.clone(),
             description: self.add.description.clone(),
-            total_size: total_size.or(self.add.media.estimate),
+            total_size: None, // Filled in with the selected audio below.
             resumable,
             youtube: self.add.youtube.clone(),
             audio_url: self.add.audio_url.clone(),
@@ -2634,7 +2627,7 @@ impl KlippoApp {
             torrent_files: None,
         };
         // The audio language and subtitles chosen in the dialog.
-        self.apply_track_choices(&mut new);
+        self.add.apply_track_choices(&mut new);
         // The torrent's files chosen in the dialog.
         self.apply_torrent_choice(&mut new);
         new
@@ -2917,15 +2910,16 @@ impl KlippoApp {
             (_, DownloadKind::Hls | DownloadKind::Youtube) => Category::Video,
             _ => Category::from_filename(&filename),
         };
+        let mut media = msg.media.clone();
         let youtube = msg.youtube.clone().map(|mut spec| {
-            self.settings.prefer_youtube_audio(&mut spec);
+            self.settings.prepare_youtube(&mut spec, &mut media);
             spec
         });
         let new = NewDownload {
             private: msg.private,
-            media: msg.media.clone(),
+            total_size: media.estimate,
+            media,
             explicit_dir: msg.dir.is_some(),
-            total_size: youtube.as_ref().and_then(YoutubeSpec::total_size).or(msg.media.estimate),
             resumable: youtube.is_some(),
             youtube,
             audio_url: msg.audio_url.clone(),

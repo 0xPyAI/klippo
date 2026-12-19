@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::core::tracks::{self, StreamTracks};
 use crate::core::youtube::YoutubeSpec;
-use crate::gui::state::{AppSettings, DownloadKind, KlippoApp, NewDownload};
+use crate::gui::state::{AddDialog, AppSettings, DownloadKind, KlippoApp, NewDownload, ProbeState};
 
 /// The stream's choices in the dialog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,16 +32,22 @@ impl AppSettings {
         self.subtitles_enabled.then(|| tracks::parse_languages(&self.subtitle_languages))
     }
 
-    /// Takes the YouTube audio track in the first wanted language.
-    pub fn prefer_youtube_audio(&self, spec: &mut YoutubeSpec) {
+    /// Apply the same language preference to interactive and queued downloads.
+    pub fn prepare_youtube(&self, spec: &mut YoutubeSpec, media: &mut crate::core::video::Media) {
         let langs = self.audio_langs();
-        if langs.is_empty() || spec.audio_tracks.len() < 2 {
-            return;
+        if !langs.is_empty() && spec.audio_tracks.len() > 1 {
+            let (indices, available): (Vec<_>, Vec<_>) = spec.audio_tracks.iter().enumerate()
+                .filter(|(i, _)| spec.audio_format(*i).is_some())
+                .map(|(i, t)| (i, t.as_track())).unzip();
+            if let Some(i) = tracks::choose_audio(&available, &langs).and_then(|t| available.iter().position(|x| x == t)) {
+                let index = indices[i];
+                if Some(index) != spec.audio_track_index() && spec.use_audio_track(index) {
+                    // The browser's aggregate covered a different language.
+                    media.estimate = None;
+                }
+            }
         }
-        let list: Vec<_> = spec.audio_tracks.iter().map(|t| t.as_track()).collect();
-        if let Some(i) = tracks::choose_audio(&list, &langs).and_then(|t| list.iter().position(|x| x == t)) {
-            spec.use_audio_track(i);
-        }
+        media.read_youtube(spec);
     }
 }
 
@@ -71,7 +77,7 @@ impl KlippoApp {
         self.probe_seq += 1;
         let probe_id = self.probe_seq;
         let options = self.request_options_for(&url, None);
-        self.bridge.probe_tracks(probe_id, url, self.add.master_url.clone(), options);
+        self.bridge.probe_tracks(probe_id, url, self.add.master_url.clone(), self.settings.audio_langs(), options);
         self.add.tracks = TracksState::Pending { probe_id };
     }
 
@@ -91,9 +97,7 @@ impl KlippoApp {
     pub(crate) fn show_tracks(&mut self, found: StreamTracks) {
         let langs = self.settings.audio_langs();
         let from_browser = if langs.is_empty() { self.add.audio_url.as_ref().and_then(|a| found.audio.iter().position(|t| &t.url == a)) } else { None };
-        let youtube = self.add.youtube.as_ref().and_then(YoutubeSpec::audio_track_index);
-        self.add.audio_choice = from_browser
-            .or(youtube.filter(|_| langs.is_empty()))
+        self.add.audio_choice = found.selected_audio.or(from_browser)
             .or_else(|| tracks::choose_audio(&found.audio, &langs).and_then(|t| found.audio.iter().position(|x| x == t)))
             .unwrap_or(0);
         let picked = self.settings.subtitle_langs().map(|w| tracks::choose_subtitles(&found.subtitles, &w)).unwrap_or_default();
@@ -104,38 +108,183 @@ impl KlippoApp {
     /// The YouTube video's choices, which the extension sent with it.
     pub(crate) fn show_youtube_tracks(&mut self) {
         let Some(spec) = self.add.youtube.as_ref() else { return };
-        let found = StreamTracks { audio: spec.audio_tracks.iter().map(|t| t.as_track()).collect(), subtitles: spec.captions.clone() };
+        let found = StreamTracks {
+            audio: spec.audio_tracks.iter().map(|t| t.as_track()).collect(),
+            subtitles: spec.captions.clone(),
+            selected_audio: spec.audio_track_index(),
+        };
         if found.audio.len() > 1 || !found.subtitles.is_empty() {
             self.show_tracks(found);
+        }
+    }
+}
+
+impl AddDialog {
+    fn selected_audio(&self) -> Option<&tracks::Track> {
+        match &self.tracks {
+            TracksState::Done(found) if found.audio.len() > 1 => found.audio.get(self.audio_choice),
+            _ => None,
+        }
+    }
+
+    /// A single size for the dialog, disk budget and queued download. An aggregate
+    /// from the browser is valid only while its original audio stays selected.
+    pub(crate) fn download_size(&self) -> Option<u64> {
+        let selected = self.selected_audio();
+        if let Some(yt) = &self.youtube {
+            if selected.is_some() && yt.audio_format(self.audio_choice).is_some()
+                && yt.audio_track_index() != Some(self.audio_choice) {
+                return yt.estimated_size_for(self.audio_choice);
+            }
+            return yt.estimated_size().or(self.media.estimate);
+        }
+        if self.kind == DownloadKind::Hls {
+            if let Some(track) = selected {
+                if !track.url.contains("://") || self.audio_url.as_deref() != Some(&track.url) {
+                    return track.download_estimate;
+                }
+            }
+            // A playlist's Content-Length describes the manifest itself.
+            return self.media.estimate;
+        }
+        match &self.probe {
+            ProbeState::Done(info) => info.total_size.or(self.media.estimate),
+            _ => self.media.estimate,
         }
     }
 
     /// Puts the dialog's choice into the new download.
     pub(crate) fn apply_track_choices(&self, new: &mut NewDownload) {
-        let TracksState::Done(found) = &self.add.tracks else { return };
-        if found.audio.len() > 1 {
-            if let Some(track) = found.audio.get(self.add.audio_choice) {
-                match new.kind {
-                    DownloadKind::Youtube => {
-                        if let Some(spec) = new.youtube.as_mut() {
-                            spec.use_audio_track(self.add.audio_choice);
-                            new.total_size = spec.total_size();
-                        }
+        new.total_size = self.download_size();
+        if matches!(new.kind, DownloadKind::Youtube | DownloadKind::Hls) {
+            new.media.estimate = new.total_size;
+        }
+        let TracksState::Done(found) = &self.tracks else { return };
+        if let Some(track) = self.selected_audio() {
+            match new.kind {
+                DownloadKind::Youtube => {
+                    if let Some(spec) = new.youtube.as_mut() {
+                        spec.use_audio_track(self.audio_choice);
+                        new.media.read_youtube(spec);
                     }
-                    // HLS: the audio playlist; DASH: the language in the address.
-                    _ if track.url.contains("://") => new.audio_url = Some(track.url.clone()),
-                    _ => new.url = with_fragment_value(&new.url, "audio", &track.url),
                 }
+                // HLS: the audio playlist; DASH: the language in the address.
+                _ if track.url.contains("://") => new.audio_url = Some(track.url.clone()),
+                _ => new.url = with_fragment_value(&new.url, "audio", &track.url),
             }
         }
         // Some (also an empty list): the user chose, so the settings do not change the choice later.
-        new.subtitles = Some(found.subtitles.iter().zip(&self.add.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.clone()).collect());
+        new.subtitles = Some(found.subtitles.iter().zip(&self.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.clone()).collect());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queued(add: &AddDialog) -> NewDownload {
+        let mut new = NewDownload {
+            kind: add.kind, media: add.media.clone(), url: add.url.clone(),
+            youtube: add.youtube.clone(), audio_url: add.audio_url.clone(), ..Default::default()
+        };
+        add.apply_track_choices(&mut new);
+        assert_eq!(new.total_size, add.download_size());
+        assert_eq!(new.media.estimate, new.total_size);
+        new
+    }
+
+    #[test]
+    fn youtube_language_changes_the_preview_disk_budget_and_queue_together() {
+        use crate::core::youtube::{YoutubeAudioTrack, YoutubeFormat};
+        const MIB: u64 = 1 << 20;
+        let audio = |lang: &str, size| YoutubeFormat { itag: 140, xtags: lang.into(), size, ..Default::default() };
+        let spec = YoutubeSpec {
+            video: Some(YoutubeFormat { size: Some(10 * MIB), mime: "video/mp4".into(), ..Default::default() }),
+            audio: audio("en", Some(MIB)),
+            audio_tracks: vec![
+                YoutubeAudioTrack { lang: "en".into(), default: true, m4a: Some(audio("en", Some(MIB))), ..Default::default() },
+                YoutubeAudioTrack { lang: "es".into(), m4a: Some(audio("es", Some(2 * MIB))), ..Default::default() },
+                YoutubeAudioTrack { lang: "de".into(), m4a: Some(audio("de", None)), download_estimate: Some(13 * MIB), ..Default::default() },
+                YoutubeAudioTrack { lang: "fr".into(), m4a: Some(audio("fr", None)), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let tracks = TracksState::Done(StreamTracks {
+            audio: spec.audio_tracks.iter().map(|t| t.as_track()).collect(), ..Default::default()
+        });
+        let mut add = AddDialog { kind: DownloadKind::Youtube, tracks, youtube: Some(spec), ..Default::default() };
+        add.media.estimate = Some(11 * MIB);
+        for (index, expected, lang) in [(0, Some(11), "en"), (1, Some(12), "es"), (2, Some(13), "de"), (3, None, "fr"), (0, Some(11), "en")] {
+            add.audio_choice = index;
+            assert_eq!(add.download_size(), expected.map(|mib| mib * MIB));
+            let chosen = queued(&add).youtube.unwrap();
+            assert_eq!(chosen.audio.xtags, lang);
+            if index >= 2 {
+                assert_eq!(chosen.total_size(), None, "transfer lengths must stay exact");
+            }
+        }
+        let mut spec = add.youtube.unwrap();
+        let settings = AppSettings { audio_languages: "fr".into(), ..Default::default() };
+        settings.prepare_youtube(&mut spec, &mut add.media);
+        assert_eq!(spec.audio.xtags, "fr");
+        assert_eq!(add.media.estimate, None, "an old aggregate must not survive a settings override");
+    }
+
+    #[test]
+    fn dash_dialog_size_matches_the_download_language_and_height() {
+        let url = "https://example.org/movie.mpd#height=720";
+        let xml = r#"<MPD mediaPresentationDuration="PT60S"><Period>
+          <AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="fr"><Role value="alternate"/><Representation bandwidth="256000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role value="main"/><Representation bandwidth="64000"/></AdaptationSet>
+        </Period></MPD>"#;
+        let mpd = crate::core::dash::parse(xml, &url::Url::parse(url).unwrap()).unwrap();
+        let found = mpd.tracks(Some(720));
+        let mut add = AddDialog {
+            kind: DownloadKind::Hls, url: url.into(), audio_choice: found.selected_audio.unwrap(),
+            tracks: TracksState::Done(found), ..Default::default()
+        };
+        add.media.estimate = Some(7_920_000);
+        assert_eq!(add.download_size(), Some(6_480_000));
+        assert_eq!(queued(&add).url, format!("{url}&audio=en"));
+        add.audio_choice = 0;
+        assert_eq!(add.download_size(), Some(7_920_000));
+        assert_eq!(queued(&add).url, format!("{url}&audio=fr"));
+    }
+
+    #[test]
+    fn playlist_length_never_replaces_a_stream_size() {
+        let info = crate::gui::manager::ProbeInfo {
+            url: "https://example.org/media".into(), filename: "media".into(), total_size: Some(1024),
+            content_type: None, resumable: false, etag: None, last_modified: None,
+        };
+        let mut add = AddDialog { kind: DownloadKind::Hls, probe: ProbeState::Done(info), ..Default::default() };
+        assert_eq!(queued(&add).total_size, None);
+        add.media.estimate = Some(1_500_000);
+        assert_eq!(queued(&add).total_size, Some(1_500_000));
+        add.kind = DownloadKind::Http;
+        assert_eq!(add.download_size(), Some(1024));
+    }
+
+    #[test]
+    fn hls_audio_change_discards_only_the_previous_renditions_estimate() {
+        let en = "https://example.org/en.m3u8";
+        let es = "https://example.org/es.m3u8";
+        let found = StreamTracks {
+            audio: [en, es].map(|url| tracks::Track { url: url.into(), ..Default::default() }).to_vec(),
+            ..Default::default()
+        };
+        let mut add = AddDialog {
+            kind: DownloadKind::Hls, audio_url: Some(en.into()), tracks: TracksState::Done(found), ..Default::default()
+        };
+        add.media.estimate = Some(750_000);
+        assert_eq!(queued(&add).total_size, Some(750_000));
+        add.audio_choice = 1;
+        assert_eq!(add.download_size(), None);
+        assert_eq!(queued(&add).audio_url.as_deref(), Some(es));
+        add.audio_choice = 0;
+        assert_eq!(queued(&add).total_size, Some(750_000));
+    }
 
     #[test]
     fn settings_choose_the_youtube_audio_language() {
@@ -144,16 +293,16 @@ mod tests {
         let mut spec = YoutubeSpec {
             audio: f("original").unwrap(),
             audio_tracks: vec![
-                YoutubeAudioTrack { name: "English original".into(), lang: "en".into(), default: true, m4a: f("original"), opus: None },
-                YoutubeAudioTrack { name: "Tamil".into(), lang: "ta".into(), default: false, m4a: f("ta"), opus: None },
+                YoutubeAudioTrack { name: "English original".into(), lang: "en".into(), default: true, m4a: f("original"), ..Default::default() },
+                YoutubeAudioTrack { name: "Tamil".into(), lang: "ta".into(), default: false, m4a: f("ta"), ..Default::default() },
             ],
             ..Default::default()
         };
         let mut settings = AppSettings::default();
-        settings.prefer_youtube_audio(&mut spec);
+        settings.prepare_youtube(&mut spec, &mut Default::default());
         assert_eq!(spec.audio.xtags, "original", "no languages in the settings: the video's default");
         settings.audio_languages = "fr, tamil".into();
-        settings.prefer_youtube_audio(&mut spec);
+        settings.prepare_youtube(&mut spec, &mut Default::default());
         assert_eq!(spec.audio.xtags, "ta");
         assert_eq!(settings.subtitle_langs(), None);
         settings.subtitles_enabled = true;

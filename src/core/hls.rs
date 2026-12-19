@@ -366,7 +366,7 @@ impl HLSGrabber {
                 let mpd = dash::parse(&text, &parsed)?;
                 let (video, audio_rep) = mpd.choose(height, &langs)?;
                 let audio = audio_rep.map(|a| mpd.playlist(a)).transpose()?.map(AudioSource::Segments);
-                return Ok((mpd.playlist(video)?, audio, mpd.tracks(height)));
+                return Ok((mpd.playlist(video)?, audio, mpd.tracks_for(height, &langs)));
             }
             match parse_playlist_with(&text, &parsed, &self.audio_langs, None)? {
                 Playlist::Master { video, audio: a, tracks } => {
@@ -388,6 +388,12 @@ impl HLSGrabber {
 /// they are the variant's own; else the stream at `url` (a master playlist or
 /// a DASH manifest) gives them. A plain media playlist has none.
 pub async fn stream_tracks(url: &str, master_url: Option<&str>, request: &RequestOptions) -> Result<StreamTracks, BoxError> {
+    stream_tracks_for(url, master_url, request, &[]).await
+}
+
+pub(crate) async fn stream_tracks_for(
+    url: &str, master_url: Option<&str>, request: &RequestOptions, languages: &[String],
+) -> Result<StreamTracks, BoxError> {
     let client = request.build_client()?;
     if let Some(master) = master_url.filter(|m| !m.is_empty() && *m != url) {
         if let Some(text) = fetch_if_playlist(request, &client, master).await? {
@@ -399,8 +405,9 @@ pub async fn stream_tracks(url: &str, master_url: Option<&str>, request: &Reques
     let Some(text) = fetch_if_playlist(request, &client, url).await? else { return Ok(StreamTracks::default()) };
     let parsed = Url::parse(url)?;
     if dash::looks_like_mpd(&text) {
-        let (height, _) = dash::fragment_choice(&parsed);
-        return Ok(dash::parse(&text, &parsed)?.tracks(height));
+        let (height, audio) = dash::fragment_choice(&parsed);
+        let langs: Vec<_> = audio.into_iter().chain(languages.iter().cloned()).collect();
+        return Ok(dash::parse(&text, &parsed)?.tracks_for(height, &langs));
     }
     Ok(match parse_playlist_with(&text, &parsed, &[], None)? {
         Playlist::Master { tracks, .. } => tracks,
@@ -939,7 +946,7 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
                     url: base.join(&uri)?.to_string(),
                     default: yes("DEFAULT"),
                     forced: yes("FORCED"),
-                    auto: false,
+                    ..Default::default()
                 };
                 renditions.push((kind == "AUDIO", attr_value(attrs, "GROUP-ID").unwrap_or_default(), track));
             }
@@ -1001,7 +1008,7 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
         }
         out
     };
-    let tracks = StreamTracks { audio: in_group(true, &chosen.2), subtitles: in_group(false, &chosen.3) };
+    let tracks = StreamTracks { audio: in_group(true, &chosen.2), subtitles: in_group(false, &chosen.3), ..Default::default() };
     let audio = tracks::choose_audio(&tracks.audio, audio_langs).map(|t| t.url.clone());
     Ok(Playlist::Master { video: chosen.1.clone(), audio, tracks })
 }

@@ -149,7 +149,7 @@ impl Inspector {
         self.rows.clear();
         let url = self.url.trim().to_string();
         let opts = app.page_request_options(&url);
-        let mut prefs = app.settings.video.clone();
+        let mut prefs = app.settings.inspection_preferences();
         prefs.quality = self.quality;
         self.work =
             Some(Job::start(ctx, "inspect", move |_| async move { discover::inspect(&url, &opts, &prefs, true).await.map(Search::Page) }));
@@ -168,7 +168,7 @@ impl Inspector {
             .collect();
         self.resolving = items.len();
         self.error = None;
-        let mut prefs = app.settings.video.clone();
+        let mut prefs = app.settings.inspection_preferences();
         prefs.quality = self.quality;
         self.work = Some(Job::start(ctx, "playlist", move |count| async move {
             let results = stream::iter(items)

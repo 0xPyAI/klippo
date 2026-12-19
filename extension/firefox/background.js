@@ -107,6 +107,7 @@ function loadConfig(force) {
       if (!r || r.status !== "ok") return;
       hostConfig.keys = r.keys || null;
       hostConfig.quality = r.video_quality || "Best";
+      hostConfig.audioLanguages = Array.isArray(r.audio_languages) ? r.audio_languages : [];
       hostConfig.panel = r.panel || null;
       hostConfig.captureFetched = r.capture_fetched === true;
       // An older Klippo sends no "magnet": magnet links then stay with the browser.
@@ -536,7 +537,9 @@ function responseSize(status, range, length, encoding, partial) {
   if (encoding && encoding.toLowerCase() !== "identity") return null;
   if (range) {
     const m = /^bytes\s+(\d+)-(\d+)\/(\d+)\s*$/i.exec(range);
-    return m && +m[1] <= +m[2] && +m[2] < +m[3] ? validBytes(+m[3]) : null;
+    if (!m || +m[1] > +m[2] || +m[2] >= +m[3]) return null;
+    if (length && Number(length) !== +m[2] - +m[1] + 1) return null;
+    return validBytes(+m[3]);
   }
   return status === 200 && !partial && /^\d+$/.test(length) ? validBytes(Number(length)) : null;
 }
@@ -675,11 +678,14 @@ async function inspectPlaylist(tabId, key) {
       const rank = Math.max(0, ...(group.match(/\d+/g) || ["0"]).map(Number));
       if (!audioDetails.has(tabId)) audioDetails.set(tabId, new Map());
       audioDetails.get(tabId).set(url, { parent: key, rank });
-      const isDefault = attr(a, "DEFAULT") === "YES";
-      if (!audioByGroup.has(group) || isDefault) {
-        if (!(audioByGroup.has(group) && audioByGroup.get(group).isDefault)) audioByGroup.set(group, { url, isDefault });
-      }
+      if (!audioByGroup.has(group)) audioByGroup.set(group, []);
+      audioByGroup.get(group).push({
+        url, isDefault: attr(a, "DEFAULT") === "YES", lang: attr(a, "LANGUAGE"), name: attr(a, "NAME"),
+      });
     }
+    if ([...audioByGroup.values()].some(group => group.length > 1)) await loadConfig(false);
+    const selectedAudio = new Map();
+    for (const [group, tracks] of audioByGroup) selectedAudio.set(group, preferredAudio(tracks) || tracks[0]);
     // The larger number in an audio playlist's name is usually its bitrate (AUDIO_128 > AUDIO_64).
     const audioScore = (url) => Math.max(0, ...(withoutQuery(url).split("/").pop().match(/\d+/g) || ["0"]).map(Number));
     const variants = [];
@@ -694,7 +700,7 @@ async function inspectPlaylist(tabId, key) {
       // Name by the short side, so a portrait 720x1280 video is "720p".
       const [w, h] = resolution.split("x").map(Number);
       const height = w && h ? Math.min(w, h) : 0;
-      const audio = audioByGroup.get(attr(attrs, "AUDIO"));
+      const audio = selectedAudio.get(attr(attrs, "AUDIO"));
       // AAC joins into MP4 and TS alike; AC-3/E-AC-3 copies of a quality come second.
       const codecs = attr(attrs, "CODECS").toLowerCase();
       const aac = !/(^|,)\s*(ac-3|ec-3)/.test(codecs) || codecs.includes("mp4a");
@@ -729,9 +735,10 @@ async function inspectPlaylist(tabId, key) {
     if (master) master.hidden = true; // the qualities below replace it
     for (const m of list) markAudio(tabId, m);
     // Preloaded media playlists can finish inspection before their master.
-    const duration = list.find(m => seen.has(m.key) && m.duration && !m.live)?.duration;
+    const loaded = list.find(m => seen.has(m.key) && !m.audioOnly && m.duration && !m.live);
     variants.sort((a, b) => b.bandwidth - a.bandwidth);
     for (const v of variants) {
+      const existing = list.find(m => m.key === v.key);
       await addMedia(tabId, {
         key: v.key,
         url: v.key,
@@ -742,7 +749,8 @@ async function inspectPlaylist(tabId, key) {
         resolution: v.resolution,
         bandwidth: v.bandwidth,
         averageBandwidth: v.averageBandwidth,
-        duration: list.find(m => m.key === v.key)?.duration || duration,
+        duration: existing?.live ? null : existing?.duration || loaded?.duration,
+        fmp4: existing?.fmp4 ?? loaded?.fmp4,
         audioUrl: v.audioUrl,
         noAudio: v.noAudio,
         parent: key,
@@ -796,11 +804,12 @@ async function inspectPlaylist(tabId, key) {
   item.encrypted = encrypted;
   item.fmp4 = fmp4;
   markAudio(tabId, item);
-  // The other qualities of the same video have the same length and container.
-  if (item.parent) {
+  // Only video renditions share timing and container hints. Alternate audio
+  // can end at a different time or be fragmented MP4 alongside TS video.
+  if (item.parent && !item.audioOnly && !live) {
     for (const sibling of list) {
-      if (sibling.parent !== item.parent) continue;
-      if (!live && !sibling.duration) sibling.duration = duration;
+      if (sibling.parent !== item.parent || sibling.audioOnly || sibling.live) continue;
+      if (!sibling.duration) sibling.duration = duration;
       if (sibling.fmp4 === undefined) sibling.fmp4 = fmp4;
     }
   }
@@ -808,8 +817,8 @@ async function inspectPlaylist(tabId, key) {
 }
 
 function xmlAttr(attrs, key) {
-  const m = new RegExp(`(?:^|\\s)(?:\\w+:)?${key}\\s*=\\s*"([^"]*)"`).exec(attrs);
-  return m ? m[1] : "";
+  const m = new RegExp(`(?:^|\\s)(?:\\w+:)?${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attrs);
+  return m ? (m[1] ?? m[2]) : "";
 }
 
 /** ISO 8601 duration (PT1H2M3.5S) in seconds. */
@@ -817,6 +826,55 @@ function isoSeconds(text) {
   const m = /P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?/.exec(text || "");
   if (!m) return 0;
   return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0);
+}
+
+// Match the desktop's language codes, e.g. "de" for "deu", and English names.
+// Same priorities as tracks::choose_audio in the desktop app.
+function languageScore(lang, wanted, name = "") {
+  const tag = (lang || "").toLowerCase().replaceAll("_", "-");
+  if (!wanted) return 0;
+  if (tag && tag === wanted.replaceAll("_", "-")) return 3;
+  const nameMatch = wanted.length >= 3 && name?.toLowerCase().startsWith(wanted) ? 1 : 0;
+  if (!tag || wanted.includes("-")) return nameMatch;
+  try {
+    const primary = new Intl.Locale(tag).language;
+    if (wanted.length <= 3 && primary === new Intl.Locale(wanted).language) return 2;
+    if (wanted.length >= 3 && new Intl.DisplayNames(["en"], { type: "language" }).of(primary).toLowerCase().startsWith(wanted)) return 1;
+  } catch (e) {
+    if (tag.split("-")[0] === wanted) return 2;
+  }
+  return nameMatch;
+}
+
+function preferredAudio(tracks) {
+  for (const wanted of hostConfig.audioLanguages || []) {
+    let best, score = 0;
+    for (const track of tracks) {
+      const fit = languageScore(track.lang, wanted, track.name);
+      if (fit > score || (fit && fit === score && track.isDefault && !best.isDefault)) {
+        best = track;
+        score = fit;
+      }
+    }
+    if (best) return best;
+  }
+  return tracks.find(t => t.isDefault);
+}
+
+// Same order as Mpd::choose: language preference, otherwise the main role,
+// then a supported codec and the best bitrate within that group.
+function chooseDashAudio(audios) {
+  const good = r => r.codecs.startsWith("mp4a") || r.codecs.startsWith("opus");
+  const best = list => list.sort((a, b) => good(b) - good(a) || b.bandwidth - a.bandwidth)[0];
+  for (const wanted of hostConfig.audioLanguages || []) {
+    const [lang, role] = wanted.toLowerCase().split(":");
+    const ranked = audios.filter(r => role === undefined || r.role === role)
+      .map(r => ({ audio: r, score: languageScore(r.lang || "und", lang) }));
+    const score = ranked.reduce((max, r) => Math.max(max, r.score), 0);
+    if (score) return best(ranked.filter(r => r.score === score).map(r => r.audio));
+  }
+  const main = audios.filter(r => r.role === "main");
+  return best(main.length ? main : audios);
 }
 
 /** Reads a DASH manifest: one entry per video height, each joined with the audio. */
@@ -833,14 +891,16 @@ async function inspectManifest(tabId, key) {
     return;
   }
   if (!/<(\w+:)?MPD[\s>]/.test(text)) return;
-  const durationMatch = /mediaPresentationDuration\s*=\s*"([^"]+)"/.exec(text);
-  const duration = durationMatch ? isoSeconds(durationMatch[1]) : 0;
+  const mpd = /<(?:\w+:)?MPD\b([^>]*)>/.exec(text);
+  const period = /<(?:\w+:)?Period\b([^>]*)>/.exec(text);
+  const duration = isoSeconds(xmlAttr(mpd?.[1], "mediaPresentationDuration") || xmlAttr(period?.[1], "duration"));
   const drm = /<(\w+:)?ContentProtection[\s>/]/.test(text);
   const reps = [];
   for (const set of text.matchAll(/<(?:\w+:)?AdaptationSet\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?AdaptationSet>/g)) {
     const setAttrs = set[1];
     const setMime = xmlAttr(setAttrs, "mimeType");
     const contentType = xmlAttr(setAttrs, "contentType");
+    const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(set[2]);
     for (const rep of set[2].matchAll(/<(?:\w+:)?Representation\b([^>]*)>/g)) {
       const a = rep[1];
       const get = (k) => xmlAttr(a, k) || xmlAttr(setAttrs, k);
@@ -850,6 +910,8 @@ async function inspectManifest(tabId, key) {
         height: Number(get("height")) || 0,
         bandwidth: Number(get("bandwidth")) || 0,
         codecs: get("codecs"),
+        lang: get("lang"),
+        role: xmlAttr(role?.[1], "value").toLowerCase(),
       });
     }
   }
@@ -859,10 +921,9 @@ async function inspectManifest(tabId, key) {
   const isVideo = (r) => r.mime.startsWith("video/") || r.height > 0;
   const family = reps.some((r) => isVideo(r) && mp4(r)) ? mp4 : webm;
   const videos = reps.filter((r) => isVideo(r) && family(r));
-  const good = (r) => r.codecs.startsWith("mp4a") || r.codecs.startsWith("opus");
-  const audio = reps
-    .filter((r) => r.mime.startsWith("audio/") && family(r))
-    .sort((a, b) => good(b) - good(a) || b.bandwidth - a.bandwidth)[0];
+  const audios = reps.filter((r) => r.mime.startsWith("audio/") && family(r));
+  if (audios.length > 1) await loadConfig(false);
+  const audio = chooseDashAudio(audios);
   const best = new Map();
   for (const v of videos) {
     if (!best.has(v.height) || best.get(v.height).bandwidth < v.bandwidth) best.set(v.height, v);
@@ -1467,9 +1528,23 @@ function codecOf(mime) {
   return m ? m[1] : "";
 }
 
+function youtubeLanguage(formats, anyTrack) {
+  if (anyTrack) return formats;
+  if (hostConfig.audioLanguages?.length) {
+    const tracks = new Map();
+    for (const f of formats) {
+      const id = f.audioTrackId;
+      if (id && !tracks.has(id)) tracks.set(id, { id, lang: id.split(".")[0], name: f.audioTrackName, isDefault: f.audioDefault });
+    }
+    const chosen = preferredAudio([...tracks.values()]);
+    if (chosen) return formats.filter(f => f.audioTrackId === chosen.id);
+  }
+  return formats.filter(f => f.audioDefault);
+}
+
 /** AAC audio (itag 140 when YouTube has it); `anyTrack` also takes dubbed audio. */
 function pickAudio(formats, anyTrack = false) {
-  const m4a = formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
+  const m4a = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && !SURROUND_AUDIO.has(f.itag)), anyTrack);
   return (
     m4a.find((f) => f.itag === 140 && !f.xtags) ||
     m4a.find((f) => f.itag === 140) ||
@@ -1480,7 +1555,7 @@ function pickAudio(formats, anyTrack = false) {
 
 /** Opus audio for WebM video (itag 251 when YouTube has it). */
 function pickOpus(formats, anyTrack = false) {
-  const opus = formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
+  const opus = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && !SURROUND_AUDIO.has(f.itag)), anyTrack);
   return opus.find((f) => f.itag === 251 && !f.xtags) || opus.find((f) => f.itag === 251) || opus.sort((a, b) => b.bitrate - a.bitrate)[0] || null;
 }
 
@@ -1492,11 +1567,11 @@ function audioFor(formats, video) {
 }
 
 /** One video stream per quality: H.264 (MP4) when there is one, else AV1 (MP4), else VP9 (WebM). */
-function pickVideos(formats) {
+function pickVideos(formats, opus = pickOpus(formats)) {
   const rank = (f) => {
     const codec = codecOf(f.mime);
     if (f.mime.startsWith("video/mp4")) return { avc1: 3, av01: 2 }[codec] || 0;
-    return isWebm(f) && (codec === "vp09" || codec === "vp9") && pickOpus(formats) ? 1 : 0;
+    return isWebm(f) && (codec === "vp09" || codec === "vp9") && opus ? 1 : 0;
   };
   const byQuality = new Map();
   for (const f of formats) {
@@ -1513,6 +1588,7 @@ function videoCodecLabel(f) {
 }
 
 function youtubeSize(info, video, audio) {
+  if (!audio) return null;
   const size = f => validBytes(f.size) || bitrateSize(f.averageBitrate || f.bitrate, f.durationMs / 1000 || info.lengthSeconds);
   return video ? combinedSize(size(video), size(audio)) : size(audio);
 }
@@ -1539,8 +1615,9 @@ function youtubeItems(tabId) {
   if (!audio) return [];
   const note = latestTemplate(yt) ? "" : "Play the video for a moment, then choose again";
   const url = `https://www.youtube.com/watch?v=${info.videoId}`;
-  const items = pickVideos(info.formats).map((v) => {
-    const size = youtubeSize(info, v, audioFor(info.formats, v));
+  const opus = pickOpus(info.formats);
+  const items = pickVideos(info.formats, opus).map((v) => {
+    const size = youtubeSize(info, v, isWebm(v) ? opus : audio);
     return {
       key: `yt:${info.videoId}:${v.itag}`,
       quality: v.height,
@@ -1573,9 +1650,9 @@ function ytFormat(f) {
 }
 
 /** The audio languages of a dubbed video: the AAC and Opus stream of each (none for one language). */
-function youtubeAudioTracks(formats) {
+function youtubeAudioTracks(info, video) {
   const byId = new Map();
-  for (const f of formats) {
+  for (const f of info.formats) {
     if (!f.audioTrackId || !f.mime.startsWith("audio/")) continue;
     if (!byId.has(f.audioTrackId)) byId.set(f.audioTrackId, []);
     byId.get(f.audioTrackId).push(f);
@@ -1592,6 +1669,7 @@ function youtubeAudioTracks(formats) {
       default: list.some((f) => f.audioDefault),
       m4a: m4a ? ytFormat(m4a) : null,
       opus: opus ? ytFormat(opus) : null,
+      download_estimate: youtubeSize(info, video, isWebm(video) ? opus : m4a),
     });
   }
   return tracks.length > 1 ? tracks : [];
@@ -1599,6 +1677,7 @@ function youtubeAudioTracks(formats) {
 
 async function downloadYoutube(tabId, key) {
   await restored;
+  if (configLoading) await configLoading;
   const [, videoId, which] = key.split(":");
   const yt = youtube.get(tabId);
   if (!yt || !yt.info || yt.info.videoId !== videoId) return { ok: false, error: "This video is no longer open in the tab." };
@@ -1620,7 +1699,7 @@ async function downloadYoutube(tabId, key) {
     duration_ms: yt.info.lengthSeconds * 1000,
   };
   // Dubbed audio and subtitles: Klippo shows them in "Download File Info".
-  const tracks = youtubeAudioTracks(yt.info.formats);
+  const tracks = youtubeAudioTracks(yt.info, video);
   if (tracks.length) spec.audio_tracks = tracks;
   const subs = youtubeCaptions(yt, videoId);
   if (subs.captions.length) spec.captions = subs.captions;
@@ -1772,6 +1851,7 @@ async function handleMessage(msg, sender) {
   switch (msg.type) {
     case "get-media":
       await restored;
+      if (configLoading) await configLoading;
       return { items: visibleItems(tabId) };
     case "get-panel-config":
       await loadConfig(false);
@@ -1805,6 +1885,7 @@ async function handleMessage(msg, sender) {
       const info = msg.info;
       if (!sender.tab || !info || typeof info.videoId !== "string" || !Array.isArray(info.formats)) return { ok: false };
       await restored;
+      if (info.formats.some(f => f.audioTrackId)) await loadConfig(false);
       const yt = ytState(sender.tab.id);
       const changedVideo = !yt.info || yt.info.videoId !== info.videoId;
       yt.info = info;

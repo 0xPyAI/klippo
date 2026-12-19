@@ -9,13 +9,14 @@ const master = root + "index.m3u8";
 const video = root + "video.m3u8";
 const audio = root + "audio.m3u8";
 
-function session(files = {}) {
+function session(files = {}, config = {}) {
   const net = server(files);
   let sent;
   const bg = loadBackground({
     fetch: net.fetch,
     api: {
       "runtime.sendNativeMessage": async (_host, msg) => {
+        if (msg.action === "config") return { status: "ok", ...await config };
         sent = msg;
         return { status: "ok" };
       },
@@ -69,6 +70,24 @@ test("HLS sums complete byte ranges, initialization and separate audio, without 
   assert.equal(sent.audio_url, audio);
   assert.equal(sent.media.estimate, 1221024);
   assert.equal(sent.file_size, null);
+});
+
+test("HLS adds the byte ranges of the preferred language only", async () => {
+  const es = root + "es.m3u8";
+  const ranged = bytes => "#EXTM3U\n#EXTINF:8,\n#EXT-X-BYTERANGE:" + bytes + "@0\nclip.ts\n#EXT-X-ENDLIST\n";
+  for (const [languages, selected, bytes] of [[["es"], es, 1200000], [["it"], audio, 1100000]]) {
+    const { playlist, row, download } = session({
+      [master]: '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8",LANGUAGE="en",DEFAULT=YES\n' +
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="es.m3u8",LANGUAGE="es"\n' +
+        '#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="a",BANDWIDTH=2000000\nvideo.m3u8\n',
+      [audio]: ranged(100000), [es]: ranged(200000), [video]: ranged(1000000),
+    }, { audio_languages: languages });
+    for (const url of [master, audio, es, video]) await playlist(url);
+    assert.equal(row(video).size, bytes);
+    const sent = await download(video);
+    assert.equal(sent.audio_url, selected);
+    assert.equal(sent.media.estimate, bytes);
+  }
 });
 
 test("incomplete HLS ranges and peak bandwidth alone do not give a file size", async () => {
@@ -126,6 +145,73 @@ test("a preloaded media playlist supplies timing for its siblings when the maste
   assert.equal(row(root + "low.m3u8").size, 625000);
 });
 
+test("HLS audio never supplies a video's duration or container, regardless of request order", async () => {
+  const low = root + "low.m3u8";
+  const files = {
+    [master]: '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8",DEFAULT=YES\n' +
+      '#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=1500000,AUDIO="a"\nvideo.m3u8\n' +
+      '#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=500000,BANDWIDTH=750000,AUDIO="a"\nlow.m3u8\n',
+    [video]: "#EXTM3U\n#EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts\n#EXT-X-ENDLIST\n",
+    [low]: "#EXTM3U\n#EXTINF:6,\nc.ts\n#EXTINF:6,\nd.ts\n#EXT-X-ENDLIST\n",
+    [audio]: '#EXTM3U\n#EXT-X-MAP:URI="sound.mp4"\n#EXTINF:11.5,\nsound.m4s\n#EXT-X-ENDLIST\n',
+  };
+  for (const order of [[master, audio, video], [master, video, audio], [audio, master, video], [video, audio, master]]) {
+    const { row, playlist, media, download } = session(files);
+    for (const url of order) {
+      await playlist(url);
+      if (url === audio && !order.slice(0, order.indexOf(url)).includes(video)) {
+        assert.equal(row(low)?.size ?? null, null, "audio alone cannot tell us the video length");
+      }
+    }
+    assert.equal(row(low).size, 750000);
+    assert.equal(media.find(m => m.url === low).fmp4, false);
+    assert.equal(media.find(m => m.url === audio).duration, 11.5);
+    assert.equal((await download(low)).media.estimate, 750000);
+    await playlist(low);
+    assert.equal(row(low).size, 750000);
+  }
+});
+
+test("DASH estimates the main audio track before considering a larger alternative", async () => {
+  const url = root + "renditions.mpd";
+  const { media, bg, row, download } = session({
+    [url]: '<MPD mediaPresentationDuration="PT60S"><Period>' +
+      '<AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>' +
+      '<AdaptationSet mimeType="audio/mp4" lang="fr" codecs="mp4a.40.2"><Role value="alternate"/><Representation bandwidth="256000"/></AdaptationSet>' +
+      '<AdaptationSet mimeType="audio/mp4" lang="en" codecs="mp4a.40.2"><Role value="main"/><Representation bandwidth="64000"/></AdaptationSet>' +
+      '</Period></MPD>',
+  });
+  media.push({ kind: "dash", key: url, url });
+  await bg.context.inspectManifest(1, url);
+  const key = url + "#height=720";
+  assert.equal(row(key).size, 6480000);
+  assert.equal((await download(key)).media.estimate, 6480000);
+});
+
+test("DASH matches the configured language and falls back to the default role, codec and rate", async () => {
+  const url = root + "localized.mpd";
+  for (const [languages, expected] of [[["de"], 160000], [["german"], 160000], [["it", "deu"], 160000],
+    [["en:description"], 96000], [["en"], 128000], [["en-US"], 320000], [["it"], 128000], [[], 128000]]) {
+    const { bg, media, row, download } = session({
+      [url]: "<MPD mediaPresentationDuration='PT8S'><Period>" +
+        "<AdaptationSet mimeType='video/mp4'><Representation height='720' bandwidth='800000'/></AdaptationSet>" +
+        "<AdaptationSet mimeType='audio/mp4' lang='en'><Role value='main'/>" +
+        "<Representation codecs='ac-3' bandwidth='512000'/><Representation codecs='mp4a.40.2' bandwidth='128000'/></AdaptationSet>" +
+        "<AdaptationSet mimeType='audio/mp4' lang='deu'><Role value='dub'/>" +
+        "<Representation codecs='mp4a' bandwidth='64000'/><Representation codecs='mp4a' bandwidth='160000'/></AdaptationSet>" +
+        "<AdaptationSet mimeType='audio/mp4' lang='en'><Role value='description'/><Representation bandwidth='96000'/></AdaptationSet>" +
+        "<AdaptationSet mimeType='audio/mp4' lang='en-US'><Representation codecs='mp4a' bandwidth='320000'/></AdaptationSet>" +
+        "<AdaptationSet mimeType='audio/webm' lang='it'><Representation bandwidth='192000'/></AdaptationSet>" +
+        "</Period></MPD>",
+    }, { audio_languages: languages });
+    media.push({ kind: "dash", key: url, url });
+    await bg.context.inspectManifest(1, url);
+    const key = url + "#height=720";
+    assert.equal(row(key).size, 800000 + expected, languages.join(","));
+    assert.equal((await download(key)).media.estimate, row(key).size);
+  }
+});
+
 test("DASH includes both tracks in the estimate or reports an unknown size", async () => {
   const url = root + "video.mpd";
   for (const rate of [128000, 0]) {
@@ -161,6 +247,36 @@ test("YouTube estimates use track durations and averages without turning estimat
   assert.equal(bg.context.youtubeItems(1)[0].size, null);
 });
 
+test("YouTube sends each language's compatible size without changing exact stream lengths", async () => {
+  const config = new Promise(resolve => setImmediate(() => resolve({ audio_languages: ["portuguese"] })));
+  const { bg, download } = session({}, config);
+  const clip = { itag: 137, mime: 'video/mp4; codecs="avc1.640028"', height: 1080, size: 10000000 };
+  const en = { itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', audioDefault: true, audioTrackId: "en.1", size: 1000000 };
+  const pt = { ...en, audioDefault: false, audioTrackId: "pt-BR.2", xtags: "pt", size: null, averageBitrate: 160000 };
+  const opus = { ...pt, itag: 251, mime: 'audio/webm; codecs="opus"', size: 3000000 };
+  const info = { videoId: "test-id", formats: [clip, en, pt, opus], lengthSeconds: 100 };
+  await bg.context.handleMessage({ type: "youtube-info", info }, { tab: { id: 1 } });
+  bg.get("youtube").get(1).templates = [{ url: root + "stream", body: "AA==" }];
+  const [movie, music] = bg.context.youtubeItems(1);
+  assert.equal(movie.size, 12000000);
+  assert.equal(music.size, 2000000);
+  const sent = await download(movie.key);
+  assert.equal(sent.media.estimate, movie.size);
+  assert.equal(sent.youtube.audio.xtags, "pt");
+  assert.equal(sent.youtube.audio.size, null);
+  assert.equal(sent.youtube.audio_tracks[0].download_estimate, 11000000);
+  assert.equal(sent.youtube.audio_tracks[1].download_estimate, 12000000);
+  assert.equal((await download(music.key)).youtube.audio_tracks[1].download_estimate, 2000000);
+  clip.itag = 248;
+  clip.mime = 'video/webm; codecs="vp9"';
+  const webm = bg.context.youtubeItems(1)[0];
+  assert.equal(webm.size, 13000000);
+  const webmSpec = (await download(webm.key)).youtube;
+  assert.equal(webmSpec.audio.itag, 251);
+  assert.equal(webmSpec.audio_tracks[0].download_estimate, null);
+  assert.equal(webmSpec.audio_tracks[1].download_estimate, webm.size);
+});
+
 test("partial and malformed HTTP responses cannot supply a whole-file length", () => {
   const { bg } = session();
   const length = bg.context.responseSize;
@@ -169,6 +285,9 @@ test("partial and malformed HTTP responses cannot supply a whole-file length", (
   assert.equal(length(206, "bytes 0-2999999/2999999", "3000000"), null);
   assert.equal(length(206, "bytes 100-1/3000000", "3000000"), null);
   assert.equal(length(206, "bytes 10-20/3000000", "11"), 3000000);
+  assert.equal(length(206, "Bytes 10-20/3000000", "11"), 3000000);
+  assert.equal(length(206, "bytes 10-20/3000000", "10"), null);
+  assert.equal(length(206, "bytes10-20/3000000", "11"), null);
   assert.equal(length(200, null, "3000000", "gzip"), null);
   assert.equal(length(200, null, "3000000", "identity", true), null);
   assert.equal(length(200, null, "999999999999999999999"), null);

@@ -90,11 +90,18 @@ pub struct ExtensionResponse {
     pub magnet: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_quality: Option<crate::core::video::Quality>,
+    /// The background script uses this order to estimate the selected audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_languages: Option<Vec<String>>,
 }
 
 impl ExtensionResponse {
     fn new(status: &str, message: impl Into<String>) -> Self {
-        Self { status: status.to_string(), message: message.into(), file_types: None, exceptions: None, keys: None, menu: None, panel: None, capture_fetched: None, magnet: None, video_quality: None }
+        Self {
+            status: status.to_string(), message: message.into(), file_types: None, exceptions: None,
+            keys: None, menu: None, panel: None, capture_fetched: None, magnet: None,
+            video_quality: None, audio_languages: None,
+        }
     }
 }
 
@@ -158,6 +165,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             capture_fetched: Some(settings.capture_fetched_files),
             magnet: Some(settings.torrent_capture_magnets),
             video_quality: Some(settings.video.quality),
+            audio_languages: Some(settings.audio_langs()),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -578,6 +586,31 @@ mod tests {
         assert!(req.force);
         assert_eq!(req.media_type.as_deref(), Some("hls"));
         assert_eq!(req.suggested_filename.as_deref(), Some("Talk"));
+    }
+
+    #[test]
+    fn language_estimates_survive_the_browser_message_and_queue_round_trip() {
+        let req: ExtensionRequest = serde_json::from_str(r#"{
+            "action":"download","media_type":"youtube","media":{"estimate":13000000},
+            "youtube":{
+                "video":{"itag":248,"mime":"video/webm","size":10000000},
+                "audio":{"itag":251,"xtags":"pt","size":3000000},
+                "audio_tracks":[
+                    {"lang":"en","m4a":{"itag":140,"size":1000000},"download_estimate":null},
+                    {"lang":"pt","opus":{"itag":251,"xtags":"pt","size":3000000},"download_estimate":13000000},
+                    {"lang":"es","opus":{"itag":251,"xtags":"es","size":null},"download_estimate":12000000}
+                ]
+            }
+        }"#).unwrap();
+        let mut spec = req.youtube.unwrap();
+        assert_eq!(spec.estimated_size(), req.media.estimate);
+        assert!(!spec.use_audio_track(0), "AAC alone does not fit the WebM video");
+        assert!(spec.use_audio_track(2));
+        let saved = serde_json::to_vec(&spec).unwrap();
+        let queued: YoutubeSpec = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(queued.audio_track_index(), Some(2));
+        assert_eq!(queued.estimated_size(), Some(12_000_000));
+        assert_eq!(queued.total_size(), None);
     }
 
     #[test]

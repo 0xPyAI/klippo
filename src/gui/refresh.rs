@@ -207,20 +207,23 @@ fn file_verdict(item: &DownloadItem, address: &NewAddress, probe: &ProbeInfo) ->
     RefreshVerdict::Continue
 }
 
-fn renew_audio(old: &YoutubeSpec, new: &mut YoutubeSpec) {
+fn renew_audio(old: &YoutubeSpec, new: &mut YoutubeSpec) -> bool {
     if new.audio == old.audio {
-        return;
+        return false;
     }
     if let Some(index) =
         new.audio_tracks.iter().position(|track| track.m4a.as_ref() == Some(&old.audio) || track.opus.as_ref() == Some(&old.audio))
     {
-        new.use_audio_track(index);
+        return new.use_audio_track(index);
     }
+    false
 }
 
 fn stream_verdict(item: &DownloadItem, address: &mut NewAddress) -> RefreshVerdict {
     if let (Some(old), Some(new)) = (&item.youtube, &mut address.youtube) {
-        renew_audio(old, new);
+        if renew_audio(old, new) {
+            address.media.estimate = None;
+        }
         address.media.read_youtube(new);
         if old.video != new.video || old.audio != new.audio {
             return RefreshVerdict::AskFirst(
@@ -262,7 +265,7 @@ impl KlippoApp {
         let media = item.media.clone();
         let original = item.url.clone();
         let hls = item.kind == DownloadKind::Hls;
-        let prefs = self.settings.video.clone();
+        let prefs = self.settings.inspection_preferences();
         let options = self.page_request_options(&page);
         let Some(r) = self.refresh.as_mut() else {
             return;
@@ -485,7 +488,7 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
     if let Some(yt) = &address.youtube {
         item.youtube = Some(yt.clone());
         item.media.read_youtube(yt);
-        item.total_size = yt.total_size();
+        item.total_size = item.media.estimate;
         if let Some(chosen) = &mut item.subtitles {
             *chosen =
                 chosen.iter().filter_map(|old| yt.captions.iter().find(|t| t.lang == old.lang && t.name == old.name).cloned()).collect();
@@ -599,16 +602,19 @@ mod tests {
         item.subtitles = Some(vec![Track { lang: "en".into(), url: "expired".into(), ..Default::default() }]);
         let new = YoutubeSpec {
             audio: YoutubeFormat { itag: 140, xtags: "original".into(), ..Default::default() },
-            audio_tracks: vec![YoutubeAudioTrack { m4a: Some(audio.clone()), ..Default::default() }],
+            audio_tracks: vec![YoutubeAudioTrack { m4a: Some(audio.clone()), download_estimate: Some(2_000_000), ..Default::default() }],
             captions: vec![Track { lang: "en".into(), url: "fresh".into(), ..Default::default() }],
             sabr_url: "https://example.com/fresh".into(),
             ..old
         };
         let mut next = NewAddress { youtube: Some(new), url: "https://www.youtube.com/watch?v=abcdefghijk".into(), ..Default::default() };
+        next.media.estimate = Some(1_000_000);
         assert!(next.same_source(&item));
         assert_eq!(stream_verdict(&item, &mut next), RefreshVerdict::Continue);
         apply_address(&mut item, &next);
         assert_eq!(item.youtube.as_ref().unwrap().audio, audio);
+        assert_eq!(item.total_size, Some(2_000_000));
+        assert_eq!(item.media.estimate, item.total_size);
         assert_eq!(item.subtitles.as_ref().unwrap()[0].url, "fresh");
         next.youtube.as_mut().unwrap().video_id = "other".into();
         assert!(!next.same_source(&item));

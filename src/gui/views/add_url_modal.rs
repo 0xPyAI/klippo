@@ -161,19 +161,16 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                     ui.spacing_mut().item_spacing.y = 2.;
                     ui.add(egui::Label::new(RichText::new(&app.add.filename).font(theme::semibold(17.))).truncate())
                         .on_hover_text(&app.add.filename);
-                    let size = match (&app.add.youtube, &app.add.probe) {
-                        _ if app.add.kind == DownloadKind::Torrent => match &app.add.torrent {
+                    let size = match (&app.add.kind, &app.add.probe) {
+                        (DownloadKind::Torrent, _) => match &app.add.torrent {
                             TorrentProbe::Done(info) => Some(format_bytes(chosen_torrent_size(info, &app.add.torrent_choice))),
                             TorrentProbe::Pending { .. } => Some("Checking size…".to_string()),
                             _ => None,
                         },
-                        (Some(yt), _) => yt.total_size().map(|n| format!("~{} to download", format_bytes(n))),
-                        (None, ProbeState::Done(info)) => info.total_size.map(format_bytes),
-                        (None, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
-                        _ => None,
-                    };
-                    let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{} to download", format_bytes(n))))
-                        .unwrap_or_else(|| "Size unknown".to_owned());
+                        (DownloadKind::Http, ProbeState::Done(info)) if info.total_size.is_some() => info.total_size.map(format_bytes),
+                        (DownloadKind::Http, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
+                        _ => app.add.download_size().map(|n| format!("~{} to download", format_bytes(n))),
+                    }.unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
                         DownloadKind::Hls => "Media stream".to_string(),
                         DownloadKind::Torrent => "BitTorrent".to_string(),
@@ -342,7 +339,10 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
             let current = found.audio.get(app.add.audio_choice).map(label).unwrap_or_default();
             let combo = egui::ComboBox::from_id_salt("dfi_audio").width(300.0).selected_text(&current).show_ui(ui, |ui| {
                 for (i, t) in found.audio.iter().enumerate() {
-                    ui.selectable_value(&mut app.add.audio_choice, i, label(t));
+                    let compatible = app.add.youtube.as_ref().is_none_or(|yt| yt.audio_format(i).is_some());
+                    ui.add_enabled_ui(compatible, |ui| {
+                        ui.selectable_value(&mut app.add.audio_choice, i, label(t));
+                    });
                 }
             });
             name_combo(&combo, "Audio language", &current);
