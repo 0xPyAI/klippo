@@ -26,6 +26,10 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 
 ## Where it goes
 
+For connection checks the extension reports its browser family, extension
+version and capture switch to the local app. Klippo keeps this information
+in memory and displays the time of the most recent reply.
+
 All of this goes only to the Klippo program on the same computer, through
 the browser's native messaging. The extension sends nothing to the developer
 or to any other server, and it has no analytics or advertising.

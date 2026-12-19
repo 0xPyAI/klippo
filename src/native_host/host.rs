@@ -32,6 +32,7 @@ fn host_names() -> impl Iterator<Item = &'static str> {
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct ExtensionRequest {
+    pub browser_info: Option<crate::gui::ipc::BrowserInfo>,
     pub private: bool,
     pub action: Option<String>,
     pub url: String,
@@ -266,8 +267,8 @@ pub fn run_native_host() -> io::Result<()> {
     while let Some(buffer) = read_message(&mut stdin)? {
         let resp = match serde_json::from_slice::<ExtensionRequest>(&buffer) {
             Ok(req) => {
-                if browser && req.action.as_deref() == Some("ping") {
-                    crate::gui::ipc::notify_browser_ping();
+                if browser && (req.action.as_deref() == Some("ping") || (req.action.as_deref() == Some("config") && req.browser_info.is_some())) {
+                    crate::gui::ipc::notify_browser_ping(req.browser_info.clone());
                 }
                 handle_request(req)
             }

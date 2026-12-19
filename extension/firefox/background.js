@@ -58,7 +58,8 @@ async function cookieHeader(url, incognito) {
       // Chromium names its private store "1", Firefox "firefox-private".
       const stores = await api.cookies.getAllCookieStores();
       const store = stores.find((s) => s.incognito) || stores.find((s) => s.id === "1" || s.id === "firefox-private");
-      if (store) query.storeId = store.id;
+      if (!store) return "";
+      query.storeId = store.id;
     }
     const cookies = await api.cookies.getAll(query);
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
@@ -67,7 +68,27 @@ async function cookieHeader(url, incognito) {
   }
 }
 
-function sendToHost(message) {
+// Report only the browser family, extension version and capture switch.
+// No browsing addresses or profile identifiers go into connection diagnostics.
+async function connectionInfo() {
+  const ua = navigator.userAgent || "";
+  let name = "Chrome";
+  if (/Firefox\//.test(ua)) name = "Firefox";
+  else if (/Edg\//.test(ua)) name = "Edge";
+  else if (/OPR\//.test(ua)) name = "Opera";
+  else if (/Vivaldi\//.test(ua)) name = "Vivaldi";
+  else {
+    try {
+      if (await navigator.brave?.isBrave?.()) name = "Brave";
+    } catch {}
+  }
+  return { name, version: api.runtime.getManifest()?.version || "", capture: await isEnabled() };
+}
+
+async function sendToHost(message) {
+  if (message.action === "ping" || message.action === "config") {
+    message = { ...message, browser_info: await connectionInfo() };
+  }
   return api.runtime.sendNativeMessage(HOST, message);
 }
 
@@ -1723,6 +1744,7 @@ async function handleMessage(msg, sender) {
     }
     case "set-enabled":
       await api.storage.local.set({ enabled: !!msg.enabled });
+      sendToHost({ action: "ping" }).catch(() => {});
       await refreshAllBadges();
       return { ok: true };
     default:

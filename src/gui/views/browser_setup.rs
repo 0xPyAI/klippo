@@ -2,11 +2,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use super::controls::{action_button, ButtonStyle};
 use super::dialog_ui::{button, group_box, note, right_buttons};
 use crate::gui::icons::Icon;
+use crate::gui::ipc::BrowserInfo;
 use crate::gui::state::{dirs_downloads, AppSettings};
 use crate::gui::{system, theme};
 use crate::native_host::{self, BrowserTargets, Registration};
@@ -16,6 +17,8 @@ pub(crate) struct BrowserSetup {
     check: Option<Check>,
     notice: Option<Result<String, String>>,
     last_ping: Option<Instant>,
+    connections: std::collections::HashMap<String, (Instant, BrowserInfo)>,
+    testing_since: Option<Instant>,
     package: Package,
     saved_zip: Option<PathBuf>,
 }
@@ -45,10 +48,7 @@ impl Package {
 
     fn save(self, path: &Path) -> std::io::Result<()> {
         if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Choose a filename ending in .zip",
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Choose a filename ending in .zip"));
         }
         std::fs::write(path, self.archive())
     }
@@ -100,8 +100,18 @@ fn registration_label(status: &Registration) -> (&'static str, &'static str) {
 }
 
 impl BrowserSetup {
-    pub fn extension_replied(&mut self) {
-        self.last_ping = Some(Instant::now());
+    pub fn extension_replied(&mut self, report: Option<BrowserInfo>) {
+        let now = Instant::now();
+        self.last_ping = Some(now);
+        self.testing_since = None;
+        if let Some(info) = report {
+            if matches!(info.name.as_str(), "Brave" | "Chrome" | "Edge" | "Firefox" | "Opera" | "Vivaldi")
+                && info.version.len() <= 32
+                && info.version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            {
+                self.connections.insert(info.name.clone(), (now, info));
+            }
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -126,6 +136,7 @@ impl BrowserSetup {
         if self.check.as_ref().is_some_and(|c| c.targets != targets || &c.ids != ids) {
             self.refresh();
             self.last_ping = None;
+            self.connections.clear();
         }
         // Keep filesystem and registry checks out of the per-frame draw path.
         if self.check.is_none() && targets.firefox && !(targets.chromium || targets.edge || targets.brave) {
@@ -154,6 +165,7 @@ impl BrowserSetup {
 
         if apply {
             self.last_ping = None;
+            self.connections.clear();
             let outcome = native_host::register_native_host_for(ids, targets);
             *check = Check::new(targets, ids);
             let missing = &check.registration.missing;
@@ -173,11 +185,69 @@ impl BrowserSetup {
             ui.colored_label(look.warning, format!("Needs repair: {}", check.registration.missing.join(", ")));
         }
 
-        if verified && !apply {
-            ui.colored_label(look.success, "Browser extension reached Klippo in the last minute.");
-        } else if enabled {
-            note(ui, "Open Klippo Integration in your browser to check the connection.");
-        }
+        let registered = &check.registration.ready;
+        group_box(ui, "Browser connections", |ui| {
+            egui::Grid::new("klippo_browser_status").num_columns(3).spacing([18., 6.]).show(ui, |ui| {
+                for (name, selected, key) in [
+                    ("Brave", settings.browser_brave, "Brave"),
+                    ("Chrome", settings.browser_chrome, "Chrome"),
+                    ("Edge", settings.browser_edge, "Edge"),
+                    ("Firefox", settings.browser_firefox, "Firefox"),
+                    ("Opera", settings.browser_opera, "Chrome"),
+                    ("Vivaldi", settings.browser_vivaldi, "Chrome"),
+                ] {
+                    let report = self.connections.get(name);
+                    if !selected && report.is_none() {
+                        continue;
+                    }
+                    ui.label(RichText::new(name).strong());
+                    let recent = report.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60));
+                    let (text, color) = if recent {
+                        if report.is_some_and(|(_, info)| info.capture) {
+                            ("Connected", look.success)
+                        } else {
+                            ("Connected · capture off", look.warning)
+                        }
+                    } else if !selected {
+                        ("Not selected", look.text_secondary)
+                    } else if !registered.contains(&key) {
+                        ("Needs setup", look.warning)
+                    } else if report.is_some() {
+                        ("Last reply over 1 min ago", look.text_secondary)
+                    } else {
+                        ("No reply yet", look.text_secondary)
+                    };
+                    ui.colored_label(color, text);
+                    if let Some((_, info)) = report.filter(|(_, info)| !info.version.is_empty()) {
+                        let mismatch = info.version != env!("CARGO_PKG_VERSION");
+                        let text = format!("v{}{}", info.version, if mismatch { " · different version" } else { "" });
+                        ui.colored_label(if mismatch { look.warning } else { look.text_secondary }, text)
+                            .on_hover_text("If the versions differ, reload the bundled extension or download the new ZIP below.");
+                    } else {
+                        note(ui, "—");
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.);
+            if button(ui, enabled, "Test connection").clicked() {
+                self.testing_since = Some(Instant::now());
+                self.last_ping = None;
+                self.connections.clear();
+                self.notice = None;
+            }
+            if let Some(since) = self.testing_since {
+                if since.elapsed().as_secs() < 60 {
+                    note(ui, "Waiting for a reply. Open the Klippo Integration popup in the browser you want to test.");
+                } else {
+                    ui.colored_label(look.warning, "No reply. Check that the extension is enabled, select Repair and try again.");
+                }
+            } else if verified && !apply && self.connections.is_empty() {
+                note(ui, "An older extension replied. Update it to see browser details.");
+            } else {
+                note(ui, "Connected means a reply within the last minute. Open the extension popup to refresh a browser.");
+            }
+        });
 
         group_box(ui, "Browser extension", |ui| {
             ui.horizontal(|ui| {
@@ -285,20 +355,11 @@ mod tests {
             assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
             match package {
                 Package::Chromium => {
-                    let key = base64::engine::general_purpose::STANDARD
-                        .decode(manifest["key"].as_str().unwrap())
-                        .unwrap();
-                    let id: String = Sha256::digest(key)[..16]
-                        .iter()
-                        .flat_map(|b| [b >> 4, b & 15])
-                        .map(|n| (b'a' + n) as char)
-                        .collect();
+                    let key = base64::engine::general_purpose::STANDARD.decode(manifest["key"].as_str().unwrap()).unwrap();
+                    let id: String = Sha256::digest(key)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
                     assert_eq!(id, native_host::BUNDLED_EXTENSION_ID);
                 }
-                Package::Firefox => assert_eq!(
-                    manifest["browser_specific_settings"]["gecko"]["id"],
-                    native_host::FIREFOX_EXTENSION_ID
-                ),
+                Package::Firefox => assert_eq!(manifest["browser_specific_settings"]["gecko"]["id"], native_host::FIREFOX_EXTENSION_ID),
             }
         }
     }
@@ -314,27 +375,31 @@ mod tests {
 
     #[test]
     fn registration_is_not_an_extension_check() {
-        let ready = Registration {
-            ready: vec!["Brave"],
-            missing: vec![],
-        };
+        let ready = Registration { ready: vec!["Brave"], missing: vec![] };
         assert_eq!(registration_label(&ready), ("Windows registration ready", "Repair"));
-        let partial = Registration {
-            ready: vec!["Edge"],
-            missing: vec!["Brave"],
-        };
+        let partial = Registration { ready: vec!["Edge"], missing: vec!["Brave"] };
         assert_eq!(registration_label(&partial), ("Windows registration incomplete", "Repair"));
-        let missing = Registration {
-            ready: vec![],
-            missing: vec!["Brave"],
-        };
+        let missing = Registration { ready: vec![], missing: vec!["Brave"] };
         assert_eq!(registration_label(&missing).1, "Install");
         assert_eq!(registration_label(&Registration::default()).0, "Select a browser below");
         let mut setup = BrowserSetup::default();
         assert!(!setup.recently_verified());
-        setup.extension_replied();
+        setup.extension_replied(None);
         assert!(setup.recently_verified());
         setup.last_ping = Some(Instant::now() - Duration::from_secs(61));
         assert!(!setup.recently_verified());
+    }
+
+    #[test]
+    fn each_browser_has_its_own_connection_report() {
+        let mut setup = BrowserSetup { testing_since: Some(Instant::now()), ..Default::default() };
+        for name in ["Brave", "Firefox", "unknown"] {
+            setup.extension_replied(Some(BrowserInfo { name: name.into(), version: "1.9.3".into(), capture: name == "Brave" }));
+        }
+        assert!(setup.testing_since.is_none());
+        assert_eq!(setup.connections.len(), 2);
+        assert!(setup.connections["Brave"].1.capture);
+        assert!(!setup.connections["Firefox"].1.capture);
+        assert!(!setup.connections.contains_key("Chrome"));
     }
 }

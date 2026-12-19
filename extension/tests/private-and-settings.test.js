@@ -11,6 +11,27 @@ const cookieApi = {
 };
 const privateTab = { "tabs.get": async (id) => ({ id, incognito: true, url: "https://www.example.com/watch", title: "Private video" }) };
 
+test("diagnostics identify Brave and report the extension version and capture switch with no tab data", async () => {
+  const { bg, sentToHost } = withHost({
+    "runtime.getManifest": () => ({ version: "1.9.3" }),
+    "storage.local.get": async () => ({ enabled: false }),
+  });
+  bg.context.navigator.brave = { isBrave: async () => true };
+  await bg.context.handleMessage({ type: "status" }, {});
+  const diagnostic = sentToHost.find((message) => message.action === "ping");
+  assert.deepEqual(plain(diagnostic), { action: "ping", browser_info: { name: "Brave", version: "1.9.3", capture: false } });
+  delete bg.context.navigator.brave;
+  for (const [ua, expected] of [["Firefox/130", "Firefox"], ["Chrome/131 Edg/131", "Edge"], ["OPR/95", "Opera"], ["Vivaldi/8", "Vivaldi"]]) {
+    bg.context.navigator.userAgent = ua;
+    assert.equal((await bg.context.connectionInfo()).name, expected);
+  }
+});
+
+test("a missing private cookie store never falls back to the normal store", async () => {
+  const { bg } = withHost({ "cookies.getAllCookieStores": async () => [{ id: "0" }] });
+  assert.equal(await bg.context.cookieHeader("https://example.org", true), "");
+});
+
 /** A background whose native host records each message and answers "ok". */
 function withHost(api = {}) {
   const sentToHost = [];

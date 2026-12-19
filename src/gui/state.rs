@@ -3390,7 +3390,7 @@ impl KlippoApp {
 
     pub fn handle_message(&mut self, msg: IpcMessage, ctx: Option<&egui::Context>) {
         if msg.browser_ping {
-            self.browser_setup.extension_replied();
+            self.browser_setup.extension_replied(msg.browser_info);
             return;
         }
         // "Refresh download address" waits for the link that the user clicks in the browser.
