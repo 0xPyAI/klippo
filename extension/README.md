@@ -111,14 +111,30 @@ form's fields.
   goes to Klippo like any other download.
 - When Klippo cannot be reached, the browser keeps the download.
 
+### Chapters and live recording in 1.9.3
+
+Use the 1.9.3 desktop app and its matching extension. If a control is
+missing after an update, [check the connection and extension version](#set-up-the-windows-connection).
+
+- **Save chapters.** When a YouTube video supplies chapter markers or a
+  timestamped description, look for the chapter count next to a quality.
+  Choose a quality or **Audio only**, then expand **Choose chapters** in
+  **Download File Info**. Klippo downloads the full source once and uses
+  FFmpeg to save the selected MP4 or M4A clips. Use the bundled extension
+  for YouTube support. See [how to save individual chapters](../README.md#save-individual-chapters).
+- **Record live HLS.** Choose **LIVE · Record** in the browser, then
+  **Record live** in Klippo. Click **Stop & save** to finish early.
+  [Live recordings](../README.md#record-a-live-stream) have no fixed size
+  and cannot be resumed.
+
 ## What the video button finds
 
-Sizes marked with `~` estimate how much data Klippo will download. For HLS,
-Klippo uses complete byte ranges or the playlist's average bitrate and
-duration. A peak bitrate alone leaves the size unknown. When tracks are
+The [size labels](../README.md#how-klippo-reports-file-sizes) distinguish
+direct file sizes from transfer estimates such as `~45.30 MB to download`.
+For HLS, Klippo uses complete byte ranges or the playlist's average bitrate
+and duration. A peak bitrate alone gives **Size unknown**. When tracks are
 separate, the estimate includes both video and audio. Joining tracks or
-saving the stream as MP4 can change the size. Klippo shows the saved file's
-actual size when the download finishes.
+saving the stream as MP4 can change the final size.
 
 - Direct files (MP4, WebM, MKV, MOV, FLV, MP3, M4A, ...) that a page plays,
   with the picture height, codec, file size and length, for example
@@ -129,16 +145,15 @@ actual size when the download finishes.
 - Files that a player loads in parts named in the address (Facebook and
   Instagram: `bytestart`/`byteend`; `range=0-1048575`) are one entry, and
   Klippo downloads the whole file.
-- HLS streams (`.m3u8`): each quality of a master playlist (with its codec),
-  the length and an estimated size. When the quality has its sound in a
-  separate audio playlist (`#EXT-X-MEDIA:TYPE=AUDIO`, as Reddit, X and many
-  players do), the entry says "with audio" and Klippo downloads both and
-  joins them. The qualities of a video come first and its best
-  audio rendition last ("Audio only"). A quality whose playlist names no
-  audio at all says "no sound in this video": the site's own file is silent,
-  so the download is silent too. Fragmented-MP4 (CMAF) streams become one `.mp4`;
-  MPEG-TS streams become one `.ts` (separate TS audio, or packed AAC, AC-3
-  or E-AC-3 audio, is merged in time order).
+- For HLS streams (`.m3u8`), the button lists each quality and its codec.
+  Finished streams show duration and an estimated size when available.
+  Supported broadcasts show **LIVE · Record**. If the quality has a separate
+  audio playlist (`#EXT-X-MEDIA:TYPE=AUDIO`), the entry says **with audio**
+  and Klippo joins the tracks. **Audio only** appears after the video
+  qualities. **No sound in this video** means the source is silent.
+  Klippo joins fragmented MP4 (CMAF) into one MP4. By default, MPEG-TS
+  streams with H.264 video and AAC audio become MP4, and AAC-only streams
+  become M4A. Other MPEG-TS codecs stay in `.ts`.
 - DASH manifests (`.mpd`): one entry per video height, "with audio"; Klippo
   reads the manifest (SegmentTemplate, SegmentTimeline, SegmentList or one
   file per stream), downloads the chosen MP4 video and the AAC audio, and
@@ -148,10 +163,10 @@ actual size when the download finishes.
   (DASH-style files such as `DASH_720.mp4` and `DASH_AUDIO_128.mp4`) are
   offered together as "with audio" and joined into one MP4. A video that has
   its own sound track is not joined with other audio.
-- YouTube videos (watch pages, Shorts, YouTube Music): every quality with
-  the size of video plus audio, and "Audio only · M4A". A quality is H.264
-  or AV1 in MP4 (joined with AAC audio into one MP4), or VP9 in WebM where
-  YouTube has nothing else (joined with Opus audio into one WebM).
+- For YouTube videos, Shorts and YouTube Music, the bundled extension
+  lists supported qualities, estimated transfer sizes when available and
+  **Audio only · M4A**. Klippo joins H.264 or AV1 video and AAC audio into
+  MP4, or VP9 video and Opus audio into WebM.
 
 ### How YouTube works
 
@@ -182,32 +197,25 @@ other players seek and play the sound correctly).
   "Download File Info" asks you to turn on subtitles (CC) in the player and
   choose the quality again.
 
-Limits:
+## Stream limits
 
-- **LIVE · Record** opens a supported HLS broadcast in the desktop app.
-  Choose **Record live**, then **Stop & save** to finish early. Live video
-  has no fixed size. YouTube broadcasts need an accessible HLS playlist.
+- Live recording needs an accessible HLS playlist, including on YouTube.
   Live DASH and live SABR are unsupported.
-- YouTube qualities show a chapter count when the player supplies chapter
-  markers or a timestamped description. In **Download File Info**, expand
-  **Choose chapters** to select MP4 video or M4A audio clips. This needs
-  FFmpeg on the desktop. Klippo transfers the whole source once and keeps
-  only the selected clips. The Chrome Web Store package omits YouTube support.
-- DRM-protected HLS (SAMPLE-AES, FairPlay), DRM-protected DASH streams and
-  encrypted MP4 or WebM files are not supported; they are listed but
-  marked.
-  AES-128 HLS streams are decrypted.
-- Klippo prefers a stream's AAC audio; AC-3 and E-AC-3 audio (TS or packed)
-  is joined too.
+- Klippo supports AES-128 HLS. It cannot save DRM-protected HLS
+  (SAMPLE-AES, FairPlay), DRM-protected DASH or encrypted MP4 or WebM files.
+- Klippo prefers AAC audio. It can also join AC-3 and E-AC-3 audio in
+  MPEG-TS or packed audio streams.
 
 ## Tests
 
-The tests run `background.js` and `media_head.js` in Node with a fake
-extension API (Node 20 or later):
+From the repository root, run the tests with Node 20 or later. They use a
+simulated browser API to check media detection, size estimates, chapter
+markers, live streams, the popup and download capture.
 
-```
+```powershell
 node --test extension/tests/
 ```
 
-`KLIPPO_BACKGROUND=<file>` runs them on another copy of `background.js`.
-`chromium/` and `firefox/` must have the same script files; a test checks this.
+The default is Chromium. To exercise the Firefox background script, set
+`KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running
+the same command. A separate test checks that the shared scripts match.
