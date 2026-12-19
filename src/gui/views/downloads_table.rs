@@ -374,7 +374,7 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                     let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
                                     Icon::Category(item.category).paint(ui.painter(), r, look.accent);
                                     ui.add(egui::Label::new(RichText::new(&item.filename).font(theme::semibold(12.5))).truncate())
-                                        .on_hover_text(&item.url);
+                                        .on_hover_text(crate::gui::state::display_link(&item.url, item.private));
                                 }
                                 "q" => {
                                     if let Some(q) = item.queue {
@@ -412,7 +412,7 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                         "last_try" => item.last_try_string().to_owned(),
                                         "description" => item.description.clone(),
                                         "save_to" => item.save_path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-                                        _ => item.referer.clone().unwrap_or_default(),
+                                        _ => item.referer.as_deref().map(|s| crate::gui::state::display_link(s, item.private)).unwrap_or_default(),
                                     };
                                     ui.add(egui::Label::new(RichText::new(text).color(look.text_secondary)).truncate());
                                 }

@@ -114,7 +114,7 @@ impl YoutubeSpec {
             Some(v) => v.size?,
             None => 0,
         };
-        Some(video + self.audio.size?)
+        video.checked_add(self.audio.size?)
     }
 
     pub fn watch_url(&self) -> String {

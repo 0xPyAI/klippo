@@ -59,14 +59,20 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 let look = theme::current(ui.ctx());
                 let color = status_color(&look, item.status);
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
-                    icons::file_tile(ui.painter(), r, item.category, &look);
+                    if let Some(texture) = app.covers.item(app, ui.ctx(), item) {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(75., 42.), Sense::hover());
+                        crate::gui::video::covers::paint(ui, r, &texture);
+                    } else {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
+                        icons::file_tile(ui.painter(), r, item.category, &look);
+                    }
                     ui.add_space(5.);
                     ui.vertical(|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(&item.filename).font(theme::semibold(16.))).truncate())
                             .on_hover_text(&item.filename);
-                        ui.add(egui::Label::new(egui::RichText::new(&item.url).color(look.text_secondary)).truncate())
-                            .on_hover_text(&item.url);
+                        let link = crate::gui::state::display_link(&item.url, item.private);
+                        ui.add(egui::Label::new(egui::RichText::new(&link).color(look.text_secondary)).truncate())
+                            .on_hover_text(link);
                     });
                 });
                 ui.add_space(8.);

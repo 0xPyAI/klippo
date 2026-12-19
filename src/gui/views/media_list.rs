@@ -161,7 +161,7 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     events.more(&more, app, item);
     let response = response.on_hover_ui(|ui| {
         ui.label(egui::RichText::new(&item.filename).font(theme::semibold(13.)));
-        ui.label(&item.url);
+        ui.label(crate::gui::state::display_link(&item.url, item.private));
         if let Some(queue) = item.queue {
             ui.label(app.queue_name(queue));
         }

@@ -46,7 +46,7 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
             });
             ui.add_space(6.0);
             ui.label("Address");
-            let mut url = item.url.clone();
+            let mut url = crate::gui::state::display_link(&item.url, item.private);
             fixed_width(ui, f32::INFINITY, |ui| ui.add(egui::TextEdit::singleline(&mut url).margin(crate::gui::theme::EDIT_MARGIN).desired_width(f32::INFINITY).interactive(false)));
             ui.add_space(4.0);
             ui.label("Saved to");

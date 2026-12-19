@@ -1288,6 +1288,23 @@ pub fn server_of(url: &str) -> Option<String> {
     url::Url::parse(url.trim()).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
+/// Do not put signed query parameters, credentials or private locations in
+/// list tooltips or the progress and completion windows. Copy link is explicit.
+pub fn display_link(link: &str, private: bool) -> String {
+    if private {
+        return "Private download".into();
+    }
+    let Ok(mut url) = url::Url::parse(link.trim()) else { return "Local file".into() };
+    if !matches!(url.scheme(), "http" | "https" | "ftp") {
+        return if url.scheme() == "magnet" { "Magnet link" } else { "Local file" }.into();
+    }
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
 pub fn app_data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata).join("Klippo")
@@ -1595,6 +1612,18 @@ impl Default for BatchDialog {
 }
 
 impl BatchDialog {
+    pub fn close(&mut self) {
+        if self.private || self.from_browser {
+            *self = Self::default();
+        } else {
+            self.open = false;
+            self.choosing_queue = false;
+            self.auth_enabled = false;
+            self.username.clear();
+            self.password.clear();
+        }
+    }
+
     /// Expands the pattern (or the URL list) into addresses.
     pub fn urls(&self) -> Vec<String> {
         match self.mode {
@@ -3485,6 +3514,7 @@ impl KlippoApp {
             self.quit_when_done = true;
         }
         if !msg.batch_urls.is_empty() {
+            self.batch = BatchDialog::default();
             self.batch.mode = BatchMode::List;
             self.batch.urls_text = msg.batch_urls.join("\n");
             self.batch.from_browser = true;
@@ -3816,6 +3846,20 @@ pub fn write_ef2(items: &[&DownloadItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_views_remove_link_credentials_and_private_batch_state() {
+        assert_eq!(display_link("https://login:pass@site.example.org/clip?token=password#secret", false), "https://site.example.org/clip");
+        assert_eq!(display_link("https://site.example.org/clip", true), "Private download");
+        assert_eq!(display_link("magnet:?xt=urn:btih:secret", false), "Magnet link");
+        let mut dialog = BatchDialog {
+            private: true, open: true, choosing_queue: true, urls_text: "https://site.example.org/secret".into(),
+            username: "user".into(), password: "password".into(), pattern: "private".into(), ..Default::default()
+        };
+        dialog.close();
+        assert!(!dialog.open && !dialog.choosing_queue && !dialog.private);
+        assert!(dialog.urls_text.is_empty() && dialog.pattern.is_empty() && dialog.username.is_empty() && dialog.password.is_empty());
+    }
 
     #[test]
     fn a_saved_file_keeps_the_version_before_it() {

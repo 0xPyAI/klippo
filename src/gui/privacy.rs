@@ -112,7 +112,11 @@ pub(super) fn migrate(dir: &std::path::Path) -> io::Result<()> {
                 continue;
             }
             let protected = seal(&data)?;
-            let temp = dir.join(format!("{name}.protecting"));
+            // Keep any interrupted migration intact. A stale staging file must
+            // not prevent future launches from protecting the original.
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce).map_err(|_| io::Error::other("Cannot stage a protected profile"))?;
+            let temp = dir.join(format!("{name}{suffix}.{:016x}.protecting", u64::from_le_bytes(nonce)));
             let mut writer = fs::File::create_new(&temp)?;
             let written = writer.write_all(protected.as_bytes()).and_then(|_| writer.sync_all());
             drop(writer);
@@ -139,12 +143,15 @@ mod tests {
     #[test]
     fn profile_round_trip_and_legacy_migration_protect_backups() {
         let dir = tempfile::tempdir().unwrap();
+        let interrupted = dir.path().join("settings.json.protecting");
+        std::fs::write(&interrupted, "interrupted").unwrap();
         let sample = r#"{"password":"test-only secret","name":"日本語"}"#;
         for name in ["settings.json", "downloads.json.bak", "downloads.json.bad"] {
             std::fs::write(dir.path().join(name), sample).unwrap();
         }
         migrate(dir.path()).unwrap();
         migrate(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(interrupted).unwrap(), "interrupted");
         for name in ["settings.json", "downloads.json.bak", "downloads.json.bad"] {
             let path = dir.path().join(name);
             let raw = std::fs::read_to_string(path).unwrap();

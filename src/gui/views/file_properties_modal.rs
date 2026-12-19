@@ -72,6 +72,9 @@ impl KlippoApp {
     /// Puts the file and its partial data (resume state, stream parts) at
     /// `new_path` and changes the list item.
     fn relocate(&mut self, id: u64, new_path: PathBuf) -> Result<(), String> {
+        if self.converting_item(id) {
+            return Err("Finish the conversion before renaming or moving the source file.".into());
+        }
         let Some(item) = self.item(id) else { return Err("The download is gone".to_string()) };
         let (old_path, kind) = (item.save_path.clone(), item.kind);
         if new_path.exists() {
