@@ -88,6 +88,9 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         ignore_time_changes: true,
         set_file_time: false,
         youtube: None,
+        stream_estimate: None,
+        record_live: false,
+        chapter_plan: None,
         audio_url: None,
         ftp: Default::default(),
         ts_to_mp4: true,
@@ -247,6 +250,7 @@ fn bridge_runs_hls_streams() {
     let target = dir.path().join("stream.ts");
     let mut req = request(9, &format!("http://{}/live/index.m3u8", addr), target.clone());
     req.kind = DownloadKind::Hls;
+    req.stream_estimate = Some(12_000); // deliberately different from the 7000-byte output
 
     let bridge = DownloadManagerBridge::new();
     bridge.start_download(req);
@@ -261,4 +265,177 @@ fn bridge_runs_hls_streams() {
     assert_eq!(data.len(), 7000);
     assert_eq!(final_total, Some(7000));
     assert!(data[..4000].iter().all(|&b| b == 1) && data[4000..].iter().all(|&b| b == 2));
+}
+
+async fn sample_media(path: &std::path::Path) {
+    use klippo::core::video::tools;
+    let mut cmd = tools::command("", "ffmpeg").unwrap();
+    cmd.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=192x108:rate=16",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100",
+        "-t",
+        "2",
+        "-threads",
+        "1",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-g",
+        "16",
+        "-c:a",
+        "aac",
+        "-n",
+    ])
+    .arg(path);
+    tools::capture(&mut cmd, 512, 20, "sample media").await.unwrap();
+}
+
+#[tokio::test]
+async fn bridge_live_master_records_until_stop_then_publishes_a_decodable_video() {
+    use klippo::core::video::tools;
+    if tools::locate("", "ffmpeg").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("input.ts");
+    sample_media(&sample).await;
+    let data = std::fs::read(sample).unwrap();
+    let bytes = data.len() as u64;
+    // Both the track probe and the recorder follow the same-origin master.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/master.m3u8", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for mut socket in listener.incoming().flatten().take(5) {
+            let mut input = BufReader::new(&socket);
+            let mut request = String::new();
+            input.read_line(&mut request).unwrap();
+            for header in input.lines() {
+                if header.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body: &[u8] = match request.split_whitespace().nth(1).unwrap() {
+                "/master.m3u8" => b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=192x108\nvideo.m3u8\n",
+                "/video.m3u8" => b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2,\npiece.ts\n",
+                "/piece.ts" => &data,
+                other => panic!("unexpected request {other}"),
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            socket.write_all(body).unwrap();
+        }
+    });
+    let bridge = DownloadManagerBridge::new();
+    bridge.probe_tracks(21, url.clone(), None, Vec::new(), RequestOptions::default());
+    assert!(wait(&bridge, Duration::from_secs(8), |event| {
+        if let GuiEvent::Tracks { probe_id: 21, result } = event {
+            assert!(result.as_ref().unwrap().live);
+            return true;
+        }
+        false
+    }));
+    let target = dir.path().join("show.ts");
+    let mut req = request(22, &url, target.clone());
+    req.kind = DownloadKind::Hls;
+    req.record_live = true;
+    req.stream_estimate = Some(123_456);
+    bridge.start_download(req);
+    let (mut recording, mut duration) = (false, 0);
+    assert!(wait(&bridge, Duration::from_secs(8), |event| {
+        match event {
+            GuiEvent::StatusChanged { status: DownloadStatus::Recording, .. } => recording = true,
+            GuiEvent::Recorded { seconds, .. } => duration = *seconds,
+            GuiEvent::StatusChanged { status: DownloadStatus::Failed, error, .. } => panic!("{error:?}"),
+            GuiEvent::Progress { downloaded, total, .. } => {
+                assert!(total.is_none());
+                return recording && duration == 2 && *downloaded == bytes;
+            }
+            _ => {}
+        }
+        false
+    }));
+    assert!(!target.exists());
+    bridge.pause_download(22);
+    let mut saved = PathBuf::new();
+    let mut finished_size = None;
+    assert!(wait(&bridge, Duration::from_secs(10), |event| {
+        match event {
+            GuiEvent::Completed { save_path, .. } => {
+                saved.clone_from(save_path);
+                return true;
+            }
+            GuiEvent::Progress { total, .. } => finished_size = *total,
+            GuiEvent::StatusChanged { status: DownloadStatus::Failed, error, .. } => panic!("{error:?}"),
+            _ => {}
+        }
+        false
+    }));
+    bridge.shutdown(Duration::from_secs(2));
+    server.join().unwrap();
+    assert_eq!(saved, target.with_extension("mp4"));
+    assert_eq!(finished_size, Some(std::fs::metadata(&saved).unwrap().len()));
+    let mut cmd = tools::command("", "ffmpeg").unwrap();
+    cmd.args(["-v", "error", "-nostdin", "-xerror", "-i"]).arg(saved).args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"]);
+    tools::capture(&mut cmd, 512, 20, "decode recording").await.unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn bridge_chapters_publish_only_the_chosen_files_and_report_their_combined_size() {
+    use klippo::core::video::{chapters::Chapter, tools, Media};
+    if tools::locate("", "ffmpeg").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("input.mp4");
+    sample_media(&sample).await;
+    let url = serve(Arc::new(std::fs::read(&sample).unwrap()));
+    let bridge = DownloadManagerBridge::new();
+    let plan = Media {
+        chapters: vec![
+            Chapter { title: "Intro".into(), start_ms: 0, end_ms: 500, selected: true },
+            Chapter { title: "Middle".into(), start_ms: 500, end_ms: 1500, selected: false },
+            Chapter { title: "End".into(), start_ms: 1500, end_ms: 2000, selected: true },
+        ],
+        ..Default::default()
+    };
+    let target = dir.path().join("Class.mp4");
+    let mut req = request(23, &format!("{url}/named"), target.clone());
+    req.chapter_plan = plan.chapter_plan("");
+    bridge.start_download(req);
+    let mut finished_size = None;
+    let mut converted = false;
+    let mut steps = Vec::new();
+    let folder = dir.path().join("Class - Chapters");
+    assert!(wait(&bridge, Duration::from_secs(20), |event| {
+        match event {
+            GuiEvent::StatusChanged { status: DownloadStatus::Converting, .. } => converted = true,
+            GuiEvent::SavingChapter { step, .. } => steps.push(*step),
+            GuiEvent::Completed { save_path, .. } => {
+                assert_eq!(*save_path, folder);
+                return true;
+            }
+            GuiEvent::StatusChanged { status: DownloadStatus::Failed, error, .. } => panic!("{error:?}"),
+            GuiEvent::Progress { total, .. } => finished_size = *total,
+            GuiEvent::Info { .. } => panic!("temporary source leaked into history"),
+            _ => {}
+        }
+        false
+    }));
+    bridge.shutdown(Duration::from_secs(2));
+    assert!(converted && !target.exists());
+    assert_eq!(steps, [1, 2]);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    let size = ["01 - Intro.mp4", "03 - End.mp4"].iter().map(|file| std::fs::metadata(folder.join(file)).unwrap().len()).sum::<u64>();
+    assert_eq!(finished_size, Some(size));
 }

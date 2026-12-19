@@ -340,6 +340,7 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
     }
     let mut is_open = true;
     let mut submit: Option<StartMode> = None;
+    let mut record_live = false;
     dialog_window("Klippo Video Grabber (HLS / M3U8)", ctx, 520.0)
         .id(egui::Id::new("grabber_dialog"))
         .open(&mut is_open)
@@ -379,6 +380,7 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
             });
             ui.add_space(5.);
             note(ui, "Klippo selects the highest quality available. DRM-protected streams are unsupported.");
+            note(ui, "For a broadcast, choose Record live and use Stop & save to finish early.");
             ui.add_space(6.);
             ui.separator();
             let valid = url::Url::parse(app.grabber.url.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
@@ -386,6 +388,10 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
                     if primary_button(ui, valid, "Start Download").clicked() {
+                        submit = Some(StartMode::Now);
+                    }
+                    if button(ui, valid, "Record live").clicked() {
+                        record_live = true;
                         submit = Some(StartMode::Now);
                     }
                     if button(ui, valid, "Download Later").clicked() {
@@ -405,6 +411,7 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
         }
         let new = NewDownload {
             url: app.grabber.url.trim().to_string(),
+            media: crate::core::video::Media { live: record_live, ..Default::default() },
             filename,
             dir: app.grabber.dir.clone(),
             category: Category::Video,

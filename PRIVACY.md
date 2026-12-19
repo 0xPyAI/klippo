@@ -10,7 +10,7 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 
 - the address of the download, link or video, and the address and title of
   the page it is on (the referrer). Video downloads can include the channel,
-  duration, quality, estimated size and poster address;
+  duration, quality, estimated size, poster address and live status.
 - the cookies of the site that serves the file, the browser's user agent and
   its proxy setting, so that Klippo can fetch the file like the browser;
 - the fields of a form when sending that form starts a download (the form's
@@ -21,9 +21,10 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >
   Downloads > BitTorrent);
-- on YouTube (not in the Chrome Web Store version): the player's list of
-  streams, its stream request and its subtitle token, to download the
-  quality, audio language and subtitles that you choose.
+- on YouTube, the player's list of streams, live playlist address when
+  available, chapter titles and times, stream request and subtitle token.
+  These let you choose the quality, audio language, chapters and subtitles
+  or record a live broadcast. The Chrome Web Store version omits YouTube support.
 
 ## Where it goes
 

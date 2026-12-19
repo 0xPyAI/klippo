@@ -107,6 +107,7 @@ function loadConfig(force) {
       if (!r || r.status !== "ok") return;
       hostConfig.keys = r.keys || null;
       hostConfig.quality = r.video_quality || "Best";
+      hostConfig.audioLanguages = Array.isArray(r.audio_languages) ? r.audio_languages : [];
       hostConfig.panel = r.panel || null;
       hostConfig.captureFetched = r.capture_fetched === true;
       // An older Klippo sends no "magnet": magnet links then stay with the browser.
@@ -526,6 +527,23 @@ function dispositionName(value) {
   return plain ? plain[1].trim() : "";
 }
 
+function validBytes(n) {
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+// A 206 Content-Length covers only the requested slice. Compressed response
+// lengths describe the wire encoding, not the saved file.
+function responseSize(status, range, length, encoding, partial) {
+  if (encoding && encoding.toLowerCase() !== "identity") return null;
+  if (range) {
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+)\s*$/i.exec(range);
+    if (!m || +m[1] > +m[2] || +m[2] >= +m[3]) return null;
+    if (length && Number(length) !== +m[2] - +m[1] + 1) return null;
+    return validBytes(+m[3]);
+  }
+  return status === 200 && !partial && /^\d+$/.test(length) ? validBytes(Number(length)) : null;
+}
+
 /** Returns a media item for a response, or null. */
 function classify(details) {
   if (details.tabId < 0 || SKIP_TYPES.has(details.type)) return null;
@@ -573,23 +591,19 @@ function classify(details) {
   if (!type && urlMime && /^(video|audio)\//.test(urlMime)) type = urlMime;
   if (!type) return null;
 
-  const range = /\/(\d+)\s*$/.exec(h["content-range"] || "");
-  let size = range ? Number(range[1]) : null;
-  // A part that the address asks for (bytestart/byteend) has the length of the
-  // part, not of the file. The file size comes from the file's details.
-  const part = hasRangeParams(details.url);
-  if (size === null && !part && details.statusCode === 200 && h["content-length"]) size = Number(h["content-length"]) || null;
-  if (size === null && params && params.get("clen")) size = Number(params.get("clen")) || null;
+  const size = responseSize(details.statusCode, h["content-range"], h["content-length"], h["content-encoding"], hasRangeParams(details.url));
+  // A URL hint must never replace a measured length on later range requests.
+  const sizeHint = !size && params ? validBytes(Number(params.get("clen"))) : null;
   // Separate audio of a short video can be small.
   const minimum = type.startsWith("audio/") || AUDIO_NAME.test(fileName(details.url)) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE;
   if (size !== null && size < minimum) return null;
   const height = qualityFromUrl(details.url);
-  return { ...base, kind: "file", mime: type, size, qualityHint: height ? `${height}p` : "" };
+  return { ...base, kind: "file", mime: type, size, sizeHint, qualityHint: height ? `${height}p` : "" };
 }
 
 function attr(attrs, key) {
-  const match = new RegExp(`(?:^|,)${key}=("[^"]*"|[^,]*)`).exec(attrs);
-  return match ? match[1].replace(/^"|"$/g, "") : "";
+  const match = new RegExp(`(?:^|,)\\s*${key}\\s*=\\s*("[^"]*"|[^,]*)`).exec(attrs);
+  return match ? match[1].trim().replace(/^"|"$/g, "") : "";
 }
 
 /** tabId -> files that are parts of an HLS stream (hidden from the list). */
@@ -628,6 +642,11 @@ function codecName(codecs) {
   return "";
 }
 
+function byteRangeLength(value) {
+  const match = /^(\d+)(?:@\d+)?$/.exec(value);
+  return match && validBytes(Number(match[1]));
+}
+
 /** Reads an HLS playlist: a master gives one entry per quality, each with its audio. */
 async function inspectPlaylist(tabId, key) {
   const done = tabSet(inspected, tabId);
@@ -646,6 +665,8 @@ async function inspectPlaylist(tabId, key) {
   const lines = text.split(/\r?\n/).map((l) => l.trim());
 
   if (lines.some((l) => l.startsWith("#EXT-X-STREAM-INF:"))) {
+    const protectedMaster = lines.some(l => l.startsWith("#EXT-X-SESSION-KEY:") &&
+      (!["NONE", "AES-128"].includes(attr(l.slice(19), "METHOD")) || !["", "identity"].includes(attr(l.slice(19), "KEYFORMAT"))));
     // Separate audio playlists (Klippo joins them to the video).
     const audioByGroup = new Map();
     for (const l of lines) {
@@ -659,11 +680,14 @@ async function inspectPlaylist(tabId, key) {
       const rank = Math.max(0, ...(group.match(/\d+/g) || ["0"]).map(Number));
       if (!audioDetails.has(tabId)) audioDetails.set(tabId, new Map());
       audioDetails.get(tabId).set(url, { parent: key, rank });
-      const isDefault = attr(a, "DEFAULT") === "YES";
-      if (!audioByGroup.has(group) || isDefault) {
-        if (!(audioByGroup.has(group) && audioByGroup.get(group).isDefault)) audioByGroup.set(group, { url, isDefault });
-      }
+      if (!audioByGroup.has(group)) audioByGroup.set(group, []);
+      audioByGroup.get(group).push({
+        url, isDefault: attr(a, "DEFAULT") === "YES", lang: attr(a, "LANGUAGE"), name: attr(a, "NAME"),
+      });
     }
+    if ([...audioByGroup.values()].some(group => group.length > 1)) await loadConfig(false);
+    const selectedAudio = new Map();
+    for (const [group, tracks] of audioByGroup) selectedAudio.set(group, preferredAudio(tracks) || tracks[0]);
     // The larger number in an audio playlist's name is usually its bitrate (AUDIO_128 > AUDIO_64).
     const audioScore = (url) => Math.max(0, ...(withoutQuery(url).split("/").pop().match(/\d+/g) || ["0"]).map(Number));
     const variants = [];
@@ -678,17 +702,18 @@ async function inspectPlaylist(tabId, key) {
       // Name by the short side, so a portrait 720x1280 video is "720p".
       const [w, h] = resolution.split("x").map(Number);
       const height = w && h ? Math.min(w, h) : 0;
-      const audio = audioByGroup.get(attr(attrs, "AUDIO"));
+      const audio = selectedAudio.get(attr(attrs, "AUDIO"));
       // AAC joins into MP4 and TS alike; AC-3/E-AC-3 copies of a quality come second.
       const codecs = attr(attrs, "CODECS").toLowerCase();
       const aac = !/(^|,)\s*(ac-3|ec-3)/.test(codecs) || codecs.includes("mp4a");
       const rank = (a, isAac) => (a ? (isAac ? 1e9 : 0) + audioScore(a.url || a) : -1);
+      const bandwidth = validBytes(Number(attr(attrs, "BANDWIDTH"))) || 0;
+      const averageBandwidth = validBytes(Number(attr(attrs, "AVERAGE-BANDWIDTH"))) || 0;
       const known = seen.get(vkey);
       if (known) {
         // The same quality listed for another audio group: keep the better audio.
         if (audio && rank(audio, aac) > rank(known.audioUrl, known.aac)) {
-          known.audioUrl = audio.url;
-          known.aac = aac;
+          Object.assign(known, { audioUrl: audio.url, aac, bandwidth, averageBandwidth });
         }
         continue;
       }
@@ -696,7 +721,8 @@ async function inspectPlaylist(tabId, key) {
       const variant = {
         key: vkey,
         noAudio: !audio && codecs !== "" && !hasAudioCodec,
-        bandwidth: Number(attr(attrs, "BANDWIDTH")) || 0,
+        bandwidth,
+        averageBandwidth,
         quality: height ? `${height}p` : "",
         codec: codecName(attr(attrs, "CODECS")),
         resolution,
@@ -710,8 +736,12 @@ async function inspectPlaylist(tabId, key) {
     const master = list.find((m) => m.key === key);
     if (master) master.hidden = true; // the qualities below replace it
     for (const m of list) markAudio(tabId, m);
+    // Preloaded media playlists can finish inspection before their master.
+    const loaded = list.find(m => seen.has(m.key) && !m.audioOnly && m.duration && !m.live);
+    const broadcasting = !!master?.live || list.some(m => seen.has(m.key) && !m.audioOnly && m.live);
     variants.sort((a, b) => b.bandwidth - a.bandwidth);
     for (const v of variants) {
+      const existing = list.find(m => m.key === v.key);
       await addMedia(tabId, {
         key: v.key,
         url: v.key,
@@ -721,6 +751,11 @@ async function inspectPlaylist(tabId, key) {
         codec: v.codec,
         resolution: v.resolution,
         bandwidth: v.bandwidth,
+        averageBandwidth: v.averageBandwidth,
+        live: existing?.live ?? broadcasting,
+        encrypted: protectedMaster || !!existing?.encrypted,
+        duration: existing?.live || broadcasting ? null : existing?.duration || loaded?.duration,
+        fmp4: existing?.fmp4 ?? loaded?.fmp4,
         audioUrl: v.audioUrl,
         noAudio: v.noAudio,
         parent: key,
@@ -734,14 +769,23 @@ async function inspectPlaylist(tabId, key) {
 
   // Media playlist: length, container, live or encrypted.
   let duration = 0;
+  let initBytes = 0, segmentBytes = 0, nextRange = null;
   const parts = tabSet(segmentFiles, tabId);
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const m = /^#EXTINF:([\d.]+)/.exec(l);
     if (m) duration += Number(m[1]);
+    if (l.startsWith("#EXT-X-BYTERANGE:")) nextRange = byteRangeLength(l.slice(17).trim());
     const map = l.startsWith("#EXT-X-MAP:") && attr(l.slice(11), "URI");
     const uri = map || (l && !l.startsWith("#") ? l : "");
     if (uri) {
+      // The downloader writes the initialization section once. Never report
+      // a partial sum when one of the media ranges is missing.
+      if (map) initBytes = byteRangeLength(attr(l.slice(11), "BYTERANGE"));
+      else {
+        segmentBytes = segmentBytes !== null && nextRange ? segmentBytes + nextRange : null;
+        nextRange = null;
+      }
       try {
         parts.add(withoutQuery(new URL(uri, key).toString()));
       } catch (e) {}
@@ -755,20 +799,27 @@ async function inspectPlaylist(tabId, key) {
     const format = attr(l.slice(11), "KEYFORMAT") || "identity";
     return method !== "NONE" && !(method === "AES-128" && format === "identity");
   });
-  const live = !lines.includes("#EXT-X-ENDLIST");
+  const live = !lines.includes("#EXT-X-ENDLIST") && !lines.includes("#EXT-X-PLAYLIST-TYPE:VOD");
   const list = media.get(tabId) || [];
   const item = list.find((m) => m.key === key);
   if (!item) return;
   item.duration = live ? null : duration;
+  item.rangeBytes = !live && segmentBytes && initBytes !== null ? validBytes(initBytes + segmentBytes) : null;
   item.live = live;
-  item.encrypted = encrypted;
+  item.encrypted = !!item.encrypted || encrypted;
   item.fmp4 = fmp4;
   markAudio(tabId, item);
-  // The other qualities of the same video have the same length and container.
-  if (item.parent) {
+  if (item.parent && !item.audioOnly && live) {
     for (const sibling of list) {
-      if (sibling.parent !== item.parent) continue;
-      if (!live && !sibling.duration) sibling.duration = duration;
+      if (sibling.parent === item.parent && !sibling.audioOnly && !sibling.duration) sibling.live = true;
+    }
+  }
+  // Only video renditions share timing and container hints. Alternate audio
+  // can end at a different time or be fragmented MP4 alongside TS video.
+  if (item.parent && !item.audioOnly && !live) {
+    for (const sibling of list) {
+      if (sibling.parent !== item.parent || sibling.audioOnly || sibling.live) continue;
+      if (!sibling.duration) sibling.duration = duration;
       if (sibling.fmp4 === undefined) sibling.fmp4 = fmp4;
     }
   }
@@ -776,8 +827,8 @@ async function inspectPlaylist(tabId, key) {
 }
 
 function xmlAttr(attrs, key) {
-  const m = new RegExp(`(?:^|\\s)(?:\\w+:)?${key}\\s*=\\s*"([^"]*)"`).exec(attrs);
-  return m ? m[1] : "";
+  const m = new RegExp(`(?:^|\\s)(?:\\w+:)?${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attrs);
+  return m ? (m[1] ?? m[2]) : "";
 }
 
 /** ISO 8601 duration (PT1H2M3.5S) in seconds. */
@@ -785,6 +836,55 @@ function isoSeconds(text) {
   const m = /P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?/.exec(text || "");
   if (!m) return 0;
   return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0);
+}
+
+// Match the desktop's language codes, e.g. "de" for "deu", and English names.
+// Same priorities as tracks::choose_audio in the desktop app.
+function languageScore(lang, wanted, name = "") {
+  const tag = (lang || "").toLowerCase().replaceAll("_", "-");
+  if (!wanted) return 0;
+  if (tag && tag === wanted.replaceAll("_", "-")) return 3;
+  const nameMatch = wanted.length >= 3 && name?.toLowerCase().startsWith(wanted) ? 1 : 0;
+  if (!tag || wanted.includes("-")) return nameMatch;
+  try {
+    const primary = new Intl.Locale(tag).language;
+    if (wanted.length <= 3 && primary === new Intl.Locale(wanted).language) return 2;
+    if (wanted.length >= 3 && new Intl.DisplayNames(["en"], { type: "language" }).of(primary).toLowerCase().startsWith(wanted)) return 1;
+  } catch (e) {
+    if (tag.split("-")[0] === wanted) return 2;
+  }
+  return nameMatch;
+}
+
+function preferredAudio(tracks) {
+  for (const wanted of hostConfig.audioLanguages || []) {
+    let best, score = 0;
+    for (const track of tracks) {
+      const fit = languageScore(track.lang, wanted, track.name);
+      if (fit > score || (fit && fit === score && track.isDefault && !best.isDefault)) {
+        best = track;
+        score = fit;
+      }
+    }
+    if (best) return best;
+  }
+  return tracks.find(t => t.isDefault);
+}
+
+// Same order as Mpd::choose: language preference, otherwise the main role,
+// then a supported codec and the best bitrate within that group.
+function chooseDashAudio(audios) {
+  const good = r => r.codecs.startsWith("mp4a") || r.codecs.startsWith("opus");
+  const best = list => list.sort((a, b) => good(b) - good(a) || b.bandwidth - a.bandwidth)[0];
+  for (const wanted of hostConfig.audioLanguages || []) {
+    const [lang, role] = wanted.toLowerCase().split(":");
+    const ranked = audios.filter(r => role === undefined || r.role === role)
+      .map(r => ({ audio: r, score: languageScore(r.lang || "und", lang) }));
+    const score = ranked.reduce((max, r) => Math.max(max, r.score), 0);
+    if (score) return best(ranked.filter(r => r.score === score).map(r => r.audio));
+  }
+  const main = audios.filter(r => r.role === "main");
+  return best(main.length ? main : audios);
 }
 
 /** Reads a DASH manifest: one entry per video height, each joined with the audio. */
@@ -801,14 +901,16 @@ async function inspectManifest(tabId, key) {
     return;
   }
   if (!/<(\w+:)?MPD[\s>]/.test(text)) return;
-  const durationMatch = /mediaPresentationDuration\s*=\s*"([^"]+)"/.exec(text);
-  const duration = durationMatch ? isoSeconds(durationMatch[1]) : 0;
+  const mpd = /<(?:\w+:)?MPD\b([^>]*)>/.exec(text);
+  const period = /<(?:\w+:)?Period\b([^>]*)>/.exec(text);
+  const duration = isoSeconds(xmlAttr(mpd?.[1], "mediaPresentationDuration") || xmlAttr(period?.[1], "duration"));
   const drm = /<(\w+:)?ContentProtection[\s>/]/.test(text);
   const reps = [];
   for (const set of text.matchAll(/<(?:\w+:)?AdaptationSet\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?AdaptationSet>/g)) {
     const setAttrs = set[1];
     const setMime = xmlAttr(setAttrs, "mimeType");
     const contentType = xmlAttr(setAttrs, "contentType");
+    const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(set[2]);
     for (const rep of set[2].matchAll(/<(?:\w+:)?Representation\b([^>]*)>/g)) {
       const a = rep[1];
       const get = (k) => xmlAttr(a, k) || xmlAttr(setAttrs, k);
@@ -818,6 +920,8 @@ async function inspectManifest(tabId, key) {
         height: Number(get("height")) || 0,
         bandwidth: Number(get("bandwidth")) || 0,
         codecs: get("codecs"),
+        lang: get("lang"),
+        role: xmlAttr(role?.[1], "value").toLowerCase(),
       });
     }
   }
@@ -827,10 +931,9 @@ async function inspectManifest(tabId, key) {
   const isVideo = (r) => r.mime.startsWith("video/") || r.height > 0;
   const family = reps.some((r) => isVideo(r) && mp4(r)) ? mp4 : webm;
   const videos = reps.filter((r) => isVideo(r) && family(r));
-  const good = (r) => r.codecs.startsWith("mp4a") || r.codecs.startsWith("opus");
-  const audio = reps
-    .filter((r) => r.mime.startsWith("audio/") && family(r))
-    .sort((a, b) => good(b) - good(a) || b.bandwidth - a.bandwidth)[0];
+  const audios = reps.filter((r) => r.mime.startsWith("audio/") && family(r));
+  if (audios.length > 1) await loadConfig(false);
+  const audio = chooseDashAudio(audios);
   const best = new Map();
   for (const v of videos) {
     if (!best.has(v.height) || best.get(v.height).bandwidth < v.bandwidth) best.set(v.height, v);
@@ -848,7 +951,7 @@ async function inspectManifest(tabId, key) {
       mime: "application/dash+xml",
       quality: short ? `${short}p` : "",
       codec: codecName(v.codecs),
-      bandwidth: v.bandwidth + (audio ? audio.bandwidth : 0),
+      bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
       duration: duration || null,
       withAudio: !!audio,
       encrypted: drm,
@@ -884,7 +987,7 @@ async function addMedia(tabId, item) {
   // The picture size, the codecs and the length of a new file.
   if (!existing && item.kind === "file") learnDetails(tabId, item.key);
   // Qualities from a master playlist are read only when the player loads them.
-  if (item.kind === "hls" && !item.parent) inspectPlaylist(tabId, item.key);
+  if (item.kind === "hls" && (!item.parent || item.audioOnly)) inspectPlaylist(tabId, item.key);
   if (item.kind === "dash" && !item.parent) inspectManifest(tabId, item.key);
 }
 
@@ -915,8 +1018,7 @@ async function readRange(url, offset, length, incognito) {
     });
     const whole = resp.status === 200; // the server ignores the range and sends the whole file
     if (!resp.body || !(resp.status === 206 || (whole && offset === 0))) return null;
-    const total = /\/(\d+)\s*$/.exec(resp.headers.get("content-range") || "");
-    const size = total ? Number(total[1]) : whole ? Number(resp.headers.get("content-length")) || null : null;
+    const size = responseSize(resp.status, resp.headers.get("content-range"), resp.headers.get("content-length"), resp.headers.get("content-encoding"), hasRangeParams(url));
     // Take `length` bytes and stop, also when the server sends the whole file.
     const bytes = new Uint8Array(length);
     let got = 0;
@@ -986,7 +1088,7 @@ async function applyDetails(tabId, key) {
   const m = find(); // the list can change while the file is read
   if (!d || !m) return;
   if (d.segment) m.hidden = true; // a part of an HLS or DASH stream, not a whole file
-  if (d.size && !m.size) m.size = d.size;
+  if (d.size) m.size = d.size;
   const short = d.width && d.height ? Math.min(d.width, d.height) : 0;
   if (short) {
     m.quality = `${short}p`; // the short side: a portrait 720x1280 video is "720p"
@@ -1004,6 +1106,11 @@ async function applyDetails(tabId, key) {
   changed(tabId);
 }
 
+// Match the desktop's binary units, decimal precision and rounding at ties.
+const byteFormats = [0, 1, 2].map(digits => new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false, roundingMode: "halfEven",
+}));
+
 function formatBytes(n) {
   if (!n) return "";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -1012,7 +1119,7 @@ function formatBytes(n) {
     n /= 1024;
     i++;
   }
-  return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  return `${byteFormats[Math.min(i, 2)].format(n)} ${units[i]}`;
 }
 
 function formatDuration(s) {
@@ -1062,18 +1169,50 @@ function pairedAudio(tabId, item) {
   return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
 }
 
+function estimatedSizeText(bytes) {
+  return bytes ? "~" + formatBytes(bytes) + " to download" : "Size unknown";
+}
+
+function combinedSize(video, audio) {
+  return validBytes(video) && validBytes(audio) ? validBytes(video + audio) : null;
+}
+
+function bitrateSize(rate, seconds) {
+  return rate > 0 && seconds > 0 ? validBytes(Math.round((rate * seconds) / 8)) : null;
+}
+
+// Use the same tracks and byte count for the panel, popup and native request.
+// A stream may be remuxed, so even a complete sum of its input bytes is an estimate.
+function mediaSize(item, tabId) {
+  const audioUrl = item.audioUrl || pairedAudio(tabId, item)?.url || "";
+  if (item.live) return { bytes: null, estimated: true, audioUrl };
+  const audio = audioUrl && (media.get(tabId) || []).find(m => m.url === audioUrl);
+  let bytes;
+  if (item.kind === "file") {
+    bytes = item.size || item.sizeHint || null;
+    if (audioUrl) bytes = combinedSize(bytes, audio?.size || audio?.sizeHint);
+  } else if (item.kind === "hls") {
+    // BANDWIDTH is the peak. AVERAGE-BANDWIDTH already covers the audio group.
+    const ranges = audioUrl ? combinedSize(item.rangeBytes, audio?.rangeBytes) : item.rangeBytes;
+    bytes = ranges || bitrateSize(item.averageBandwidth, item.duration);
+  } else {
+    bytes = bitrateSize(item.bandwidth, item.duration);
+  }
+  return { bytes, estimated: item.kind !== "file" || !!audioUrl || !item.size, audioUrl };
+}
+
 /** What content.js and popup.js show for an item. */
 function describe(item, tabId) {
   const parts = [];
-  const paired = pairedAudio(tabId, item);
+  const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
+  if (item.live) parts.push(item.encrypted ? "LIVE" : "LIVE · Record");
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
   parts.push(formatName(item));
-  if (item.size) parts.push(formatBytes(item.size));
-  else if (item.bandwidth && item.duration) parts.push("~" + formatBytes((item.bandwidth * item.duration) / 8));
-  if (item.duration) parts.push(formatDuration(item.duration));
-  if (item.audioUrl || item.withAudio || paired) parts.push("with audio");
+  if (!item.live && (bytes || item.kind !== "file" || audioUrl)) parts.push(estimated ? estimatedSizeText(bytes) : formatBytes(bytes));
+  if (!item.live && item.duration) parts.push(formatDuration(item.duration));
+  if (audioUrl || item.withAudio) parts.push("with audio");
   else if (item.noAudio || (item.hasVideo && item.hasAudio === false)) parts.push("no sound in this video");
 
   return {
@@ -1082,7 +1221,7 @@ function describe(item, tabId) {
     url: item.url,
     text: parts.join(" · "),
     type: panelType(item),
-    size: item.size || null,
+    size: bytes,
     disabled: !!item.encrypted,
     note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" : "",
   };
@@ -1111,9 +1250,8 @@ function visibleItems(tabId) {
   // klippo:youtube-end
   const groups = new Map();
   // Files that are parts of an HLS stream are offered through the stream.
-  // Live streams are not offered: Klippo does not record them.
   const parts = segmentFiles.get(tabId);
-  for (const m of (media.get(tabId) || []).filter((m) => !m.hidden && !m.live && !(m.kind === "file" && parts && parts.has(withoutQuery(m.url))))) {
+  for (const m of (media.get(tabId) || []).filter((m) => !m.hidden && !(m.kind === "file" && parts && parts.has(withoutQuery(m.url))))) {
     const group = m.parent || m.key;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(m);
@@ -1401,9 +1539,23 @@ function codecOf(mime) {
   return m ? m[1] : "";
 }
 
+function youtubeLanguage(formats, anyTrack) {
+  if (anyTrack) return formats;
+  if (hostConfig.audioLanguages?.length) {
+    const tracks = new Map();
+    for (const f of formats) {
+      const id = f.audioTrackId;
+      if (id && !tracks.has(id)) tracks.set(id, { id, lang: id.split(".")[0], name: f.audioTrackName, isDefault: f.audioDefault });
+    }
+    const chosen = preferredAudio([...tracks.values()]);
+    if (chosen) return formats.filter(f => f.audioTrackId === chosen.id);
+  }
+  return formats.filter(f => f.audioDefault);
+}
+
 /** AAC audio (itag 140 when YouTube has it); `anyTrack` also takes dubbed audio. */
 function pickAudio(formats, anyTrack = false) {
-  const m4a = formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
+  const m4a = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/mp4") && codecOf(f.mime) === "mp4a" && !SURROUND_AUDIO.has(f.itag)), anyTrack);
   return (
     m4a.find((f) => f.itag === 140 && !f.xtags) ||
     m4a.find((f) => f.itag === 140) ||
@@ -1414,7 +1566,7 @@ function pickAudio(formats, anyTrack = false) {
 
 /** Opus audio for WebM video (itag 251 when YouTube has it). */
 function pickOpus(formats, anyTrack = false) {
-  const opus = formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && (anyTrack || f.audioDefault) && !SURROUND_AUDIO.has(f.itag));
+  const opus = youtubeLanguage(formats.filter((f) => f.mime.startsWith("audio/webm") && codecOf(f.mime) === "opus" && !SURROUND_AUDIO.has(f.itag)), anyTrack);
   return opus.find((f) => f.itag === 251 && !f.xtags) || opus.find((f) => f.itag === 251) || opus.sort((a, b) => b.bitrate - a.bitrate)[0] || null;
 }
 
@@ -1426,11 +1578,11 @@ function audioFor(formats, video) {
 }
 
 /** One video stream per quality: H.264 (MP4) when there is one, else AV1 (MP4), else VP9 (WebM). */
-function pickVideos(formats) {
+function pickVideos(formats, opus = pickOpus(formats)) {
   const rank = (f) => {
     const codec = codecOf(f.mime);
     if (f.mime.startsWith("video/mp4")) return { avc1: 3, av01: 2 }[codec] || 0;
-    return isWebm(f) && (codec === "vp09" || codec === "vp9") && pickOpus(formats) ? 1 : 0;
+    return isWebm(f) && (codec === "vp09" || codec === "vp9") && opus ? 1 : 0;
   };
   const byQuality = new Map();
   for (const f of formats) {
@@ -1446,14 +1598,15 @@ function videoCodecLabel(f) {
   return { avc1: "H.264", av01: "AV1", vp09: "VP9", vp9: "VP9" }[codecOf(f.mime)] || "";
 }
 
-function streamSize(f, seconds) {
-  if (!f) return 0;
-  return f.size || Math.round(((f.bitrate || 0) * seconds) / 8);
+function youtubeSize(info, video, audio) {
+  if (!audio) return null;
+  const size = f => validBytes(f.size) || bitrateSize(f.averageBitrate || f.bitrate, f.durationMs / 1000 || info.lengthSeconds);
+  return video ? combinedSize(size(video), size(audio)) : size(audio);
 }
 
 function youtubeItems(tabId) {
   const yt = youtube.get(tabId);
-  if (!yt || !yt.info || yt.info.isLive) return []; // no live recording
+  if (!yt || !yt.info) return [];
   const info = yt.info;
   if (info.drm) {
     // Paid or rented films: the streams are DRM-encrypted. Show one disabled
@@ -1469,31 +1622,43 @@ function youtubeItems(tabId) {
       note: "DRM-protected video, Klippo cannot download it",
     }];
   }
+  if (info.isLive) {
+    if ((media.get(tabId) || []).some(m => m.kind === "hls" && m.live)) return [];
+    return [{
+      key: "yt:" + info.videoId + ":live", kind: "youtube", type: "mp4", size: null, disabled: true,
+      url: "https://www.youtube.com/watch?v=" + info.videoId,
+      text: "Live · HLS unavailable", note: "This broadcast has no supported HLS recording playlist.",
+    }];
+  }
   const audio = pickAudio(info.formats);
   if (!audio) return [];
+  const chapterLabel = info.chapters?.length ? " · " + info.chapters.length + " chapters" : "";
   const note = latestTemplate(yt) ? "" : "Play the video for a moment, then choose again";
   const url = `https://www.youtube.com/watch?v=${info.videoId}`;
-  const items = pickVideos(info.formats).map((v) => ({
-    key: `yt:${info.videoId}:${v.itag}`,
-    quality: v.height,
-    kind: "youtube",
-    url,
-    text: [v.quality || `${v.height}p`, isWebm(v) ? "WebM" : "MP4", videoCodecLabel(v), formatBytes(streamSize(v, info.lengthSeconds) + streamSize(audioFor(info.formats, v), info.lengthSeconds))]
-      .filter(Boolean)
-      .join(" · "),
-    type: isWebm(v) ? "webm" : "mp4",
-    size: streamSize(v, info.lengthSeconds) + streamSize(audioFor(info.formats, v), info.lengthSeconds) || null,
-    disabled: !!note,
-    note,
-  }));
+  const opus = pickOpus(info.formats);
+  const items = pickVideos(info.formats, opus).map((v) => {
+    const size = youtubeSize(info, v, isWebm(v) ? opus : audio);
+    return {
+      key: `yt:${info.videoId}:${v.itag}`,
+      quality: v.height,
+      kind: "youtube",
+      url,
+      text: [v.quality || `${v.height}p`, isWebm(v) ? "WebM" : "MP4", videoCodecLabel(v), estimatedSizeText(size)].filter(Boolean).join(" · ") + chapterLabel,
+      type: isWebm(v) ? "webm" : "mp4",
+      size,
+      disabled: !!note,
+      note,
+    };
+  });
+  const size = youtubeSize(info, null, audio);
   items.push({
     key: `yt:${info.videoId}:audio`,
     audioOnly: true,
     kind: "youtube",
     url,
-    text: ["Audio only", "M4A", formatBytes(streamSize(audio, info.lengthSeconds))].filter(Boolean).join(" · "),
+    text: ["Audio only", "M4A", estimatedSizeText(size)].join(" · ") + chapterLabel,
     type: "m4a",
-    size: streamSize(audio, info.lengthSeconds) || null,
+    size,
     disabled: !!note,
     note,
   });
@@ -1505,9 +1670,9 @@ function ytFormat(f) {
 }
 
 /** The audio languages of a dubbed video: the AAC and Opus stream of each (none for one language). */
-function youtubeAudioTracks(formats) {
+function youtubeAudioTracks(info, video) {
   const byId = new Map();
-  for (const f of formats) {
+  for (const f of info.formats) {
     if (!f.audioTrackId || !f.mime.startsWith("audio/")) continue;
     if (!byId.has(f.audioTrackId)) byId.set(f.audioTrackId, []);
     byId.get(f.audioTrackId).push(f);
@@ -1524,6 +1689,7 @@ function youtubeAudioTracks(formats) {
       default: list.some((f) => f.audioDefault),
       m4a: m4a ? ytFormat(m4a) : null,
       opus: opus ? ytFormat(opus) : null,
+      download_estimate: youtubeSize(info, video, isWebm(video) ? opus : m4a),
     });
   }
   return tracks.length > 1 ? tracks : [];
@@ -1531,10 +1697,11 @@ function youtubeAudioTracks(formats) {
 
 async function downloadYoutube(tabId, key) {
   await restored;
+  if (configLoading) await configLoading;
   const [, videoId, which] = key.split(":");
   const yt = youtube.get(tabId);
   if (!yt || !yt.info || yt.info.videoId !== videoId) return { ok: false, error: "This video is no longer open in the tab." };
-  if (yt.info.isLive) return { ok: false, error: "This is a live stream. Klippo does not record live streams." };
+  if (yt.info.isLive) return { ok: false, error: "Choose a live HLS quality to record this broadcast." };
   if (yt.info.drm) return { ok: false, error: "This video is DRM-protected. Klippo cannot download it." };
   const tpl = latestTemplate(yt);
   if (!tpl) return { ok: false, error: "Play the video for a moment, then choose again." };
@@ -1552,7 +1719,7 @@ async function downloadYoutube(tabId, key) {
     duration_ms: yt.info.lengthSeconds * 1000,
   };
   // Dubbed audio and subtitles: Klippo shows them in "Download File Info".
-  const tracks = youtubeAudioTracks(yt.info.formats);
+  const tracks = youtubeAudioTracks(yt.info, video);
   if (tracks.length) spec.audio_tracks = tracks;
   const subs = youtubeCaptions(yt, videoId);
   if (subs.captions.length) spec.captions = subs.captions;
@@ -1569,7 +1736,12 @@ async function downloadYoutube(tabId, key) {
       user_agent: navigator.userAgent,
       filename: `${name}.${!video ? "m4a" : isWebm(video) ? "webm" : "mp4"}`,
       media_type: "youtube",
-      media: { page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "", height: video?.height || 0, audio_only: !video },
+      media: {
+        page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "",
+        height: video?.height || 0, audio_only: !video, estimate: youtubeSize(yt.info, video, audio),
+        duration: Math.round(yt.info.lengthSeconds || 0),
+        chapters: yt.info.chapters || [],
+      },
       youtube: spec,
     });
   } catch (e) {
@@ -1656,6 +1828,7 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
+  const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
   const privateTab = tab ? !!tab.incognito : await isIncognitoTab(tabId);
   let resp;
   try {
@@ -1673,14 +1846,15 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
         title: tab?.title || filename,
         poster: /^https?:/i.test(poster || "") ? poster : "",
         height: parseInt(item.quality || item.qualityHint || "", 10) || 0,
-        duration: Math.max(0, Math.round(item.duration || 0)),
-        estimate: Math.round(item.size || ((item.bandwidth || 0) * (item.duration || 0)) / 8) || null,
+        live: item.kind === "hls" && !!item.live,
+        duration: item.live ? 0 : Math.max(0, Math.round(item.duration || 0)),
+        estimate: bytes,
         audio_only: !!item.audioOnly || isAudioFile(item),
       },
-      file_size: item.size || null,
+      file_size: estimated ? null : bytes,
       mime: item.mime || "",
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
-      audio_url: item.audioUrl || (pairedAudio(tabId, item) || {}).url || "",
+      audio_url: audioUrl,
       // The master playlist of an HLS quality: Klippo reads its audio languages and subtitles.
       master_url: item.kind === "hls" && /^https?:/i.test(item.parent || "") ? item.parent : "",
     });
@@ -1700,6 +1874,7 @@ async function handleMessage(msg, sender) {
   switch (msg.type) {
     case "get-media":
       await restored;
+      if (configLoading) await configLoading;
       return { items: visibleItems(tabId) };
     case "get-panel-config":
       await loadConfig(false);
@@ -1733,11 +1908,31 @@ async function handleMessage(msg, sender) {
       const info = msg.info;
       if (!sender.tab || !info || typeof info.videoId !== "string" || !Array.isArray(info.formats)) return { ok: false };
       await restored;
+      if (info.formats.some(f => f.audioTrackId)) await loadConfig(false);
       const yt = ytState(sender.tab.id);
       const changedVideo = !yt.info || yt.info.videoId !== info.videoId;
-      yt.info = info;
+      // Player messages originate in the page. Forward only bounded metadata
+      // and allow a live manifest only on the YouTube media host.
+      const chapters = !info.isLive && !info.drm && Array.isArray(info.chapters) ? info.chapters.slice(0, 500)
+        .filter(c => typeof c?.title === "string" && Number.isSafeInteger(c.start_ms) && c.start_ms >= 0 &&
+          Number.isSafeInteger(c.end_ms) && c.end_ms > c.start_ms && c.end_ms <= info.lengthSeconds * 1000)
+        .map(c => ({ title: c.title.slice(0, 160), start_ms: c.start_ms, end_ms: c.end_ms })) : [];
+      yt.info = { ...info, chapters };
+      if (info.isLive && !info.drm && info.liveManifest) {
+        try {
+          const url = new URL(info.liveManifest);
+          if (url.protocol === "https:" && url.hostname.endsWith(".googlevideo.com") && !url.username && !url.password &&
+              !url.port && url.pathname.startsWith("/api/manifest/hls")) {
+            const key = mediaKey(url.href);
+            await addMedia(sender.tab.id, {
+              key, url: key, kind: "hls", live: true, mime: "application/vnd.apple.mpegurl",
+              name: info.title || "", referer: sender.tab.url || "", time: Date.now(),
+            });
+          }
+        } catch (e) {}
+      }
       persist();
-      if (changedVideo) changed(sender.tab.id);
+      if (changedVideo || chapters.length) changed(sender.tab.id);
       return { ok: true };
     }
     case "youtube-ad":

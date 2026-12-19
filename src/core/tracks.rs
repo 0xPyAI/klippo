@@ -35,6 +35,9 @@ pub struct Track {
     /// Made by speech recognition (YouTube "auto-generated").
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// Estimated video plus this audio rendition. Only used in the picker.
+    #[serde(skip)]
+    pub download_estimate: Option<u64>,
 }
 
 impl Track {
@@ -56,6 +59,9 @@ impl Track {
 pub struct StreamTracks {
     pub audio: Vec<Track>,
     pub subtitles: Vec<Track>,
+    pub live: bool,
+    /// The rendition selected by the manifest reader for this request.
+    pub selected_audio: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +181,7 @@ pub fn parse_languages(setting: &str) -> Vec<String> {
 
 /// How well a track fits a wanted language: 3 = same code, 2 = same main
 /// language, 1 = the name starts with the wanted word, 0 = no.
-fn score(track: &Track, wanted: &str) -> u8 {
+pub(super) fn score(track: &Track, wanted: &str) -> u8 {
     let wanted = wanted.trim().to_lowercase();
     if wanted.is_empty() {
         return 0;

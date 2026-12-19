@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::core::video::{self, Media, Organize, Preferences, Quality};
-use crate::gui::state::{format_bytes, AppSettings, Category, DownloadItem, DownloadKind, KlippoApp, ProbeState};
+use crate::gui::state::{format_bytes, AppSettings, Category, DownloadItem, DownloadKind, KlippoApp};
 use crate::gui::views::dialog_ui::{name_combo, note};
 use eframe::egui;
 
@@ -18,7 +18,7 @@ impl Media {
     pub fn read_youtube(&mut self, yt: &crate::core::YoutubeSpec) {
         self.audio_only = yt.video.is_none();
         self.duration = yt.duration_ms / 1000;
-        self.estimate = yt.total_size().or(self.estimate);
+        self.estimate = yt.estimated_size().or(self.estimate);
         self.page = yt.watch_url();
         self.source_id = format!("youtube:{}", yt.video_id);
         self.format_id = format!("{}+{}", yt.video.as_ref().map_or(0, |v| v.itag), yt.audio.itag);
@@ -26,6 +26,10 @@ impl Media {
 }
 
 impl AppSettings {
+    pub(crate) fn inspection_preferences(&self) -> Preferences {
+        Preferences { audio_languages: self.audio_langs(), ..self.video.clone() }
+    }
+
     pub fn media_directory(&self, category: Category, kind: DownloadKind, url: &str, media: &Media) -> PathBuf {
         let dir = self.category_dir(category);
         if category == Category::Video || matches!(kind, DownloadKind::Hls | DownloadKind::Youtube) || !media.is_empty() {
@@ -138,12 +142,7 @@ fn budget(kind: DownloadKind, bytes: u64) -> (u64, u64) {
 
 pub fn storage_hint(app: &mut KlippoApp, ui: &mut egui::Ui) {
     let add = &mut app.add;
-    let size = match &add.probe {
-        ProbeState::Done(info) => info.total_size,
-        _ => None,
-    }
-    .or_else(|| add.youtube.as_ref().and_then(|y| y.total_size()))
-    .or(add.media.estimate);
+    let size = add.download_size();
     let Some(bytes) = size.filter(|s| *s > 0) else { return };
     let temp = &app.settings.temp_dir;
     let temp = if temp.as_os_str().is_empty() { &add.dir } else { temp };
@@ -166,9 +165,14 @@ pub fn storage_hint(app: &mut KlippoApp, ui: &mut egui::Ui) {
     let (output, scratch) = budget(add.kind, bytes);
     let same = temp.components().next() == add.dir.components().next();
     let (dest_free, temp_free) = cache.space.get().copied().unwrap_or_default();
+    let chapters = add.media.selected_chapters() > 0;
     let needed = if same { output.saturating_add(scratch) } else { output };
     let short = dest_free.is_some_and(|n| n < needed) || (!same && temp_free.is_some_and(|n| n < scratch));
-    let mut text = format!("Estimated space   {} file", format_bytes(output));
+    let mut text = if chapters {
+        format!("Estimated space   {} source + clips", format_bytes(output))
+    } else {
+        format!("Estimated space   {} file", format_bytes(output))
+    };
     if scratch > 0 {
         text.push_str(&format!(" + up to {} temporary", format_bytes(scratch)));
     }

@@ -151,7 +151,13 @@ impl Request {
         }
         Ok(())
     }
-    pub async fn run(&self, progress: &Progress, mut stop: oneshot::Receiver<()>) -> Result<PathBuf, String> {
+    pub async fn run(&self, progress: &Progress, stop: oneshot::Receiver<()>) -> Result<PathBuf, String> {
+        self.run_section(progress, stop, None).await
+    }
+
+    pub(super) async fn run_section(
+        &self, progress: &Progress, mut stop: oneshot::Receiver<()>, range_ms: Option<(u64, u64)>,
+    ) -> Result<PathBuf, String> {
         self.validate()?;
         let duration = if self.duration_secs > 0 {
             self.duration_secs
@@ -165,7 +171,15 @@ impl Request {
         progress.duration_us.store(duration.saturating_mul(1_000_000), Ordering::Relaxed);
         let temp = Staging::new(&self.output, self.format).map_err(|e| format!("Cannot create a temporary file. {e}"))?;
         let mut cmd = ffmpeg::decoder(&self.ffmpeg)?;
-        cmd.arg("-i").arg(&self.input).args([
+        if let Some((start, _)) = range_ms {
+            cmd.args(["-ss", &format!("{}ms", start)]);
+        }
+        cmd.arg("-i").arg(&self.input);
+        if let Some((start, end)) = range_ms {
+            let len = end.checked_sub(start).filter(|n| *n > 0).ok_or("The chapter range is empty.")?;
+            cmd.args(["-t", &format!("{}ms", len), "-abort_on", "empty_output"]);
+        }
+        cmd.args([
             "-n",
             "-sn",
             "-dn",
@@ -252,6 +266,97 @@ mod tests {
         ])
         .arg(path);
         tools::capture(&mut cmd, 512, 20, "test clip").await.unwrap();
+    }
+
+    async fn check_clip(path: &Path, length: f64, video: bool) {
+        assert!(fs::metadata(path).unwrap().len() > 100);
+        let Ok(mut probe) = tools::command("", "ffprobe") else { return };
+        probe.args(["-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json"]).arg(path);
+        let output = tools::capture(&mut probe, 8192, 8, "ffprobe").await.unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let duration = info["format"]["duration"].as_str().unwrap().parse::<f64>().unwrap();
+        assert!((duration - length).abs() < 0.08, "expected {length}, got {duration}");
+        let tracks = info["streams"].as_array().unwrap();
+        assert!(tracks.iter().any(|t| t["codec_type"] == "audio"));
+        assert_eq!(tracks.iter().any(|t| t["codec_type"] == "video"), video);
+    }
+
+    #[tokio::test]
+    async fn chapter_exports_keep_only_the_selected_ranges_and_preserve_existing_files() {
+        use crate::core::video::{chapters::Chapter, Media};
+        use tokio::sync::watch;
+        if tools::locate("", "ffmpeg").is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("Talk.mp4");
+        fs::write(&destination, b"original").unwrap();
+        let sibling = temp.path().join("Talk - Chapters");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("keep"), b"unrelated").unwrap();
+        let mut media = Media {
+            duration: 2,
+            chapters: vec![
+                Chapter { title: "Opening".into(), start_ms: 0, end_ms: 375, selected: true },
+                Chapter { title: "Skip".into(), start_ms: 375, end_ms: 875, selected: false },
+                Chapter { title: "Ending".into(), start_ms: 875, end_ms: 1500, selected: true },
+            ],
+            ..Default::default()
+        };
+        let export = media.chapter_plan("").unwrap().prepare(&destination).unwrap();
+        let source = export.source();
+        clip(&source).await;
+        let original = fs::read(&source).unwrap();
+        let (stop, rx) = watch::channel(false);
+        let mut steps = Vec::new();
+        let (folder, size) = export.run(&source, rx.clone(), |i| steps.push(i)).await.unwrap();
+        assert_eq!(steps, [1, 2]);
+        assert!(!source.exists());
+        assert_eq!(folder, temp.path().join("Talk - Chapters (2)"));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        let first = folder.join("01 - Opening.mp4");
+        let last = folder.join("03 - Ending.mp4");
+        check_clip(&first, 0.375, true).await;
+        check_clip(&last, 0.625, true).await;
+        assert_eq!(size, fs::metadata(&first).unwrap().len() + fs::metadata(&last).unwrap().len());
+        assert_eq!(fs::read(sibling.join("keep")).unwrap(), b"unrelated");
+
+        media.audio_only = true;
+        media.chapters[0].selected = false;
+        let existing = temp.path().join("Talk - 03 - Ending.m4a");
+        fs::write(&existing, b"existing").unwrap();
+        let export = media.chapter_plan("").unwrap().prepare(&destination).unwrap();
+        let source = export.source();
+        fs::write(&source, &original).unwrap();
+        let (audio, size) = export.run(&source, rx.clone(), |_| {}).await.unwrap();
+        assert_eq!(audio, temp.path().join("Talk - 03 - Ending (2).m4a"));
+        check_clip(&audio, 0.625, false).await;
+        assert_eq!(size, fs::metadata(&audio).unwrap().len());
+        assert_eq!(fs::read(&existing).unwrap(), b"existing");
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert!(!source.exists());
+
+        let export = media.chapter_plan("").unwrap().prepare(&destination).unwrap();
+        let source = export.source();
+        fs::write(&source, &original).unwrap();
+        stop.send_replace(true);
+        assert!(export.run(&source, rx, |_| panic!("cancelled job started")).await.unwrap_err().is::<crate::core::DownloadStopped>());
+        assert!(!source.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 5);
+
+        // A bad final boundary must not leave a partial set of clips.
+        media.audio_only = false;
+        media.chapters[0].selected = true;
+        media.chapters[2].start_ms = 8000;
+        media.chapters[2].end_ms = 9000;
+        let export = media.chapter_plan("").unwrap().prepare(&destination).unwrap();
+        let source = export.source();
+        fs::write(&source, original).unwrap();
+        let (_keep, rx) = watch::channel(false);
+        let err = export.run(&source, rx, |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("chapter 3"), "{err}");
+        assert!(!source.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 5);
     }
 
     #[tokio::test]

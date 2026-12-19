@@ -213,15 +213,48 @@ pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 pub type ContentRange = (Option<(u64, u64)>, Option<u64>);
 
 pub fn parse_content_range(value: &str) -> Option<ContentRange> {
-    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (unit, rest) = value.trim().split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
     let (range, total) = rest.split_once('/')?;
-    let total = total.trim().parse::<u64>().ok();
+    let number = |value: &str| {
+        let value = value.trim();
+        if value.bytes().all(|c| c.is_ascii_digit()) { value.parse::<u64>().ok() } else { None }
+    };
+    let total = if total.trim() == "*" { None } else { Some(number(total)?) };
     let range = range.trim();
     if range == "*" {
         return Some((None, total));
     }
     let (s, e) = range.split_once('-')?;
-    Some((Some((s.trim().parse().ok()?, e.trim().parse().ok()?)), total))
+    Some((Some((number(s)?, number(e)?)), total))
+}
+
+/// For both GET and HEAD, a 206 Content-Length is only the size of the slice.
+/// Never fall back to it when the full length is missing or inconsistent.
+pub(crate) fn response_file_size(response: &reqwest::Response) -> Option<u64> {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE};
+    use reqwest::StatusCode;
+
+    let headers = response.headers();
+    if let Some(encoding) = headers.get(CONTENT_ENCODING) {
+        if !encoding.to_str().ok()?.trim().eq_ignore_ascii_case("identity") {
+            return None;
+        }
+    }
+    let length = headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+    if response.status() == StatusCode::PARTIAL_CONTENT || headers.contains_key(CONTENT_RANGE) {
+        let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+        let (range, total) = parse_content_range(value)?;
+        let (start, end) = range?;
+        let total = total.filter(|&size| start <= end && end < size)?;
+        return length.is_none_or(|n| n == end - start + 1).then_some(total);
+    }
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    length
 }
 
 /// Extracts the file name from a Content-Disposition header.
@@ -520,6 +553,9 @@ mod tests {
         assert_eq!(parse_content_range("bytes 0-0/1234"), Some((Some((0, 0)), Some(1234))));
         assert_eq!(parse_content_range("bytes */1234"), Some((None, Some(1234))));
         assert_eq!(parse_content_range("bytes 5-9/*"), Some((Some((5, 9)), None)));
+        assert_eq!(parse_content_range("Bytes 0-1023/10485760"), Some((Some((0, 1023)), Some(10485760))));
+        assert_eq!(parse_content_range("bytes0-1023/10485760"), None);
+        assert_eq!(parse_content_range("bytes 0-1023/+10485760"), None);
     }
 
     #[test]

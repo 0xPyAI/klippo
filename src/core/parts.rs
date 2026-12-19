@@ -44,11 +44,17 @@ pub(crate) fn stage(output: &Path) -> io::Result<TempPath> {
 
 /// Only the original name is eligible for an explicit overwrite. A change
 /// of container can introduce a collision after the download has started.
-pub(crate) fn publish(mut staged: TempPath, original: &Path, wanted: &Path) -> io::Result<PathBuf> {
+pub(crate) fn publish(staged: TempPath, original: &Path, wanted: &Path) -> io::Result<PathBuf> {
     if wanted == original {
         staged.persist(original).map_err(|e| e.error)?;
         return Ok(original.to_path_buf());
     }
+    publish_new(staged, wanted)
+}
+
+/// Recordings and chapter exports always create new files, even if the
+/// originally free name was taken while the transfer was in progress.
+pub(crate) fn publish_new(mut staged: TempPath, wanted: &Path) -> io::Result<PathBuf> {
     for _ in 0..16 {
         let path = super::http::unique_path(wanted, |p| p.exists() || super::resume::ResumeManager::state_path_for(p).exists());
         if super::resume::ResumeManager::state_path_for(&path).exists() {

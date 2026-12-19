@@ -113,9 +113,16 @@ form's fields.
 
 ## What the video button finds
 
+Sizes marked with `~` estimate how much data Klippo will download. For HLS,
+Klippo uses complete byte ranges or the playlist's average bitrate and
+duration. A peak bitrate alone leaves the size unknown. When tracks are
+separate, the estimate includes both video and audio. Joining tracks or
+saving the stream as MP4 can change the size. Klippo shows the saved file's
+actual size when the download finishes.
+
 - Direct files (MP4, WebM, MKV, MOV, FLV, MP3, M4A, ...) that a page plays,
   with the picture height, codec, file size and length, for example
-  "720p · H.264 · MP4 · 45.3 MB · 3:12". The extension reads these details
+  "720p · H.264 · MP4 · 45.30 MB · 3:12". The extension reads these details
   from the first 64 KB of the file (`media_head.js`: MP4, also with the
   index at the end or fragmented, and WebM). A file without a sound track
   says "no sound in this video"; a file with only sound is "Audio only".
@@ -177,8 +184,15 @@ other players seek and play the sound correctly).
 
 Limits:
 
-- Live streams (YouTube live and live HLS) are not listed: Klippo does not
-  record live streams.
+- **LIVE · Record** opens a supported HLS broadcast in the desktop app.
+  Choose **Record live**, then **Stop & save** to finish early. Live video
+  has no fixed size. YouTube broadcasts need an accessible HLS playlist.
+  Live DASH and live SABR are unsupported.
+- YouTube qualities show a chapter count when the player supplies chapter
+  markers or a timestamped description. In **Download File Info**, expand
+  **Choose chapters** to select MP4 video or M4A audio clips. This needs
+  FFmpeg on the desktop. Klippo transfers the whole source once and keeps
+  only the selected clips. The Chrome Web Store package omits YouTube support.
 - DRM-protected HLS (SAMPLE-AES, FairPlay), DRM-protected DASH streams and
   encrypted MP4 or WebM files are not supported; they are listed but
   marked.

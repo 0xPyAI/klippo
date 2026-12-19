@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    HeaderMap, HeaderName, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     LAST_MODIFIED, RANGE,
 };
 use reqwest::{Client, StatusCode};
@@ -63,6 +63,10 @@ pub struct EngineControl {
 }
 
 impl EngineControl {
+    pub(crate) fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
     /// Stops the download; progress is kept so it can resume later.
     pub fn stop(&self) {
         self.cancel_tx.send_replace(true);
@@ -325,17 +329,10 @@ impl DownloadEngine {
         self.content_type = header_str(CONTENT_TYPE);
 
         let status_code = resp.status();
-        if status_code == StatusCode::PARTIAL_CONTENT {
-            let total = header_str(CONTENT_RANGE)
-                .and_then(|cr| http::parse_content_range(&cr))
-                .and_then(|(_, total)| total);
-            self.total_size = total;
-            // Segmenting needs a known length.
-            self.resumable = total.is_some();
-        } else if status_code.is_success() {
-            // The server ignored the Range header, so it cannot resume.
-            self.resumable = false;
-            self.total_size = header_str(CONTENT_LENGTH).and_then(|cl| cl.trim().parse::<u64>().ok());
+        if status_code.is_success() {
+            self.total_size = http::response_file_size(&resp);
+            // Segmenting requires a valid partial response with a known total.
+            self.resumable = status_code == StatusCode::PARTIAL_CONTENT && self.total_size.is_some();
         } else if status_code == StatusCode::RANGE_NOT_SATISFIABLE {
             // `bytes=0-0` of an empty file.
             self.resumable = false;

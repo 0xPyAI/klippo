@@ -82,8 +82,8 @@ Long description:
 > for Windows. Downloads that the browser starts go to Klippo, which downloads
 > them with several connections, resumes them after a break and sorts them
 > into folders. The Klippo button lists the videos and streams on a page
-> (MP4, WebM, HLS and DASH) with their quality and size. Klippo does not
-> download DRM-protected or live streams.
+> (MP4, WebM, HLS and DASH) with quality and size when available. You can
+> record supported live HLS broadcasts. Klippo skips DRM-protected streams.
 >
 > The extension needs the Klippo program: https://github.com/0xPyAI/klippo
 > Data goes only to Klippo on your computer, never to a server.

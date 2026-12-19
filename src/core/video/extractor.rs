@@ -4,7 +4,7 @@
 use serde_json::Value;
 use url::Url;
 
-use super::discover::{estimate, media_extension, related, Variant, Video, MAX_ENTRIES};
+use super::discover::{estimate, media_extension, related, track_bandwidth, Variant, Video, MAX_ENTRIES};
 use super::{tools, Preferences};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -14,11 +14,14 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 fn protected(value: &Value) -> bool {
     value["has_drm"].as_bool() == Some(true)
         || field(value, "has_drm") == "maybe"
-        || value["is_live"].as_bool() == Some(true)
-        || matches!(field(value, "live_status"), "is_live" | "is_upcoming" | "post_live")
+        || matches!(field(value, "live_status"), "is_upcoming" | "post_live")
 }
 
-fn format(f: &Value, base: &Url, seconds: u64) -> Option<(Variant, bool)> {
+fn is_live(value: &Value) -> bool {
+    value["is_live"].as_bool() == Some(true) || field(value, "live_status") == "is_live"
+}
+
+fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
     if protected(f)
         || !matches!(field(f, "protocol"), "http" | "https" | "m3u8_native" | "m3u8" | "")
         || f["fragments"].is_array() && !field(f, "protocol").starts_with("m3u8")
@@ -36,13 +39,14 @@ fn format(f: &Value, base: &Url, seconds: u64) -> Option<(Variant, bool)> {
         return None;
     }
     let bandwidth = (f["tbr"].as_f64().unwrap_or(0.) * 1000.) as u64;
-    let bytes = f["filesize"].as_u64().or(f["filesize_approx"].as_u64()).or_else(|| estimate(bandwidth, seconds));
+    let bytes = f["filesize"].as_u64().or(f["filesize_approx"].as_u64()).or_else(|| estimate(bandwidth, duration_ms));
     Some((
         Variant {
             url: address.into(),
             ext: ext.into(),
             height: f["height"].as_u64().unwrap_or(0).min(32768) as u32,
             bandwidth,
+            peak_only: false,
             bytes,
             audio_only: audio,
             audio: None,
@@ -65,6 +69,11 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
         }
     })?;
     let mut video = Video::for_page(&page);
+    video.info.live = is_live(data);
+    video.set_duration(data["duration"].as_f64().unwrap_or(0.));
+    if let Some(entries) = data["chapters"].as_array() {
+        video.info.chapters = super::chapters::from_extractor(entries, video.duration_ms);
+    }
     let info = &mut video.info;
     if !field(data, "title").is_empty() {
         info.title = field(data, "title").into();
@@ -73,7 +82,6 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
     if info.channel.is_empty() {
         info.channel = field(data, "uploader").into();
     }
-    info.duration = data["duration"].as_f64().unwrap_or(0.).round() as u64;
     info.poster = related(&page, field(data, "thumbnail"))
         .or_else(|| data["thumbnails"].as_array()?.iter().rev().find_map(|v| related(&page, field(v, "url"))))
         .map(Into::into)
@@ -96,10 +104,14 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
         .as_array()
         .map_or_else(|| vec![data], |items| items.iter().take(512).collect())
         .into_iter()
-        .filter_map(|f| format(f, &page, info.duration))
+        .filter(|f| (!video.info.live && !is_live(f)) || (video.info.live && field(f, "protocol").starts_with("m3u8")))
+        .filter_map(|f| format(f, &page, video.duration_ms))
         .collect();
     let has_audio = formats.iter().any(|(v, silent)| v.audio_only || !silent);
     for (mut choice, silent) in formats.iter().cloned() {
+        if video.info.live {
+            choice.bytes = None;
+        }
         if silent && has_audio {
             let sound = formats
                 .iter()
@@ -120,7 +132,7 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
             choice.stream = true;
             choice.audio = Some(sound.url.clone());
             choice.bytes = choice.bytes.zip(sound.bytes).and_then(|(a, b)| a.checked_add(b));
-            choice.bandwidth = choice.bandwidth.saturating_add(sound.bandwidth);
+            choice.bandwidth = track_bandwidth(choice.bandwidth, Some(sound.bandwidth));
             choice.format_id = format!("{}+{}", choice.format_id, sound.format_id);
         }
         video.variants.push(choice);
@@ -133,7 +145,7 @@ fn parse_entry(data: &Value, original: &Url, flat: bool) -> Option<Video> {
 fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
     let result: Value = serde_json::from_slice(data).map_err(|_| "The video helper returned an invalid response.")?;
     if protected(&result) {
-        return Err("Live, upcoming and protected media are not supported.".into());
+        return Err("Upcoming and protected media are not supported. Try again when the broadcast is available.".into());
     }
     let videos: Vec<_> = if let Some(entries) = result["entries"].as_array() {
         entries.iter().take(MAX_ENTRIES).filter_map(|item| parse_entry(item, base, true)).collect()
@@ -141,6 +153,9 @@ fn parse(data: &[u8], base: &Url) -> Result<Vec<Video>, String> {
         parse_entry(&result, base, false).into_iter().collect()
     };
     if videos.is_empty() {
+        if is_live(&result) {
+            return Err("Recording requires an unprotected live HLS playlist. Try the browser extension while the broadcast plays.".into());
+        }
         return Err("No supported, unprotected formats found. Try capturing the video in your browser.".into());
     }
     Ok(videos)
@@ -175,7 +190,18 @@ pub(super) async fn inspect(url: &Url, prefs: &Preferences, flat: bool) -> Resul
 mod tests {
     use super::*;
     #[test]
-    fn extractor_pairs_only_compatible_audio_and_rejects_live_and_drm() {
+    fn a_missing_audio_length_does_not_leave_a_video_only_estimate() {
+        let url = Url::parse("https://video.example.org/watch").unwrap();
+        let data = br#"{"duration":10.25,"formats":[
+            {"url":"https://files.example.org/v","height":1080,"ext":"mp4","acodec":"none","tbr":800},
+            {"url":"https://files.example.org/a","ext":"m4a","vcodec":"none"}
+        ]}"#;
+        let videos = parse(data, &url).unwrap();
+        assert_eq!(videos[0].metadata(0).estimate, None);
+    }
+
+    #[test]
+    fn extractor_pairs_only_compatible_audio_and_rejects_unsupported_live_and_drm() {
         let url = Url::parse("https://video.example.org/abc").unwrap();
         let data = br#"{"title":"Concert","id":"item","extractor_key":"Site","formats":[
             {"url":"https://files.example.org/1080","format_id":"v","height":1080,"ext":"mp4","acodec":"none","filesize":5000},
@@ -195,6 +221,36 @@ mod tests {
         assert!(parse(br#"{"is_live":true}"#, &url).is_err());
         assert!(parse(br#"{"has_drm":true}"#, &url).is_err());
     }
+    #[test]
+    fn extractor_offers_live_hls_only_and_keeps_chapter_times_for_recorded_media() {
+        let url = Url::parse("https://site.test/video").unwrap();
+        let live = parse(
+            br#"{"live_status":"is_live","duration":10,"formats":[
+            {"protocol":"https","url":"https://site.test/stale.mp4","ext":"mp4"},
+            {"protocol":"m3u8_native","url":"https://site.test/main.m3u8","ext":"mp4","filesize":3000},
+            {"protocol":"m3u8","url":"https://site.test/private.m3u8","ext":"mp4","has_drm":true}
+        ]}"#,
+            &url,
+        )
+        .unwrap();
+        assert_eq!(live[0].variants.len(), 1);
+        assert!(live[0].variants[0].stream && live[0].metadata(0).live);
+        assert_eq!(live[0].metadata(0).estimate, None);
+        let clips = parse(
+            br#"{"duration":7.5,"chapters":[
+            {"start_time":0,"title":"First"},{"start_time":1.25,"end_time":4},{"start_time":4.75,"title":"End"}
+        ],"protocol":"https","url":"https://site.test/movie.mp4","ext":"mp4"}"#,
+            &url,
+        )
+        .unwrap();
+        let media = clips[0].metadata(0);
+        assert_eq!(media.chapters.len(), 3);
+        assert_eq!(media.chapters[0].end_ms, 1250);
+        assert_eq!(media.chapters[1].title, "Chapter 2");
+        assert_eq!((media.chapters[2].start_ms, media.chapters[2].end_ms), (4750, 7500));
+        assert_eq!(media.selected_chapters(), 0);
+    }
+
     #[test]
     fn generic_filenames_do_not_identify_unrelated_videos() {
         let url = Url::parse("https://video.example.org/news").unwrap();

@@ -8,6 +8,7 @@
 //! representations are preferred; WebM-only manifests give WebM video with
 //! WebM (Opus or Vorbis) audio.
 
+use std::collections::HashMap;
 use url::Url;
 
 use super::hls::{HlsSegment, MediaPlaylist};
@@ -182,6 +183,14 @@ impl Representation {
 
     fn is_webm(&self) -> bool {
         self.mime.ends_with("/webm")
+    }
+
+    fn audio_rank(&self) -> (bool, u64) {
+        (self.codecs.starts_with("mp4a") || self.codecs.starts_with("opus"), self.bandwidth)
+    }
+
+    fn audio_lang(&self) -> &str {
+        if self.lang.is_empty() { "und" } else { &self.lang }
     }
 }
 
@@ -448,6 +457,22 @@ impl Mpd {
         Ok(MediaPlaylist { segments: vec![HlsSegment { url: rep.base.clone(), byte_range: None, key: None }], ..Default::default() })
     }
 
+    /// One playable representation per language and role, in manifest order.
+    /// Both the downloader and the dialog use these same bitrates.
+    fn audio_choices(&self, webm: bool) -> Vec<&Representation> {
+        let mut indices = HashMap::new();
+        let mut choices: Vec<&Representation> = Vec::new();
+        for r in self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }) {
+            let i = *indices.entry((r.audio_lang(), &r.role)).or_insert(choices.len());
+            if i == choices.len() {
+                choices.push(r);
+            } else if r.audio_rank() > choices[i].audio_rank() {
+                choices[i] = r;
+            }
+        }
+        choices
+    }
+
     /// Best MP4 video (closest to `height` when given) and best MP4 audio;
     /// WebM video and audio when the manifest has no MP4 video. The audio is
     /// in the first of `langs` ("es" or "es:commentary") that the manifest
@@ -473,20 +498,19 @@ impl Mpd {
         }
         .copied()
         .ok_or("The DASH manifest has no video")?;
-        let audios: Vec<&Representation> = self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }).collect();
+        let audios = self.audio_choices(webm);
         let wanted = langs.iter().find_map(|w| {
             let (lang, role) = w.split_once(':').map_or((w.as_str(), None), |(l, r)| (l, Some(r)));
-            let fits: Vec<&Representation> = audios
-                .iter()
-                .copied()
-                .filter(|r| tracks::fits(&Track { lang: r.lang.clone(), ..Default::default() }, lang))
+            audios.iter().copied()
                 .filter(|r| role.is_none_or(|ro| r.role.eq_ignore_ascii_case(ro)))
-                .collect();
-            (!fits.is_empty()).then_some(fits)
+                .filter_map(|r| {
+                    let score = tracks::score(&Track { lang: r.audio_lang().into(), ..Default::default() }, lang);
+                    (score > 0).then_some((score, r))
+                })
+                .max_by_key(|(score, r)| (*score, r.audio_rank()))
+                .map(|(_, r)| r)
         });
-        let main: Vec<&Representation> = audios.iter().copied().filter(|r| r.role.eq_ignore_ascii_case("main")).collect();
-        let pool = wanted.unwrap_or(if main.is_empty() { audios } else { main });
-        let audio = pool.into_iter().max_by_key(|r| (r.codecs.starts_with("mp4a") || r.codecs.starts_with("opus"), r.bandwidth));
+        let audio = wanted.or_else(|| audios.into_iter().max_by_key(|r| (r.role.eq_ignore_ascii_case("main"), r.audio_rank())));
         Ok((video, audio))
     }
 
@@ -494,28 +518,39 @@ impl Mpd {
     /// video that `choose` takes). An audio track's address is "lang" or
     /// "lang:role", for the `#audio=` choice.
     pub fn tracks(&self, height: Option<u32>) -> StreamTracks {
-        let Ok((video, _)) = self.choose(height, &[]) else { return StreamTracks::default() };
-        let webm = video.is_webm();
+        self.tracks_for(height, &[])
+    }
+
+    pub(crate) fn tracks_for(&self, height: Option<u32>, langs: &[String]) -> StreamTracks {
+        use crate::core::video::discover::{estimate, track_bandwidth};
+        let Ok((video, selected)) = self.choose(height, langs) else { return StreamTracks::default() };
         let mut out = StreamTracks::default();
-        let audios: Vec<&Representation> = self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }).collect();
+        let duration_ms = (self.duration * 1000.).round() as u64;
+        let audios = self.audio_choices(video.is_webm());
         // Several roles of one language need the role in the choice.
-        let roles_of = |lang: &str| audios.iter().filter(|r| r.lang == lang).map(|r| r.role.as_str()).collect::<std::collections::HashSet<_>>().len();
+        let mut roles = HashMap::new();
         for r in &audios {
-            if r.lang.is_empty() {
-                continue;
-            }
-            let id = if roles_of(&r.lang) > 1 && !r.role.is_empty() { format!("{}:{}", r.lang, r.role) } else { r.lang.clone() };
-            if out.audio.iter().any(|t| t.url == id) {
-                continue;
-            }
-            let mut name = tracks::language_name(&r.lang);
+            *roles.entry(r.audio_lang()).or_insert(0) += 1;
+        }
+        for r in audios {
+            let lang = r.audio_lang();
+            let id = if roles[lang] > 1 { format!("{}:{}", lang, r.role) } else { lang.to_owned() };
+            let mut name = if r.lang.is_empty() { "Unknown language".to_owned() } else { tracks::language_name(lang) };
             if !r.role.is_empty() && !r.role.eq_ignore_ascii_case("main") {
                 name = format!("{} ({})", name, r.role);
             }
-            out.audio.push(Track { name, lang: r.lang.clone(), url: id, default: r.role.eq_ignore_ascii_case("main"), ..Default::default() });
+            let download_estimate = estimate(track_bandwidth(video.bandwidth, Some(r.bandwidth)), duration_ms);
+            if selected.is_some_and(|a| std::ptr::eq(a, r)) {
+                out.selected_audio = Some(out.audio.len());
+            }
+            out.audio.push(Track {
+                name, lang: r.lang.clone(), url: id, default: r.role.eq_ignore_ascii_case("main"),
+                download_estimate, ..Default::default()
+            });
         }
         if out.audio.len() < 2 {
             out.audio.clear(); // nothing to choose
+            out.selected_audio = None;
         }
         for r in self.representations.iter().filter(|r| r.is_text()) {
             if out.subtitles.iter().any(|t| t.url == r.base) {
@@ -646,6 +681,31 @@ mod tests {
         assert_eq!((video.id.as_str(), audio.unwrap().id.as_str()), ("1", "o"));
     }
     #[test]
+    fn each_audio_option_keeps_its_own_representation_and_size() {
+        let xml = r#"<MPD mediaPresentationDuration="PT8S"><Period>
+          <AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en-US"><Representation bandwidth="256000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en">
+            <Representation codecs="ac-3" bandwidth="512000"/>
+            <Representation codecs="mp4a.40.2" bandwidth="64000"/>
+            <Representation codecs="mp4a.40.2" bandwidth="128000"/>
+          </AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role value="description"/><Representation bandwidth="96000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Role value="main"/><Representation bandwidth="112000"/></AdaptationSet>
+        </Period></MPD>"#;
+        let mpd = parse(xml, &Url::parse("https://example.org/index.mpd").unwrap()).unwrap();
+        let found = mpd.tracks(None);
+        assert_eq!(found.selected_audio, Some(3));
+        assert_eq!(mpd.tracks_for(None, &["en".into()]).selected_audio, Some(1));
+        assert_eq!(found.audio.len(), 4);
+        for (track, rate) in found.audio.iter().zip([256000, 128000, 96000, 112000]) {
+            let (_, audio) = mpd.choose(None, std::slice::from_ref(&track.url)).unwrap();
+            assert_eq!(audio.unwrap().bandwidth, rate);
+            assert_eq!(track.download_estimate, Some(800000 + rate));
+        }
+    }
+
+    #[test]
     fn audio_languages_roles_and_subtitle_files() {
         let xml = r#"<MPD mediaPresentationDuration="PT60S"><Period>
           <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="900" height="720"/></AdaptationSet>
@@ -669,6 +729,10 @@ mod tests {
         assert_eq!(ids(&["en:description"]), "en-ad");
         assert_eq!(ids(&["it", "en"]), "en");
         let tracks = mpd.tracks(None);
+        assert_eq!(tracks.selected_audio, Some(0));
+        assert_eq!(mpd.tracks_for(None, &["en:description".into()]).selected_audio, Some(1));
+        assert_eq!(mpd.tracks_for(None, &["de".into()]).selected_audio, Some(2));
+        assert_eq!(tracks.audio.iter().map(|t| t.download_estimate).collect::<Vec<_>>(), [Some(7710), Some(7470), Some(8670)]);
         let audio: Vec<(&str, &str)> = tracks.audio.iter().map(|t| (t.name.as_str(), t.url.as_str())).collect();
         assert_eq!(audio, vec![("English", "en:main"), ("English (description)", "en:description"), ("German (dub)", "deu")]);
         let subs: Vec<(&str, bool)> = tracks.subtitles.iter().map(|t| (t.url.as_str(), t.forced)).collect();

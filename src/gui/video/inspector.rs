@@ -149,7 +149,7 @@ impl Inspector {
         self.rows.clear();
         let url = self.url.trim().to_string();
         let opts = app.page_request_options(&url);
-        let mut prefs = app.settings.video.clone();
+        let mut prefs = app.settings.inspection_preferences();
         prefs.quality = self.quality;
         self.work =
             Some(Job::start(ctx, "inspect", move |_| async move { discover::inspect(&url, &opts, &prefs, true).await.map(Search::Page) }));
@@ -168,7 +168,7 @@ impl Inspector {
             .collect();
         self.resolving = items.len();
         self.error = None;
-        let mut prefs = app.settings.video.clone();
+        let mut prefs = app.settings.inspection_preferences();
         prefs.quality = self.quality;
         self.work = Some(Job::start(ctx, "playlist", move |count| async move {
             let results = stream::iter(items)
@@ -342,6 +342,8 @@ fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool) {
             } else {
                 let info = [
                     media.channel.clone(),
+                    if media.live { "Live HLS".into() } else { String::new() },
+                    if media.chapters.is_empty() { String::new() } else { format!("{} chapters", media.chapters.len()) },
                     media.duration_text(),
                     media.estimate.map(|n| format!("~{}", format_bytes(n))).unwrap_or_default(),
                     if duplicate { "Already in list".into() } else { String::new() },
@@ -521,6 +523,10 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                 }
             }
             valid = selected > 0;
+            if selected > 1 && view.rows.iter().any(|r| r.selected && r.video.info.live) {
+                valid = false;
+                ui.colored_label(look.warning, "Select a live broadcast on its own to start recording.");
+            }
             let mut summary = format!("{selected} selected");
             if size > 0 {
                 summary.push_str(&format!("   ·   ~{} output", format_bytes(size)));
@@ -645,7 +651,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            deferred: false,
+            ..Default::default()
         };
         let row = Row::new(video, Quality::Hd);
         let msg = row.message(true).unwrap();

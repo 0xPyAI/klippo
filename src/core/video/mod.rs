@@ -7,6 +7,7 @@ use url::Url;
 use crate::core::http::sanitize_filename;
 
 pub mod convert;
+pub mod chapters;
 pub mod discover;
 pub mod ffmpeg;
 pub mod poster;
@@ -19,6 +20,9 @@ pub(crate) mod resume;
 #[serde(default)]
 pub struct Preferences {
     pub quality: Quality,
+    /// Copied from the download settings for an inspection, never saved twice.
+    #[serde(skip)]
+    pub audio_languages: Vec<String>,
     pub organize: Organize,
     pub ffmpeg: String,
     pub extractor: String,
@@ -115,6 +119,10 @@ pub struct Media {
     pub poster: String,
     pub height: u32,
     pub duration: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<chapters::Chapter>,
     pub estimate: Option<u64>,
     pub audio_only: bool,
     /// Identifier supplied by the optional site extractor.
@@ -134,6 +142,12 @@ impl Media {
         self.format_id = clean_text(&self.format_id, 120);
         self.height = self.height.min(32768);
         self.estimate = self.estimate.filter(|&n| n > 0);
+        if self.live {
+            self.estimate = None;
+            self.duration = 0;
+            self.chapters.clear();
+        }
+        chapters::normalize(&mut self.chapters, self.duration);
         for url in [&mut self.page, &mut self.poster] {
             if url.len() > 8192 || web_url(url).is_none() {
                 url.clear();
@@ -220,6 +234,10 @@ pub fn identity(link: &str) -> Option<String> {
 }
 
 pub fn matches(a: &str, am: &Media, b: &str, bm: &Media) -> bool {
+    // A new recording of the same channel captures a different time window.
+    if am.live || bm.live || !am.same_chapter_selection(bm) {
+        return false;
+    }
     if am.audio_only != bm.audio_only || (am.height != 0 && bm.height != 0 && am.height != bm.height) {
         return false;
     }

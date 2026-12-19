@@ -75,7 +75,7 @@ pub struct YoutubeSpec {
     pub video: Option<YoutubeFormat>,
     pub audio: YoutubeFormat,
     pub duration_ms: u64,
-    /// A live stream: Klippo does not record live streams and refuses it.
+    /// Live playback needs an HLS manifest instead of the on-demand SABR session.
     pub live: bool,
     /// The video's audio languages (original and dubbed), when it has more than one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -100,6 +100,10 @@ pub struct YoutubeAudioTrack {
     pub m4a: Option<YoutubeFormat>,
     /// Opus (for WebM video).
     pub opus: Option<YoutubeFormat>,
+    /// Video and compatible audio together, or audio alone for an audio download.
+    /// This browser estimate must never be used to validate the stream lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_estimate: Option<u64>,
 }
 
 impl YoutubeAudioTrack {
@@ -110,22 +114,41 @@ impl YoutubeAudioTrack {
 
 impl YoutubeSpec {
     pub fn total_size(&self) -> Option<u64> {
+        self.total_with_audio(&self.audio)
+    }
+
+    fn total_with_audio(&self, audio: &YoutubeFormat) -> Option<u64> {
         let video = match &self.video {
             Some(v) => v.size?,
             None => 0,
         };
-        video.checked_add(self.audio.size?)
+        video.checked_add(audio.size?)
+    }
+
+    /// Size for the dialog and queue. Only exact lengths count for the transfer.
+    pub fn estimated_size_for(&self, index: usize) -> Option<u64> {
+        let audio = self.audio_format(index)?;
+        self.total_with_audio(audio).or(self.audio_tracks[index].download_estimate)
+    }
+
+    pub fn estimated_size(&self) -> Option<u64> {
+        self.total_size().or_else(|| self.audio_track_index().and_then(|i| self.audio_tracks[i].download_estimate))
     }
 
     pub fn watch_url(&self) -> String {
         format!("https://www.youtube.com/watch?v={}", self.video_id)
     }
 
-    /// Uses audio track `index` (Opus with WebM video, else AAC). False when it has no fitting format.
-    pub fn use_audio_track(&mut self, index: usize) -> bool {
+    /// Opus with WebM video, otherwise AAC.
+    pub fn audio_format(&self, index: usize) -> Option<&YoutubeFormat> {
         let webm = self.video.as_ref().is_some_and(|v| v.mime.contains("webm"));
-        let format = self.audio_tracks.get(index).and_then(|t| if webm { t.opus.clone() } else { t.m4a.clone() });
-        match format {
+        let track = self.audio_tracks.get(index)?;
+        if webm { track.opus.as_ref() } else { track.m4a.as_ref() }
+    }
+
+    /// Uses audio track `index`. False when it has no fitting format.
+    pub fn use_audio_track(&mut self, index: usize) -> bool {
+        match self.audio_format(index).cloned() {
             Some(f) => {
                 self.audio = f;
                 true
@@ -136,7 +159,8 @@ impl YoutubeSpec {
 
     /// The index of the audio track in use.
     pub fn audio_track_index(&self) -> Option<usize> {
-        self.audio_tracks.iter().position(|t| [&t.m4a, &t.opus].iter().any(|f| f.as_ref().is_some_and(|f| f.itag == self.audio.itag && f.xtags == self.audio.xtags)))
+        (0..self.audio_tracks.len()).find(|&i| self.audio_format(i).is_some_and(|f| f == &self.audio))
+            .or_else(|| (0..self.audio_tracks.len()).find(|&i| self.audio_format(i).is_some_and(|f| f.itag == self.audio.itag && f.xtags == self.audio.xtags)))
     }
 
     fn template_bytes(&self) -> Result<Vec<u8>, BoxError> {
@@ -417,6 +441,11 @@ impl YoutubeGrabber {
 
     pub fn output_path(&self) -> &Path {
         &self.output_path
+    }
+
+    /// Redirect only the assembled media. Resume parts keep their stable path.
+    pub(crate) fn set_assembly_path(&mut self, path: PathBuf) {
+        self.output_path = path;
     }
 
     fn state_path(&self) -> PathBuf {

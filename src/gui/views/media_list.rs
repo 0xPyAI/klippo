@@ -149,9 +149,11 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
         DownloadStatus::Failed => (Icon::Retry, "Retry download", TableAction::ResumeOne),
         DownloadStatus::Blocked => (Icon::Retry, "Check file again", TableAction::ResumeOne),
         DownloadStatus::Verifying | DownloadStatus::Merging | DownloadStatus::Converting => (Icon::Clock, "Show progress", TableAction::ShowProgress),
+        s if item.media.live && s.transferring() => (Icon::Stop, "Stop & save recording", TableAction::PauseOne),
+        s if s.transferring() && item.media.selected_chapters() > 0 && !item.resumable_transfer() => (Icon::Stop, "Stop download", TableAction::PauseOne),
         DownloadStatus::Downloading | DownloadStatus::Connecting => (Icon::Pause, "Pause download", TableAction::PauseOne),
         DownloadStatus::Queued => (Icon::Play, "Start download", TableAction::ResumeOne),
-        _ => (Icon::Play, "Resume download", TableAction::ResumeOne),
+        _ => (Icon::Play, item.resume_label(), TableAction::ResumeOne),
     };
     let color = if item.status == DownloadStatus::Completed { look.text_secondary } else { look.accent };
     if icon_button_at(ui, id.with("quick"), button(15.), icon, label, color).clicked() {
@@ -222,6 +224,12 @@ fn status_cell(ui: &Ui, rect: Rect, item: &DownloadItem, look: &Theme) {
     let color = status_color(look, item.status);
     let p = ui.painter();
     let label = item.status.display_text();
+    if let Some(step) = item.chapter_progress() {
+        text_line(p, top_line(rect), &step, theme::semibold(12.5), color);
+        let track = Rect::from_min_size(rect.left_center() + vec2(0., 7.), vec2(rect.width(), 5.));
+        progress_track(p, track, item.progress_fraction(), color, look.progress_bg);
+        return;
+    }
     if matches!(item.status, Downloading | Paused) && item.total_size.is_some_and(|s| s > 0) {
         let fraction = item.progress_fraction();
         let top = top_line(rect);

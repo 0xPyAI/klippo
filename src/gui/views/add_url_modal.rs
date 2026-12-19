@@ -161,26 +161,25 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                     ui.spacing_mut().item_spacing.y = 2.;
                     ui.add(egui::Label::new(RichText::new(&app.add.filename).font(theme::semibold(17.))).truncate())
                         .on_hover_text(&app.add.filename);
-                    let size = match (&app.add.youtube, &app.add.probe) {
-                        _ if app.add.kind == DownloadKind::Torrent => match &app.add.torrent {
+                    let size = match (&app.add.kind, &app.add.probe) {
+                        (DownloadKind::Torrent, _) => match &app.add.torrent {
                             TorrentProbe::Done(info) => Some(format_bytes(chosen_torrent_size(info, &app.add.torrent_choice))),
                             TorrentProbe::Pending { .. } => Some("Checking size…".to_string()),
                             _ => None,
                         },
-                        (Some(yt), _) => yt.total_size().map(format_bytes),
-                        (None, ProbeState::Done(info)) => info.total_size.map(format_bytes),
-                        (None, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
-                        _ => None,
-                    };
-                    let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{}", format_bytes(n))))
-                        .unwrap_or_else(|| "Size unknown".to_owned());
+                        (DownloadKind::Http, ProbeState::Done(info)) if info.total_size.is_some() => info.total_size.map(format_bytes),
+                        (DownloadKind::Http, ProbeState::Pending { .. }) => Some("Checking size…".to_string()),
+                        _ => app.add.download_size().map(|n| format!("~{} to download", format_bytes(n))),
+                    }.unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
+                        DownloadKind::Hls if app.add.media.live => "Live HLS".to_string(),
                         DownloadKind::Hls => "Media stream".to_string(),
                         DownloadKind::Torrent => "BitTorrent".to_string(),
                         DownloadKind::Youtube => "YouTube".to_string(),
                         _ => app.add.category.name(),
                     };
                     let resume = match (&app.add.kind, &app.add.probe) {
+                        (DownloadKind::Http, _) if app.add.media.selected_chapters() != 0 => "  ·  Restarts if stopped",
                         (DownloadKind::Http, ProbeState::Done(info)) if info.resumable => "  ·  Resumable",
                         (DownloadKind::Http, ProbeState::Done(_)) => "  ·  Cannot resume",
                         _ => "",
@@ -258,6 +257,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 .labelled_by(description.id);
             });
             privacy_choice(app, ui);
+            let chapters_ok = chapter_rows(ui, &mut app.add.media, &app.settings.video.ffmpeg);
             crate::gui::video::storage_hint(app, ui);
             tracks_rows(app, ui, label_w);
             torrent_rows(app, ui, label_w);
@@ -268,13 +268,21 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             let no_files = app.add.kind == DownloadKind::Torrent
                 && matches!(app.add.torrent, TorrentProbe::Done(ref i) if i.files.len() > 1)
                 && !app.add.torrent_choice.contains(&true);
-            let valid = url_ok(&app.add.url) && !app.add.filename.trim().is_empty() && !no_files;
+            let valid = url_ok(&app.add.url) && !app.add.filename.trim().is_empty() && !no_files && chapters_ok;
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
-                    if primary_button(ui, valid, "Start Download").clicked() {
+                    let live = app.add.media.live;
+                    let start = if live { "Record live" } else {
+                        match app.add.media.selected_chapters() {
+                            0 => "Start Download",
+                            1 => "Save chapter",
+                            _ => "Save chapters",
+                        }
+                    };
+                    if primary_button(ui, valid, start).clicked() {
                         submit = Some(StartMode::Now);
                     }
-                    let later = button(ui, valid, "Download Later").on_hover_text("Add the file to a queue for downloading later");
+                    let later = button(ui, valid && !live, "Download Later").on_hover_text("Add the file to a queue for downloading later");
                     let popup = ui.make_persistent_id("download_later_queues");
                     if later.clicked() {
                         if app.settings.queue_panel_on_later && app.settings.queues.len() > 1 {
@@ -325,12 +333,84 @@ fn set_save_as(app: &mut KlippoApp, path: PathBuf) {
     }
 }
 
+/// A selection changes the output files, never the transfer size.
+fn chapter_rows(ui: &mut egui::Ui, media: &mut crate::core::video::Media, configured: &str) -> bool {
+    use crate::core::video::{chapters::timestamp, tools};
+    if media.live || media.chapters.is_empty() {
+        return true;
+    }
+    let total = media.chapters.len();
+    let selected = media.selected_chapters();
+    let full = if media.audio_only { "Full audio" } else { "Full video" };
+    let summary = if selected == 0 {
+        format!("{full}  ·  Choose chapters ({total})")
+    } else {
+        format!("Chapters  ·  {selected} of {total} selected")
+    };
+    egui::CollapsingHeader::new(summary).id_salt("dfi_chapters").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.selectable_label(selected == 0, full).clicked() {
+                for c in &mut media.chapters {
+                    c.selected = false;
+                }
+            }
+            if ui.selectable_label(selected == total, "Save all separately").clicked() {
+                for c in &mut media.chapters {
+                    c.selected = true;
+                }
+            }
+        });
+        egui::ScrollArea::vertical().id_salt("chapter_list").max_height(134.).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.;
+            for (i, c) in media.chapters.iter_mut().enumerate() {
+                let range = format!("{:02}   {} – {}", i + 1, timestamp(c.start_ms), timestamp(c.end_ms));
+                ui.horizontal(|ui| {
+                    let row = ui.checkbox(&mut c.selected, range);
+                    let title = ui.add(egui::Label::new(&c.title).truncate().sense(Sense::click())).on_hover_text(&c.title);
+                    row.labelled_by(title.id);
+                    if title.clicked() {
+                        c.selected = !c.selected;
+                    }
+                });
+            }
+        });
+    });
+    let selected = media.selected_chapters();
+    if selected == 0 {
+        return true;
+    }
+    let format = if media.audio_only { "M4A" } else { "MP4" };
+    let output = if selected == 1 { format!("one {format} file") } else { format!("{selected} {format} files in a new folder") };
+    note(ui, &format!("Downloads the full source once and keeps {output}. Subtitles are omitted."));
+    let key = ui.make_persistent_id(("chapter_ffmpeg", configured));
+    let available = ui.data_mut(|d| {
+        let (at, found) = d.get_temp_mut_or_insert_with(key, || (std::time::Instant::now(), tools::locate(configured, "ffmpeg").is_some()));
+        if at.elapsed().as_secs() >= 5 {
+            *at = std::time::Instant::now();
+            *found = tools::locate(configured, "ffmpeg").is_some();
+        }
+        *found
+    });
+    if !available {
+        ui.colored_label(theme::current(ui.ctx()).warning, "Choose FFmpeg in Settings > Downloads > Video streams to save chapters.");
+    }
+    available
+}
+
 /// The audio language and the subtitles of a video stream.
 fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
+    if app.add.kind == DownloadKind::Hls && app.add.media.chapters.is_empty()
+        && !app.add.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".mpd")
+        && !matches!(&app.add.tracks, TracksState::Done(t) if t.live)
+        && (!matches!(app.add.tracks, TracksState::Done(_)) || app.add.media.live)
+    {
+        ui.checkbox(&mut app.add.media.live, "Record as live HLS")
+            .on_hover_text("For a live playlist, save new segments as they arrive. Finished videos use Start Download.");
+    }
     let found = match &app.add.tracks {
         TracksState::Done(found) => found.clone(),
         TracksState::Pending { .. } => {
-            note(ui, "Reading the audio languages and subtitles of the stream...");
+            note(ui, "Checking the stream and available tracks…");
             return;
         }
         _ => return,
@@ -342,13 +422,16 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
             let current = found.audio.get(app.add.audio_choice).map(label).unwrap_or_default();
             let combo = egui::ComboBox::from_id_salt("dfi_audio").width(300.0).selected_text(&current).show_ui(ui, |ui| {
                 for (i, t) in found.audio.iter().enumerate() {
-                    ui.selectable_value(&mut app.add.audio_choice, i, label(t));
+                    let compatible = app.add.youtube.as_ref().is_none_or(|yt| yt.audio_format(i).is_some());
+                    ui.add_enabled_ui(compatible, |ui| {
+                        ui.selectable_value(&mut app.add.audio_choice, i, label(t));
+                    });
                 }
             });
             name_combo(&combo, "Audio language", &current);
         });
     }
-    if !found.subtitles.is_empty() {
+    if !app.add.media.live && app.add.media.selected_chapters() == 0 && !found.subtitles.is_empty() {
         app.add.subtitle_choice.resize(found.subtitles.len(), false);
         ui.horizontal(|ui| {
             ui.add_sized([label_w, 20.0], egui::Label::new("Subtitles"));
@@ -448,19 +531,21 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
     if app.add.kind == DownloadKind::Torrent {
         note(ui, "BitTorrent: the pieces come from other computers (peers). Klippo shares pieces only while it downloads.");
     }
-    if app.add.audio_url.is_some() {
-        note(ui, "Video with a separate audio stream: both are downloaded and joined into one file.");
+    if app.add.media.live {
+        note(ui, "Records from the live edge until the broadcast ends or you choose Stop & save. A recording cannot be resumed.");
+    } else if app.add.audio_url.is_some() {
+        note(ui, "Klippo joins video and audio. The saved file size may differ from the download estimate.");
     } else if app.add.kind == DownloadKind::Hls && app.add.youtube.is_none() {
-        note(ui, "Video stream: the parts are downloaded and joined into one file.");
+        note(ui, "Klippo joins the video parts. The saved file size may differ from the download estimate.");
     }
-    if app.add.youtube.as_ref().is_some_and(|y| y.captions_need_player && y.captions.is_empty()) {
+    if app.add.media.selected_chapters() == 0 && app.add.youtube.as_ref().is_some_and(|y| y.captions_need_player && y.captions.is_empty()) {
         note(ui, "This video has subtitles. To get them, turn on subtitles (CC) in the YouTube player, then choose the quality again.");
     }
     if let Some(ref yt) = app.add.youtube {
         let what = if yt.live {
             crate::core::hls::LIVE_STREAM
         } else if yt.video.is_some() {
-            "YouTube video: the video and audio streams are downloaded and joined into one file."
+            "Klippo joins video and audio. The saved file size may differ from the download estimate."
         } else {
             "YouTube audio only (M4A)."
         };
@@ -488,5 +573,75 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
                 ui.checkbox(&mut app.add.dup_remember, "Remember this choice for identical links");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::video::{chapters::Chapter, Media};
+
+    fn frame(ctx: &Context, media: &mut Media, events: Vec<egui::Event>) -> (bool, Vec<(String, egui::Pos2)>) {
+        let mut ready = false;
+        let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(550.);
+                ready = chapter_rows(ui, media, "missing-ffmpeg");
+            });
+        });
+        let labels = output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = shape.shape {
+                    Some((text.galley.text().to_owned(), text.pos + text.galley.size() / 2.))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (ready, labels)
+    }
+
+    fn click(ctx: &Context, media: &mut Media, label: &str) {
+        let (_, labels) = frame(ctx, media, vec![]);
+        let &(_, pos) = labels.iter().find(|(title, _)| title == label).unwrap_or_else(|| panic!("Missing {label} in {labels:?}"));
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                media,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn chapter_picker_clicks_select_clips_and_require_ffmpeg_only_for_split_output() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut media = Media {
+            chapters: vec![
+                Chapter { title: "Intro".into(), start_ms: 0, end_ms: 30000, selected: false },
+                Chapter { title: "Lesson".into(), start_ms: 30000, end_ms: 91000, selected: false },
+            ],
+            ..Default::default()
+        };
+        let (ready, labels) = frame(&ctx, &mut media, vec![]);
+        assert!(ready);
+        let header = &labels.iter().find(|(text, _)| text.contains("Choose chapters")).unwrap().0;
+        click(&ctx, &mut media, header);
+        click(&ctx, &mut media, "Lesson");
+        assert!(!media.chapters[0].selected && media.chapters[1].selected);
+        let (ready, labels) = frame(&ctx, &mut media, vec![]);
+        assert!(!ready);
+        assert!(labels.iter().any(|(s, _)| s.contains("Choose FFmpeg")));
+        click(&ctx, &mut media, "Save all separately");
+        assert_eq!(media.selected_chapters(), 2);
+        click(&ctx, &mut media, "Full video");
+        assert_eq!(media.selected_chapters(), 0);
+        assert!(frame(&ctx, &mut media, vec![]).0);
     }
 }
