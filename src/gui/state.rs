@@ -329,6 +329,8 @@ pub struct DownloadItem {
     pub media: crate::core::video::Media,
     #[serde(skip)]
     pub private: bool,
+    #[serde(skip)]
+    pub(crate) private_session: Option<crate::core::resume::PrivateSession>,
     pub id: u64,
     pub url: String,
     pub filename: String,
@@ -486,6 +488,7 @@ impl DownloadItem {
     /// Files to delete when an unfinished download is removed.
     pub fn temp_paths(&self) -> Vec<PathBuf> {
         match self.kind {
+            DownloadKind::Http if self.private => vec![self.save_path.clone()],
             DownloadKind::Http => vec![self.save_path.clone(), ResumeManager::state_path_for(&self.save_path)],
             DownloadKind::Hls => vec![HLSGrabber::temp_dir_for(&self.save_path)],
             DownloadKind::Youtube => vec![YoutubeGrabber::parts_dir_for(&self.save_path)],
@@ -493,7 +496,9 @@ impl DownloadItem {
             DownloadKind::Torrent => {
                 let mut paths = vec![crate::core::torrent::TorrentGrabber::work_dir_for(&self.save_path)];
                 let settings = crate::core::torrent::TorrentSettings { data_dir: app_data_dir(), ..Default::default() };
-                paths.extend(self.torrent.as_ref().and_then(|t| settings.metadata_file(&t.info_hash)));
+                if !self.private {
+                    paths.extend(self.torrent.as_ref().and_then(|t| settings.metadata_file(&t.info_hash)));
+                }
                 paths
             }
         }
@@ -1481,6 +1486,7 @@ pub enum AddStep {
 /// State of the "Enter new address to download" / "Download File Info" dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
+    pub(crate) torrent_session: crate::core::resume::PrivateSession,
     pub media: crate::core::video::Media,
     pub space: super::video::SpaceCheck,
     pub private: bool,
@@ -1743,6 +1749,7 @@ impl HashAlgo {
 /// What a new download needs, from any source (dialog, batch, browser).
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {
+    pub(crate) torrent_session: Option<crate::core::resume::PrivateSession>,
     pub media: crate::core::video::Media,
     /// An explicit folder wins over automatic video subfolders.
     pub explicit_dir: bool,
@@ -2368,6 +2375,7 @@ impl KlippoApp {
         self.add.master_url = None;
         self.add.tracks = crate::gui::streams::TracksState::Idle;
         self.add.torrent = crate::gui::torrents::TorrentProbe::Idle;
+        self.add.torrent_session = Default::default();
         self.add.torrent_choice.clear();
         if self.add.kind == DownloadKind::Torrent && !self.add.filename_edited {
             self.name_add_torrent(crate::core::torrent::display_name(&url));
@@ -2548,6 +2556,7 @@ impl KlippoApp {
             filename = "download".to_string();
         }
         let mut new = NewDownload {
+            torrent_session: None,
             private: self.add.private,
             media: self.add.media.clone(),
             explicit_dir: true,
@@ -2611,12 +2620,12 @@ impl KlippoApp {
                 self.save_settings_only();
             }
             if self.handle_duplicate(existing, action, mode, &new) {
-                self.add.open = false;
+                self.reset_add_dialog();
                 return;
             }
         }
         let id = self.add_item(new, mode);
-        self.add.open = false;
+        self.reset_add_dialog();
         if mode == StartMode::Now && self.settings.show_progress_window {
             self.show_progress_window(id);
             // Bring the progress window to the front and keep it there, so it does
@@ -2630,14 +2639,7 @@ impl KlippoApp {
         if let Some(id) = self.add.started_id.take() {
             self.delete_downloads(&[id], false);
         }
-        // The metadata that the dialog kept for a torrent nobody downloads.
-        if let crate::gui::torrents::TorrentProbe::Done(ref info) = self.add.torrent {
-            let listed = self.downloads.iter().any(|d| d.torrent.as_ref().is_some_and(|t| t.info_hash.eq_ignore_ascii_case(&info.info_hash)));
-            if let Some(path) = self.settings.torrent_settings().metadata_file(&info.info_hash).filter(|_| !listed) {
-                let _ = fs::remove_file(path);
-            }
-        }
-        self.add.open = false;
+        self.reset_add_dialog();
         self.inspector = None;
     }
 
@@ -2663,7 +2665,7 @@ impl KlippoApp {
         // A finished file cannot be queued, so the mode no longer applies.
         if let Some(path) = self.add.early_done.take() {
             self.on_download_completed(id, path);
-            self.add.open = false;
+            self.reset_add_dialog();
             self.save_downloads();
             return;
         }
@@ -2676,7 +2678,7 @@ impl KlippoApp {
             // submit_add_dialog), not behind the browser or seemingly minimized.
             self.progress_front = Some(id);
         }
-        self.add.open = false;
+        self.reset_add_dialog();
         self.save_downloads();
     }
 
@@ -2692,6 +2694,11 @@ impl KlippoApp {
 
     /// A playlist can insert many items before saving the encrypted list once.
     pub(crate) fn insert_item(&mut self, mut new: NewDownload, mode: StartMode) -> u64 {
+        if let Some(torrent) = new.torrent.as_ref().filter(|_| !new.private) {
+            if let Some(bytes) = new.torrent_session.as_ref().and_then(|s| s.torrent()) {
+                self.settings.torrent_settings().keep_metadata(torrent, &bytes, None);
+            }
+        }
         if let Some(yt) = &new.youtube {
             new.media.read_youtube(yt);
         }
@@ -2701,7 +2708,7 @@ impl KlippoApp {
         let id = self.next_id;
         self.next_id += 1;
 
-        let save_path = self.unique_save_path(&new.dir.join(&new.filename), None);
+        let save_path = self.new_item_path(&new.dir.join(&new.filename), new.kind);
         let filename = save_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(new.filename);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         // "Remember the speed limit for this server" in a progress window.
@@ -2710,6 +2717,7 @@ impl KlippoApp {
         let item = DownloadItem {
             media: new.media,
             private: new.private,
+            private_session: new.private.then(|| new.torrent_session.take().unwrap_or_default()),
             id,
             url: new.url,
             category: if new.kind == DownloadKind::Hls && new.category != Category::Music { Category::Video } else { new.category },
@@ -2766,11 +2774,17 @@ impl KlippoApp {
     }
 
     /// A path no other list item or unrelated file uses.
-    pub fn unique_save_path(&self, wanted: &Path, exclude: Option<u64>) -> PathBuf {
+    fn new_item_path(&self, wanted: &Path, kind: DownloadKind) -> PathBuf {
         http::unique_path(wanted, |p| {
             p.exists()
                 || ResumeManager::state_path_for(p).exists()
-                || self.downloads.iter().any(|d| Some(d.id) != exclude && d.save_path == p)
+                || self.downloads.iter().any(|d| d.save_path == p)
+                || match kind {
+                    DownloadKind::Hls => HLSGrabber::temp_dir_for(p).exists(),
+                    DownloadKind::Youtube => YoutubeGrabber::parts_dir_for(p).exists(),
+                    DownloadKind::Torrent => crate::core::torrent::TorrentGrabber::work_dir_for(p).exists(),
+                    _ => false,
+                }
         })
     }
 
@@ -2909,7 +2923,8 @@ impl KlippoApp {
     // ------------------------------------------------------------------
 
     fn build_request(&self, item: &DownloadItem, fresh: bool) -> DownloadRequest {
-        let request = self.request_options_for(&item.url, Some(item));
+        let mut request = self.request_options_for(&item.url, Some(item));
+        request.private_session.clone_from(&item.private_session);
         let ftp = crate::core::ftp::FtpOptions { login: request.basic_auth.clone(), ..self.settings.ftp_options() };
         DownloadRequest {
             id: item.id,

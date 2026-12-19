@@ -429,6 +429,10 @@ impl YoutubeGrabber {
             audio: tracks.iter().find(|t| t.format == self.spec.audio).map(|t| t.state.clone()).unwrap_or_default(),
         };
         if let Ok(json) = serde_json::to_string(&state) {
+            if let Some(session) = &self.request.private_session {
+                let _ = session.save(Some(json));
+                return;
+            }
             let tmp = self.state_path().with_extension("tmp");
             if fs::write(&tmp, json).is_ok() {
                 let _ = fs::rename(&tmp, self.state_path());
@@ -645,8 +649,10 @@ impl YoutubeGrabber {
             return Err(super::hls::LIVE_STREAM.into());
         }
         let template = Template::parse(&self.spec.template_bytes()?)?;
-        super::video::resume::Revision::youtube(&self.spec).check(&self.parts_dir, super::video::resume::Source::Youtube)?;
-        let saved: SavedState = fs::read_to_string(self.state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let session = self.request.private_session.as_ref();
+        super::video::resume::Revision::youtube(&self.spec).check(&self.parts_dir, super::video::resume::Source::Youtube, session)?;
+        let record = session.map_or_else(|| fs::read_to_string(self.state_path()).ok(), |s| s.read());
+        let saved: SavedState = record.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
         let video_path = self.parts_dir.join("video.mp4");
         let audio_path = self.parts_dir.join("audio.m4a");

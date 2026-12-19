@@ -58,11 +58,22 @@ impl Revision {
         revision
     }
 
-    pub fn check(self, dir: &Path, source: Source) -> io::Result<()> {
+    pub fn check(self, dir: &Path, source: Source, session: Option<&crate::core::resume::PrivateSession>) -> io::Result<()> {
         fs::create_dir_all(dir)?;
         let expected = format!("1:{:x}", self.0.finalize());
         let marker = dir.join(STAMP);
         let (existing, _) = inspect_dir(dir, source)?;
+        if let Some(session) = session {
+            let mut known = session.revision.lock().map_err(|_| io::Error::other("Private session unavailable"))?;
+            if marker.exists() || (existing && known.as_ref() != Some(&expected)) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, CHANGED));
+            }
+            if !existing {
+                session.save(None)?;
+            }
+            *known = Some(expected);
+            return Ok(());
+        }
         if existing && fs::read_to_string(&marker).ok().as_deref() != Some(expected.as_str()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, CHANGED));
         }
@@ -152,6 +163,20 @@ mod tests {
     use crate::core::youtube::{YoutubeFormat, YoutubeSpec};
 
     #[test]
+    fn private_parts_only_resume_in_the_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::core::resume::PrivateSession::default();
+        let check = |s| Revision::default().check(dir.path(), Source::Hls, s);
+        check(Some(&session)).unwrap();
+        assert!(!dir.path().join(STAMP).exists());
+        fs::write(dir.path().join("v_00000.part"), "part").unwrap();
+        check(Some(&session)).unwrap();
+        assert!(check(None).is_err());
+        let unrelated = crate::core::resume::PrivateSession::default();
+        assert!(check(Some(&unrelated)).is_err());
+    }
+
+    #[test]
     fn renewed_links_can_resume_but_different_segments_and_ranges_cannot() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
@@ -162,7 +187,7 @@ mod tests {
                     HlsSegment { url: format!("https://example.com/{name}.ts?token={token}"), byte_range: Some((offset, 23)), key: None };
                 revision.segment("v", i, &part, None);
             }
-            revision.check(folder, Source::Hls)
+            revision.check(folder, Source::Hls, None)
         };
         check("secret", "second", 0).unwrap();
         let path = folder.join("v_00000.part");
@@ -188,7 +213,7 @@ mod tests {
             audio: YoutubeFormat { itag: 140, lmt: 9, size: Some(1234), mime: "audio/mp4".into(), ..Default::default() },
             ..Default::default()
         };
-        let check = |s: &YoutubeSpec| Revision::youtube(s).check(dir.path(), Source::Youtube);
+        let check = |s: &YoutubeSpec| Revision::youtube(s).check(dir.path(), Source::Youtube, None);
         check(&spec).unwrap();
         fs::write(dir.path().join("audio.m4a"), "audio").unwrap();
         spec.sabr_url = "https://example.com/new".into();

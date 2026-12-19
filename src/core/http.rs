@@ -37,6 +37,8 @@ pub struct PostBody {
 /// Everything needed to build a request: client options plus per-download headers.
 #[derive(Debug, Clone)]
 pub struct RequestOptions {
+    /// In-memory progress for a private transfer. Never sent in an HTTP request.
+    pub private_session: Option<super::resume::PrivateSession>,
     pub user_agent: String,
     pub headers: HeaderMap,
     pub basic_auth: Option<(String, String)>,
@@ -50,6 +52,7 @@ pub struct RequestOptions {
 impl Default for RequestOptions {
     fn default() -> Self {
         Self {
+            private_session: None,
             user_agent: DEFAULT_USER_AGENT.to_string(),
             headers: HeaderMap::new(),
             basic_auth: None,

@@ -431,7 +431,7 @@ impl HLSGrabber {
             let key = part.key.as_ref().and_then(|k| keys.get(&k.uri));
             revision.segment(stream.prefix(), *index, part, key);
         }
-        revision.check(&self.temp_dir, Source::Hls)?;
+        revision.check(&self.temp_dir, Source::Hls, self.request.private_session.as_ref())?;
         let semaphore = Arc::new(Semaphore::new(self.connections));
         let mut tasks: JoinSet<Result<(), String>> = JoinSet::new();
 

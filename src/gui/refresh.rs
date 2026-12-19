@@ -191,7 +191,7 @@ fn file_verdict(item: &DownloadItem, address: &NewAddress, probe: &ProbeInfo) ->
     if verdict != RefreshVerdict::Continue || item.downloaded_bytes == 0 {
         return verdict;
     }
-    let state = ResumeManager::new(&item.save_path).load_state();
+    let state = ResumeManager::new(&item.save_path).with_session(item.private_session.clone()).load_state();
     let same = video::identity(&item.url).is_some_and(|id| video::identity(&address.url).as_deref() == Some(&id));
     let Some(state) = state else {
         return RefreshVerdict::AskFirst("The partial file has no valid resume information.".into());
