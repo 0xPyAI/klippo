@@ -33,6 +33,9 @@ backup you make secure because it may contain cookies or passwords.
 
 ### Find a video or playlist
 
+For YouTube playlists, install **yt-dlp** and check its location in
+**Settings > Downloads > Video streams**. [See how Klippo finds yt-dlp](#how-klippo-finds-yt-dlp).
+
 1. Choose **Find videos** and paste an HTTP or HTTPS link. You can also
    press **Ctrl+V** in the main window, drop a link, or use **Add link >
    Continue**. Pasting multiple file links, one per line, opens the batch
@@ -80,15 +83,36 @@ full source. The finished size counts only the clips you kept.
   skips DRM-protected media.
 - Optional **yt-dlp** can inspect additional video pages and playlists.
   **FFmpeg** provides local thumbnails, previews and conversion. Klippo
-  looks for these programs on `PATH`. You can also select their installed
-  locations in **Settings > Downloads > Video streams**. An available
-  FFprobe helps estimate conversion progress.
+  finds FFmpeg on `PATH` or at the location you choose in **Settings >
+  Downloads > Video streams**. FFprobe helps estimate conversion progress.
 - Choose **Preview video** for up to six seconds of muted playback. Preview
   can work during a transfer once the first frames are readable. Some
   formats need the complete file.
 - Choose **Convert media** on a finished video or audio file. Select MP4,
   WebM, MP3, M4A or WAV and a destination. Klippo keeps the original,
   refuses to replace an existing output and lets you cancel the conversion.
+
+### How Klippo finds yt-dlp
+
+**In the 1.9.3 installer**, Klippo checks `PATH` when the yt-dlp field is
+empty. If Windows cannot find it there, choose **Browse…** and select
+`yt-dlp.exe` in **Settings > Downloads > Video streams**.
+
+**In the updated source**, leave the field empty or choose **Auto** to
+show the detected path. Klippo checks `PATH` first, then looks for
+`yt-dlp.exe` in these Windows folders in order.
+
+1. `%LOCALAPPDATA%\Programs\yt-dlp`
+2. `%LOCALAPPDATA%\Microsoft\WinGet\Links`
+3. `%ProgramFiles%\yt-dlp`
+4. `%USERPROFILE%\.local\bin`
+5. `%USERPROFILE%\scoop\shims`
+6. `%ProgramData%\chocolatey\bin`
+
+Klippo checks again when you inspect a link. It leaves Windows `PATH`
+unchanged and does not install software. A path you enter or choose with
+**Browse…** takes priority. If that copy moves, select it again or choose
+**Auto** to clear the manual setting.
 
 ### Save individual chapters
 
