@@ -77,6 +77,24 @@ pub struct Inspector {
     automatic: bool,
 }
 
+/// Interactive link drops and clipboard events can be pages, just like pasted
+/// links. Keep explicit file requests and authenticated captures intact.
+pub(crate) fn inspect_incoming(msg: &IpcMessage) -> bool {
+    !msg.from_browser
+        && !msg.silent
+        && !msg.queue_only
+        && msg.filename.is_none()
+        && msg.dir.is_none()
+        && msg.cookies.is_none()
+        && msg.referer.is_none()
+        && msg.post_data.is_none()
+        && msg.youtube.is_none()
+        && msg.audio_url.is_none()
+        && msg.master_url.is_none()
+        && msg.media.is_empty()
+        && discover::page_or_manifest(&msg.url)
+}
+
 pub fn should_inspect(app: &KlippoApp) -> bool {
     let add = &app.add;
     if add.auth_enabled
@@ -598,6 +616,18 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_pages_and_clipboard_playlists_keep_file_and_browser_requests_intact() {
+        let page = IpcMessage { url: "https://site.example/watch?id=2".into(), ..Default::default() };
+        assert!(inspect_incoming(&page));
+        assert!(inspect_incoming(&IpcMessage { from_clipboard: true, url: "https://cdn.example/master.m3u8".into(), ..page.clone() }));
+        assert!(!inspect_incoming(&IpcMessage { from_browser: true, ..page.clone() }));
+        assert!(!inspect_incoming(&IpcMessage { silent: true, ..page.clone() }));
+        assert!(!inspect_incoming(&IpcMessage { dir: Some("Video".into()), ..page.clone() }));
+        assert!(!inspect_incoming(&IpcMessage { cookies: Some("test=x".into()), ..page.clone() }));
+        assert!(!inspect_incoming(&IpcMessage { url: "https://site.example/clip.zip".into(), ..page }));
+    }
 
     #[test]
     fn selected_format_preserves_video_audio_title_and_privacy_without_credentials() {

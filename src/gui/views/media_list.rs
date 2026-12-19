@@ -188,7 +188,16 @@ pub(super) fn source(item: &DownloadItem) -> String {
     let site = item.referer.as_deref().and_then(server_of).or_else(|| server_of(&item.url));
     let kind = match item.kind {
         DownloadKind::Youtube => Some("YouTube"),
-        DownloadKind::Hls => Some("HLS"),
+        DownloadKind::Hls => {
+            let path = item.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            Some(if path.ends_with(".mpd") || item.url.contains("#height=") {
+                "DASH"
+            } else if path.ends_with(".m3u8") || path.ends_with(".m3u") || item.master_url.is_some() {
+                "HLS"
+            } else {
+                "Stream"
+            })
+        }
         DownloadKind::Torrent => Some("BitTorrent"),
         DownloadKind::Ftp => Some("FTP"),
         DownloadKind::Http => None,

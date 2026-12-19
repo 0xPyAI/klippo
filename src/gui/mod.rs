@@ -496,8 +496,28 @@ impl KlippoApp {
         if ctrl_b {
             self.batch.open = true;
         }
-        let modal_open = self.add.open || self.delete_confirm.is_some() || self.show_options_dialog;
+        let modal_open = self.add.open || self.delete_confirm.is_some() || self.show_options_dialog
+            || self.refresh.is_some() || self.batch.open || self.preview.is_some() || self.converter.is_some();
         if modal_open {
+            return;
+        }
+        if let Some(links) = ctx.input(|i| i.events.iter().find_map(|event| match event {
+            egui::Event::Paste(text) => pasted_links(text),
+            _ => None,
+        })) {
+            // A deliberate paste always offers a review, even if browser
+            // captures normally start immediately.
+            if let [url] = links.as_slice() {
+                self.clipboard_watcher.ignore_text(url);
+                self.open_inspected_video(&IpcMessage { url: url.clone(), ..Default::default() });
+                if video::inspector::should_inspect(self) {
+                    self.add.step = state::AddStep::Inspect;
+                }
+            } else {
+                self.batch = state::BatchDialog {
+                    open: true, mode: state::BatchMode::List, urls_text: links.join("\n"), to_front: true, ..Default::default()
+                };
+            }
             return;
         }
         if del {
@@ -523,6 +543,31 @@ impl KlippoApp {
             }
         }
     }
+}
+
+/// Ignore ordinary clipboard prose and credentials. Never submit only a
+/// subset of a mixed paste without the user noticing.
+fn pasted_links(text: &str) -> Option<Vec<String>> {
+    let mut links = Vec::new();
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if links.len() >= crate::core::video::discover::MAX_ENTRIES || line.len() > 8192 || line.contains(char::is_whitespace) {
+            return None;
+        }
+        crate::core::video::web_url(line)?;
+        links.push(line.to_string());
+    }
+    (!links.is_empty()).then_some(links)
+}
+
+#[cfg(test)]
+#[test]
+fn paste_requires_a_list_of_http_links_only() {
+    assert_eq!(pasted_links(" https://site.example/watch?x=a%20b \n").unwrap(), ["https://site.example/watch?x=a%20b"]);
+    assert_eq!(pasted_links("http://example.org/1.mp4\r\n\nhttps://example.org/2.mp4").unwrap().len(), 2);
+    assert!(pasted_links("https://site.example/a\nsome other text").is_none());
+    assert!(pasted_links("https://user:pass@site.example/a").is_none());
+    assert!(pasted_links("https://site.example/a\nftp://example.org").is_none());
+    assert!(pasted_links(&"https://site.example/a\n".repeat(201)).is_none());
 }
 
 /// The number of the icon in the program file (`build.rs` puts it there).

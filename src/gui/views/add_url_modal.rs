@@ -22,6 +22,11 @@ pub fn render_add_url_modal(app: &mut KlippoApp, ctx: &Context) {
     }
     match app.add.step {
         AddStep::Address => address_step(app, ctx),
+        AddStep::Inspect => {
+            app.add.step = AddStep::Info;
+            crate::gui::video::inspector::open(app, ctx, true);
+            crate::gui::video::inspector::show(app, ctx);
+        }
         AddStep::Info => info_step(app, ctx),
     }
 }
@@ -458,18 +463,27 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
         };
         note(ui, what);
     }
-    if app.add.referer.is_some() || app.add.cookies.is_some() {
+    if app.add.from_browser && (app.add.referer.is_some() || app.add.cookies.is_some()) {
         note(ui, "Sent by the browser (cookies and referrer are used)");
     }
     // "Duplicate download link".
-    if let Some(name) = app.add_dialog_duplicate().map(|d| d.filename.clone()) {
+    if let Some((id, name, exact)) = app.add_dialog_duplicate().map(|d| (d.id, d.filename.clone(), d.url == app.add.url.trim())) {
+        app.add.dup_action = app.add.duplicate_choice(id, exact);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(format!("This file already exists in your download list (\"{}\"). Choose what to do:", name));
-            for action in [DuplicateAction::Numbered, DuplicateAction::Overwrite, DuplicateAction::ResumeExisting] {
-                ui.radio_value(&mut app.add.dup_action, action, action.label());
+            if exact {
+                ui.label(format!("Your download list already includes “{name}”."));
+            } else {
+                ui.label(format!("This video may match “{name}” at a different address."));
             }
-            ui.checkbox(&mut app.add.dup_remember, "Remember my selection and don't show this again");
+            for action in [DuplicateAction::Numbered, DuplicateAction::Overwrite, DuplicateAction::ResumeExisting] {
+                if ui.radio_value(&mut app.add.dup_action, action, action.label()).clicked() {
+                    app.add.overwrite_confirmed = (action == DuplicateAction::Overwrite).then_some(id);
+                }
+            }
+            if !app.add.private {
+                ui.checkbox(&mut app.add.dup_remember, "Remember this choice for identical links");
+            }
         });
     }
 }

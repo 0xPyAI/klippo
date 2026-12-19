@@ -1475,11 +1475,12 @@ pub enum ProbeState {
     Failed { url: String, error: String },
 }
 
-/// A download is added in two steps: the address first, then its file info.
+/// A media address can open the video picker before file info.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AddStep {
     #[default]
     Address,
+    Inspect,
     Info,
 }
 
@@ -1519,6 +1520,7 @@ pub struct AddDialog {
     pub url_changed_at: Option<Instant>,
     /// What to do if the address is already in the list.
     pub dup_action: DuplicateAction,
+    pub overwrite_confirmed: Option<u64>,
     pub dup_remember: bool,
     /// The address field already got keyboard focus.
     pub focused: bool,
@@ -1548,6 +1550,17 @@ pub struct AddDialog {
     pub torrent: crate::gui::torrents::TorrentProbe,
     /// The chosen files of the torrent (one flag for each file in its list).
     pub torrent_choice: Vec<bool>,
+}
+
+impl AddDialog {
+    /// A remembered overwrite preference applies to the exact address only.
+    pub fn duplicate_choice(&self, existing: u64, exact: bool) -> DuplicateAction {
+        if !exact && self.dup_action == DuplicateAction::Overwrite && self.overwrite_confirmed != Some(existing) {
+            DuplicateAction::Numbered
+        } else {
+            self.dup_action
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2265,7 +2278,11 @@ impl KlippoApp {
 
     pub fn open_add_dialog_with(&mut self, msg: &IpcMessage) {
         self.prepare_add_dialog(msg);
-        self.start_add_early();
+        if matches!(self.add.kind, DownloadKind::Http | DownloadKind::Hls) && super::video::inspector::inspect_incoming(msg) {
+            self.add.step = AddStep::Inspect;
+        } else {
+            self.start_add_early();
+        }
     }
 
     pub(crate) fn open_inspected_video(&mut self, msg: &IpcMessage) {
@@ -2338,13 +2355,14 @@ impl KlippoApp {
         self.add.browser_proxy = msg.browser_proxy.clone();
         self.add.post_data = msg.post_data.clone();
         self.add.post_type = msg.post_type.clone();
-        // Links from the browser, the clipboard or the command line go straight to the file info.
+        // Resolved browser captures and explicit file requests go directly to file info.
         self.add.step = AddStep::Info;
         self.add.to_front = true;
         self.add.open = true;
     }
 
     pub fn on_add_url_changed(&mut self) {
+        self.add.overwrite_confirmed = None;
         self.add.media = Default::default();
         let url = self.add.url.trim().to_string();
         if !self.add.filename_edited {
@@ -2613,9 +2631,9 @@ impl KlippoApp {
             self.settings.category_dirs.insert(self.add.category, self.add.dir.clone());
             self.save_settings_only();
         }
-        if let Some(existing) = self.media_duplicate(&new.url, &new.media, new.private, None).map(|d| d.id) {
-            let action = self.add.dup_action;
-            if self.add.dup_remember {
+        if let Some((existing, exact)) = self.media_duplicate(&new.url, &new.media, new.private, None).map(|d| (d.id, d.url == new.url)) {
+            let action = self.add.duplicate_choice(existing, exact);
+            if self.add.dup_remember && !new.private {
                 self.settings.duplicate_action = action;
                 self.save_settings_only();
             }
@@ -3479,8 +3497,9 @@ impl KlippoApp {
 
     fn queue_add_request(&mut self, msg: IpcMessage) {
         // The same request twice (a double click in the browser) opens one dialog.
-        let open_same = self.add.open && self.add.url == msg.url.trim() && self.add.youtube == msg.youtube;
-        if open_same || self.pending_adds.iter().any(|m| m.url == msg.url && m.youtube == msg.youtube) {
+        let open_same = self.add.open && self.add.url == msg.url.trim() && self.add.youtube == msg.youtube
+            && self.add.private == msg.private && self.add.audio_url == msg.audio_url;
+        if open_same || self.pending_adds.iter().any(|m| m == &msg) {
             return;
         }
         if self.add.open {
@@ -4073,6 +4092,16 @@ mod tests {
         let saved = serde_json::to_string(&history(&list)).unwrap();
         assert!(saved.contains("y.zip"));
         assert!(!saved.contains("private-secret") && !saved.contains("x.zip"));
+    }
+
+    #[test]
+    fn a_smart_match_needs_a_new_overwrite_choice() {
+        let mut add = AddDialog { dup_action: DuplicateAction::Overwrite, ..Default::default() };
+        assert_eq!(add.duplicate_choice(5, true), DuplicateAction::Overwrite);
+        assert_eq!(add.duplicate_choice(5, false), DuplicateAction::Numbered);
+        add.overwrite_confirmed = Some(5);
+        assert_eq!(add.duplicate_choice(5, false), DuplicateAction::Overwrite);
+        assert_eq!(add.duplicate_choice(6, false), DuplicateAction::Numbered);
     }
 
     #[test]
