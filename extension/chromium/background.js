@@ -190,6 +190,35 @@ function baseName(path) {
 // Download capture
 // ---------------------------------------------------------------------------
 
+// TorUpload's file page is a form, and the download can be valid only for
+// the browser request that followed it. Never submit that form a second time.
+function torUploadUrl(address) {
+  if (!/^https?:\/\//i.test(address)) return null; // avoid parsing large data URLs
+  try {
+    const url = new URL(address);
+    if (/(^|\.)torupload\.com\.?$/i.test(url.hostname)) return url;
+  } catch {}
+  return null;
+}
+
+function torUploadSource(item) {
+  // A redirect can finish on a different file server. Keep the page address
+  // when known, without its query, fragment or temporary download path.
+  const site = torUploadUrl(item.referrer) || torUploadUrl(item.url) || torUploadUrl(item.finalUrl);
+  if (!site) return "";
+  return site.origin + (/^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname) ? site.pathname : "/");
+}
+
+function torUploadRequest(details) {
+  return [details.url, details.documentUrl, details.originUrl, details.initiator].some(torUploadUrl);
+}
+
+function isSavedPage(item) {
+  const mime = (item.mime || "").split(";", 1)[0].trim().toLowerCase();
+  return ["text/html", "application/xhtml+xml", "multipart/related", "message/rfc822"].includes(mime)
+    || /\.(?:[sx]?html?|mht(?:ml)?)$/i.test(item.filename || "");
+}
+
 // Forms that answer with a file (a POST): the form's body is kept for a while,
 // so Klippo can send the same POST again for the file.
 const FORM_KEEP_MS = 120000;
@@ -236,7 +265,7 @@ const PAGE_REQUESTS = { urls: ["http://*/*", "https://*/*"], types: ["main_frame
 const HOLD_REQUEST = api.downloads.onDeterminingFilename ? [] : ["blocking"];
 api.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (details.method !== "POST") return;
+    if (details.method !== "POST" || torUploadRequest(details)) return;
     const body = formBody(details.requestBody);
     if (!body) return;
     if (formBodies.size > 50) formBodies.delete(formBodies.keys().next().value); // a request that never sent its headers
@@ -259,43 +288,60 @@ api.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders", ...HOLD_REQUEST]
 );
 
-// Files that a page makes itself (blob: and data: addresses): only the browser
-// can save them. When the browser has saved one, Klippo takes the file over.
-/** Download id -> what Klippo needs to know about the file. */
+// Browser-only transfers can outlive a Manifest V3 worker. Store just the
+// download ID and capture decision in session memory, never paths or URLs.
 const adopting = new Map();
 
-async function adopt(id) {
-  const info = adopting.get(id);
-  adopting.delete(id);
+async function saveAdoptions() {
+  if (sessionStore) await sessionStore.set({ browserImports: Object.fromEntries(adopting) }).catch(() => {});
+}
+
+async function finishAdoption(id, state) {
+  await restored;
+  const intent = adopting.get(id);
+  if (!intent) return;
+  adopting.delete(id); // onChanged and the fast-completion check can race.
+  await saveAdoptions();
+  if (state !== "complete" || !(await isEnabled())) return;
   const [item] = await api.downloads.search({ id });
-  if (!info || !item || !item.filename) return;
-  let resp;
+  if (!item || item.state !== "complete" || !item.filename || item.exists === false) return;
+  if (intent.start && intent.start !== item.startTime) return;
+  // Some browsers omit the original referrer on the completed item.
+  const source = torUploadSource(item) || (intent.torUpload ? "https://torupload.com/" : "");
+  const address = item.finalUrl || item.url || "";
+  if (!source && !/^(blob|data):/i.test(address)) return;
+  const filename = baseName(item.filename);
+  const mime = item.mime || "";
+  if (source && isSavedPage(item)) return;
+  // A data URL contains the whole file. Keep only its media type.
+  const shown = /^data:/i.test(address) ? address.split(",", 1)[0].slice(0, 80) : address;
   try {
-    resp = await sendToHost({ action: "adopt", path: item.filename, filename: baseName(item.filename), ...info, mime: item.mime || info.mime });
-  } catch (e) {
-    return; // no Klippo: the file stays where the browser saved it
-  }
-  if (resp && resp.status === "ok") {
-    // Klippo moved the file; only the browser's list entry is left.
-    try {
-      await api.downloads.erase({ id });
-    } catch (e) {}
+    const resp = await sendToHost({
+      action: "adopt", path: item.filename, filename, mime, force: intent.force,
+      private: intent.private || !!item.incognito, url: source || shown, referer: source || item.referrer || "",
+    });
+    if (resp?.status === "ok") await api.downloads.erase({ id });
+  } catch {
+    // The browser still has its file if the native host is unavailable.
   }
 }
 
-api.downloads.onChanged.addListener((delta) => {
-  if (!adopting.has(delta.id) || !delta.state) return;
-  if (delta.state.current === "complete") adopt(delta.id);
-  else if (delta.state.current === "interrupted") adopting.delete(delta.id);
+api.downloads.onChanged.addListener(({ id, state }) => {
+  if (state?.current === "complete" || state?.current === "interrupted") {
+    return finishAdoption(id, state.current).catch(() => {}); // unavailable host: keep the browser copy
+  }
 });
+api.downloads.onErased.addListener((id) => finishAdoption(id, "erased").catch(() => {}));
 
 /** Offers a new browser download to Klippo; true when Klippo took it (the browser's is cancelled). */
 async function offer(item) {
   if (!(await isEnabled())) return false;
   const url = item.finalUrl || item.url;
-  if (item.state && item.state !== "in_progress") return false;
-  const pageMade = /^(blob|data):/i.test(url);
-  if (!pageMade && !/^(https?|ftp):/i.test(url)) return false; // file: addresses are on this computer already
+  if (!/^(https?|ftp|blob|data):/i.test(url)) return false; // local files stay local
+  const torUpload = !!torUploadSource(item);
+  if (torUpload && isSavedPage(item)) return false;
+  const browserSaves = /^(blob|data):/i.test(url) || torUpload;
+  if (item.state && item.state !== "in_progress" && !(browserSaves && item.state === "complete")) return false;
   await loadConfig(false);
   const keys = keyDecision(item, url);
   if (keys === "prevent") return false; // the user held the "prevent" key: the browser keeps it
@@ -304,14 +350,14 @@ async function offer(item) {
   const panel = hostConfig.panel;
   if (panel && panel.no_auto_capture && keys !== "force" && /^(video|audio)\//i.test(item.mime || "")) return false;
 
-  if (pageMade) {
-    // A data: address holds the whole file; Klippo needs only its type.
-    const shown = /^data:/i.test(url) ? url.slice(0, Math.min(80, (url.indexOf(",") + 1 || 80) - 1)) : url;
-    adopting.set(item.id, { private: !!item.incognito, url: shown, referer: item.referrer || "", force: keys === "force", mime: item.mime || "" });
-    // A small file can be complete already.
+  if (browserSaves) {
+    await restored;
+    adopting.set(item.id, { torUpload, private: !!item.incognito, force: keys === "force", start: item.startTime || "" });
+    await saveAdoptions();
+    // Firefox may finish before the listener has read the capture settings.
     const [now] = await api.downloads.search({ id: item.id });
-    if (now && now.state === "complete") adopt(item.id);
-    return false; // the browser saves it
+    if (now?.state === "complete" || now?.state === "interrupted") await finishAdoption(item.id, now.state);
+    return false; // keep the original browser transfer
   }
 
   // A form's POST, unless a redirect turned it into a plain address.
@@ -372,7 +418,7 @@ if (api.downloads.onDeterminingFilename) {
     return true;
   });
 } else {
-  api.downloads.onCreated.addListener((item) => offer(item));
+  api.downloads.onCreated.addListener((item) => offer(item).catch(() => false));
 }
 
 // ---------------------------------------------------------------------------
@@ -400,8 +446,9 @@ const sessionStore = api.storage.session;
 let menuSignature = null;
 const restored = sessionStore
   ? sessionStore
-      .get([...Object.keys(savedLists), "menuSig"])
+      .get([...Object.keys(savedLists), "menuSig", "browserImports"])
       .then((saved) => {
+        for (const [id, intent] of Object.entries(saved.browserImports || {})) adopting.set(Number(id), intent);
         if (typeof saved.menuSig === "string") menuSignature = saved.menuSig;
         for (const [name, list] of Object.entries(savedLists)) {
           for (const [tabId, value] of Object.entries(saved[name] || {})) {
@@ -1345,6 +1392,7 @@ async function maybeCaptureAttachment(details) {
   const header = (name) => headers.find((h) => h.name.toLowerCase() === name);
   const cd = header("content-disposition");
   if (!cd || !/attachment/i.test(cd.value || "")) return; // only an explicit "save me" response
+  if (torUploadRequest(details)) return; // avoid competing with the browser's one-time transfer
   const ct = header("content-type");
   const mime = ct ? (ct.value || "").split(";")[0].trim().toLowerCase() : "";
   // Web apps (Google's search suggestions, many JSON APIs) answer an XHR with
@@ -2117,6 +2165,12 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
   }
   const url = info.linkUrl || info.srcUrl;
   if (!url || !/^(https?:|magnet:\?)/i.test(url)) return;
+  const site = torUploadUrl(url);
+  if (site && /^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname)) {
+    // The user must complete the host's own download steps in this window.
+    await api.tabs.create({ url, windowId: tab?.windowId });
+    return;
+  }
   try {
     await sendToHost({
       action: "download",
