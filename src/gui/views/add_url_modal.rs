@@ -144,8 +144,13 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
             ui.spacing_mut().item_spacing.y = 8.;
             let look = theme::current(ui.ctx());
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
-                icons::file_tile(ui.painter(), rect, app.add.category, &look);
+                if let Some(texture) = app.covers.inspect(app, ui.ctx(), &app.add.media, app.add.private) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(78., 44.), Sense::hover());
+                    crate::gui::video::covers::paint(ui, rect, &texture);
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+                    icons::file_tile(ui.painter(), rect, app.add.category, &look);
+                }
                 ui.add_space(4.);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.;
@@ -165,7 +170,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                     let size = size.or_else(|| app.add.media.estimate.map(|n| format!("~{}", format_bytes(n))))
                         .unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
-                        DownloadKind::Hls => "HLS stream".to_string(),
+                        DownloadKind::Hls => "Media stream".to_string(),
                         DownloadKind::Torrent => "BitTorrent".to_string(),
                         DownloadKind::Youtube => "YouTube".to_string(),
                         _ => app.add.category.name(),

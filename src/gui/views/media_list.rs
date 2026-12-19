@@ -101,9 +101,16 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
     let cell = |x, end| Rect::from_min_max(row.left_top() + vec2(x, 0.), row.left_bottom() + vec2(end - 14., 0.));
     let mut name = cell(columns.name, columns.size.unwrap_or(columns.status));
     if columns.tiles {
-        let icon = Rect::from_center_size(name.left_center() + vec2(19., 0.), Vec2::splat(38.));
-        icons::file_tile(p, icon, item.category, look);
-        name.min.x += 50.;
+        if let Some(texture) = app.covers.item(app, ui.ctx(), item) {
+            let width = (name.width() - 88.).clamp(38., 66.);
+            let rect = Rect::from_center_size(name.left_center() + vec2(width / 2., 0.), vec2(width, width * 9. / 16.));
+            crate::gui::video::covers::paint(ui, rect, &texture);
+            name.min.x += width + 12.;
+        } else {
+            let icon = Rect::from_center_size(name.left_center() + vec2(19., 0.), Vec2::splat(38.));
+            icons::file_tile(p, icon, item.category, look);
+            name.min.x += 50.;
+        }
     }
     let mut metadata = source(item);
     if let Some(x) = columns.size {

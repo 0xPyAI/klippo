@@ -27,8 +27,13 @@ pub fn render_complete_modal(app: &mut KlippoApp, ctx: &Context) {
             ui.set_width(462.0);
             ui.set_max_width(462.0);
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                icons::file_tile(ui.painter(), rect, item.category, &crate::gui::theme::current(ui.ctx()));
+                if let Some(texture) = app.covers.item(app, ui.ctx(), &item) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(78., 44.), Sense::hover());
+                    crate::gui::video::covers::paint(ui, rect, &texture);
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    icons::file_tile(ui.painter(), rect, item.category, &crate::gui::theme::current(ui.ctx()));
+                }
                 ui.vertical(|ui| {
                     ui.add(egui::Label::new(RichText::new(&item.filename).font(crate::gui::theme::semibold(16.))).truncate()).on_hover_text(&item.filename);
                     let bytes = std::fs::metadata(&item.save_path).map(|m| m.len()).ok().or(item.total_size);

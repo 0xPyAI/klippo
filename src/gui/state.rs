@@ -1808,6 +1808,7 @@ pub struct KlippoApp {
     // Dialogs
     pub add: AddDialog,
     pub inspector: Option<super::video::inspector::Inspector>,
+    pub covers: super::video::covers::Covers,
     pub pending_adds: VecDeque<IpcMessage>,
     pub grabber: GrabberDialog,
     pub site_grabber: crate::gui::views::site_grabber_modal::SiteGrabberDialog,
@@ -1973,6 +1974,7 @@ impl KlippoApp {
 
             add: AddDialog::default(),
             inspector: None,
+            covers: Default::default(),
             pending_adds: VecDeque::new(),
             grabber: GrabberDialog::default(),
             site_grabber: Default::default(),
@@ -2944,6 +2946,7 @@ impl KlippoApp {
             return;
         }
         self.file_hashes.remove(&id);
+        self.covers.remove(id);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let Some(item) = self.item_mut(id) else { return };
         item.status = DownloadStatus::Connecting;
@@ -3120,6 +3123,7 @@ impl KlippoApp {
             self.queue_skip.remove(&id);
             self.file_hashes.remove(&id);
             self.verifications.remove(&id);
+            self.covers.remove(id);
             self.hide_progress_window(id);
             if self.selected_id == Some(id) {
                 self.selected_id = None;
@@ -3692,6 +3696,9 @@ impl KlippoApp {
 
     /// Stops all downloads (saving resume data) before the process exits.
     pub fn shutdown_background(&mut self) {
+        self.covers.clear();
+        self.inspector = None;
+        self.refresh = None;
         self.bridge.shutdown(Duration::from_secs(4));
         for item in self.downloads.iter_mut().filter(|d| d.status.is_active()) {
             item.status = if item.status == DownloadStatus::Verifying { DownloadStatus::Blocked } else { DownloadStatus::Paused };

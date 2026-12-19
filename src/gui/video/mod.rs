@@ -8,6 +8,7 @@ use crate::gui::state::{format_bytes, AppSettings, Category, DownloadItem, Downl
 use crate::gui::views::dialog_ui::{name_combo, note};
 use eframe::egui;
 
+pub mod covers;
 pub mod inspector;
 pub(crate) mod job;
 

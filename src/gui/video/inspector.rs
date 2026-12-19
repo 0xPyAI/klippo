@@ -299,6 +299,10 @@ fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool) {
     ui.horizontal(|ui| {
         ui.set_min_height(58.);
         ui.checkbox(&mut row.selected, "").on_hover_text(&v.info.title);
+        if let Some(texture) = app.covers.inspect(app, ui.ctx(), &v.info, private) {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(81., 46.), egui::Sense::hover());
+            super::covers::paint(ui, rect, &texture);
+        }
         let text_width = (ui.available_width() - 221.).max(110.);
         ui.allocate_ui_with_layout(egui::vec2(text_width, 48.), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(text_width);

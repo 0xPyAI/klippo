@@ -9,6 +9,7 @@ use crate::core::http::sanitize_filename;
 pub mod convert;
 pub mod discover;
 pub mod ffmpeg;
+pub mod poster;
 mod html;
 mod extractor;
 pub mod tools;
