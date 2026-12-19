@@ -198,6 +198,7 @@ static USER_CATEGORIES: std::sync::RwLock<Vec<UserCategory>> = std::sync::RwLock
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CategoryFilter {
     All,
+    VideoLibrary,
     Category(Category),
     Unfinished,
     Finished,
@@ -218,6 +219,7 @@ impl CategoryFilter {
         [Self::All, Self::Category(item.category), state, subcategory]
             .into_iter()
             .chain(item.queue.map(Self::Queue))
+            .chain(item.is_video().then_some(Self::VideoLibrary))
     }
 }
 

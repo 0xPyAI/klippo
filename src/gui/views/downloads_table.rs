@@ -23,6 +23,7 @@ fn matches_download(d: &DownloadItem, category: CategoryFilter, status: Option<D
             || d.media.channel.to_lowercase().contains(query)
             || d.media.title.to_lowercase().contains(query)
             || d.media.quality_text().to_lowercase().contains(query)
+            || d.media.page.to_lowercase().contains(query)
             || d.url.to_lowercase().contains(query)
             || d.referer.as_deref().is_some_and(|site| site.to_lowercase().contains(query)))
 }
@@ -225,7 +226,9 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
     let modifiers = ui.input(|i| i.modifiers);
     ui.style_mut().interaction.selectable_labels = false;
     let mut events = ListEvents::default();
-    if app.settings.detailed_view {
+    if app.selected_category == CategoryFilter::VideoLibrary {
+        super::video_library::render(app, ui, &items, scroll, &mut events);
+    } else if app.settings.detailed_view {
         detail_table(app, ui, &items, scroll, &mut events);
     } else {
         media_list::render(app, ui, &items, scroll, &mut events);
@@ -532,6 +535,10 @@ mod tests {
     fn completed_files_move_between_sidebar_groups_and_stay_searchable() {
         let mut file = video();
         file.status = DownloadStatus::Completed;
+        assert!(matches_download(&file, CategoryFilter::VideoLibrary, None, "seaside"));
+        file.media.audio_only = true;
+        assert!(!matches_download(&file, CategoryFilter::VideoLibrary, None, ""));
+        file.media.audio_only = false;
         for query in ["seaside.mp4", "travel", "cdn.example", "films.example"] {
             assert!(matches_download(&file, CategoryFilter::FinishedIn(Category::Video), None, query));
         }

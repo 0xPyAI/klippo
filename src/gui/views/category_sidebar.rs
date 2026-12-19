@@ -167,6 +167,7 @@ impl Sidebar<'_> {
             _ => 5,
         });
         self.row(ui, Filter::All, Icon::Download, "All downloads", None);
+        self.row(ui, Filter::VideoLibrary, Icon::Stream, "Video library", None);
         for (key, label, filter, icon) in
             [("unfinished", "Unfinished", Filter::Unfinished, Icon::Clock), ("finished", "Completed", Filter::Finished, Icon::Check)]
         {

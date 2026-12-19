@@ -244,8 +244,11 @@ pub(super) fn empty(app: &mut KlippoApp, ui: &mut Ui) {
     let look = theme::current(ui.ctx());
     let filtered = !app.library_query.is_empty() || app.status_filter.is_some();
     let group = app.selected_category != CategoryFilter::All;
+    let library = app.selected_category == CategoryFilter::VideoLibrary;
     let (title, hint, action) = if filtered {
         ("No matching downloads", "Try a different search or status.", "Clear filters")
+    } else if library {
+        ("Your video library", "Find a video or playlist to start your collection.", "Find videos")
     } else if group {
         ("Nothing here yet", "Downloads in this group will appear here.", "View all downloads")
     } else {
@@ -277,6 +280,8 @@ pub(super) fn empty(app: &mut KlippoApp, ui: &mut Ui) {
         ui.add_space(if show_title { 12. } else { 2. });
         let icon = if filtered {
             Icon::Close
+        } else if library {
+            Icon::Stream
         } else if group {
             Icon::List
         } else {
@@ -286,6 +291,11 @@ pub(super) fn empty(app: &mut KlippoApp, ui: &mut Ui) {
             if filtered {
                 app.library_query.clear();
                 app.status_filter = None;
+            } else if library {
+                if !app.add.open {
+                    app.open_add_url_dialog();
+                    crate::gui::video::inspector::open(app, ui.ctx(), false);
+                }
             } else if group {
                 app.selected_category = CategoryFilter::All;
             } else {

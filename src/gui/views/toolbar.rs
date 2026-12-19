@@ -8,6 +8,7 @@ use eframe::egui::{self, pos2, vec2, Align, FontId, Layout, PopupCloseBehavior, 
 fn title(app: &KlippoApp) -> String {
     match app.selected_category {
         CategoryFilter::All => "All downloads".into(),
+        CategoryFilter::VideoLibrary => "Video library".into(),
         CategoryFilter::Category(c) => c.name(),
         CategoryFilter::Finished => "Completed".into(),
         CategoryFilter::Unfinished => "Unfinished".into(),
@@ -52,11 +53,22 @@ pub fn render_toolbar(app: &mut KlippoApp, ui: &mut Ui) {
                 add_commands(app, ui, true, width);
             }
             if app.show_toolbar && (!short || width >= 350.) {
-                let (icon, tooltip) =
-                    if app.settings.detailed_view { (Icon::List, "Show media list") } else { (Icon::Columns, "Show detailed table") };
+                let library = app.selected_category == CategoryFilter::VideoLibrary;
+                let (icon, tooltip) = if library {
+                    (Icon::List, "Return to all downloads")
+                } else if app.settings.detailed_view {
+                    (Icon::List, "Show media list")
+                } else {
+                    (Icon::Columns, "Show detailed table")
+                };
                 if icon_button(ui, icon, tooltip, look.text_secondary, 34.).clicked() {
-                    app.settings.detailed_view = !app.settings.detailed_view;
-                    app.save_settings_only();
+                    if library {
+                        app.selected_category = CategoryFilter::All;
+                        app.clear_selection();
+                    } else {
+                        app.settings.detailed_view = !app.settings.detailed_view;
+                        app.save_settings_only();
+                    }
                 }
             }
             if app.show_toolbar || app.status_filter.is_some() {

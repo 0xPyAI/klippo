@@ -224,6 +224,18 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
 
         ui.menu_button("View", |ui| {
             crate::gui::theme::menu_style(ui);
+            let library = app.selected_category == crate::gui::state::CategoryFilter::VideoLibrary;
+            if ui.button(if library { "All downloads" } else { "Video library" }).clicked() {
+                app.selected_category = if library {
+                    crate::gui::state::CategoryFilter::All
+                } else {
+                    crate::gui::state::CategoryFilter::VideoLibrary
+                };
+                app.clear_selection();
+                app.library_query.clear();
+                app.status_filter = None;
+                ui.close_menu();
+            }
             let sidebar = if compact { &mut app.sidebar_overlay } else { &mut app.show_sidebar };
             if ui.checkbox(sidebar, "Categories").changed() {
                 ui.close_menu();
