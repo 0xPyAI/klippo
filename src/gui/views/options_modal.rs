@@ -1078,29 +1078,35 @@ fn panel_view(ui: &mut Ui, mini: &mut bool, text: &str, has_streams: bool) {
     }
 }
 
-/// Preview the browser panel using the same palette as the extension.
+/// Preview the compact video bar and the regular selected-links bar from content.js.
 fn panel_picture(ui: &mut Ui, text: Option<&str>, has_streams: bool) {
     use crate::gui::{icons, theme};
     use egui::{vec2, Rect, Vec2};
 
     let look = theme::current(ui.ctx());
-    let font = theme::semibold(13.);
+    let font = theme::semibold(if has_streams { 12. } else { 13. });
     let text_width = text.map(|t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), look.text_primary).size().x);
-    let width = text_width.map_or(34., |w| w + 82.) + if has_streams { 15. } else { 0. };
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 34.), egui::Sense::hover());
+    let (width, height, radius) = if has_streams {
+        (text_width.map_or(40., |w| w + 76.), 26., 7.)
+    } else {
+        (text_width.map_or(34., |w| w + 82.), 34., 10.)
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     let p = ui.painter();
     let stroke = egui::Stroke::new(1.0_f32, look.border_color);
-    p.rect(rect, 10., look.list_bg, stroke);
-    let logo = rect.left_center() + vec2(if text.is_some() { 19. } else { 17. }, 0.);
-    icons::logo(p, Rect::from_center_size(logo, Vec2::splat(21.)));
+    p.rect(rect, radius, look.list_bg, stroke);
+    let (logo_size, logo_x) = if has_streams { (16., 14.) } else { (21., 19.) };
+    let logo = rect.left_center() + vec2(if text.is_some() { logo_x } else { height / 2. }, 0.);
+    icons::logo(p, Rect::from_center_size(logo, Vec2::splat(logo_size)));
     if let Some(t) = text {
-        p.text(rect.left_center() + vec2(38., 0.), egui::Align2::LEFT_CENTER, t, font, look.text_primary);
-        p.vline(rect.right() - 30., rect.y_range(), stroke);
-        let close = Rect::from_center_size(rect.right_center() - vec2(15., 0.), Vec2::splat(13.));
+        let (text_x, close_width) = if has_streams { (27., 26.) } else { (38., 30.) };
+        p.text(rect.left_center() + vec2(text_x, 0.), egui::Align2::LEFT_CENTER, t, font, look.text_primary);
+        p.vline(rect.right() - close_width, rect.y_range(), stroke);
+        let close = Rect::from_center_size(rect.right_center() - vec2(close_width / 2., 0.), Vec2::splat(13.));
         icons::Icon::Close.paint(p, close, look.text_secondary);
     }
     if has_streams {
-        let arrow = rect.right_center() - vec2(if text.is_some() { 45. } else { 12. }, 0.);
+        let arrow = rect.right_center() - vec2(if text.is_some() { 39. } else { 10. }, 0.);
         icons::chevron(p, arrow, true, look.text_primary);
     }
 }

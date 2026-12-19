@@ -89,12 +89,15 @@ form's fields.
   in Private Windows" in Firefox). When Chromium asks where to save a file in
   a private window ("Save As"), a file that a page makes goes to Klippo after
   you answer that dialog.
-- **Videos:** when a page plays a video, a **Download this video** button
-  shows above the video's top-right corner, as soon as the first stream is
-  found. A video that waits for a click on play gets the button too. Move
-  the pointer over the video to show it again. With more than one stream
-  (for example 1080p, 720p and 360p of an HLS video), the button opens a
-  list. The **×** hides the button for that video.
+- The **Download this video** bar appears near the top-right corner as
+  soon as Klippo finds a stream, even before playback starts. Move the
+  pointer over the video to bring it back. Click the bar to send a single
+  stream to Klippo. When several qualities are available, click the bar to
+  open the list and press **Esc** to close it.
+- In 1.9.3 the bar is 26 pixels tall at normal zoom. **Full mode** shows
+  the label and a close button (**×**) to hide the bar for that video.
+  To save more space, open **Settings > General > Download panels > Web players**
+  in Klippo and choose **Mini mode**. Click the icon to use the same controls.
 - The **toolbar popup** shows whether the desktop app is connected. Use
   **Capture downloads** to turn browser capture on or off. Enable **Show
   media** to see the current tab's video and audio choices. This list is

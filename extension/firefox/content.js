@@ -73,6 +73,14 @@
     .err { color: var(--err); }
     .mini .main { padding: 6px; gap: 4px; }
     .mini .close { display: none; }
+    /* Keep the video controls compact without clipping multi-line status messages. */
+    .media-bar { font-size: 12px; line-height: 1.25; border-radius: 7px;
+                 box-shadow: 0 1px 3px #0919351c, 0 3px 12px #09193524; }
+    .media-bar .main { min-height: 24px; padding: 3px 8px 3px 5px; gap: 5px; }
+    .media-bar .main svg { width: 16px; height: 16px; }
+    .media-bar .arrow { margin-left: 1px; }
+    .media-bar .close { flex: none; width: 25px; padding: 0; justify-content: center; font-size: 16px; line-height: 1; }
+    .mini .media-bar .main { padding-inline: 4px; gap: 4px; }
     .menu {
       position: absolute; top: calc(100% + 6px); width: min(342px, 100vw - 16px); overflow: auto;
       padding: 5px; scrollbar-width: thin; overscroll-behavior: contain;
@@ -152,7 +160,7 @@
   }
   style(root);
   const wrap = el("div", "wrap");
-  const bar = el("div", "bar");
+  const bar = el("div", "bar media-bar");
   const main = el("button", "main");
   const label = el("span", "", "Download this video");
   label.setAttribute("aria-live", "polite");
