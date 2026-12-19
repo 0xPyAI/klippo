@@ -645,7 +645,7 @@ impl YoutubeGrabber {
             return Err(super::hls::LIVE_STREAM.into());
         }
         let template = Template::parse(&self.spec.template_bytes()?)?;
-        fs::create_dir_all(&self.parts_dir)?;
+        super::video::resume::Revision::youtube(&self.spec).check(&self.parts_dir, super::video::resume::Source::Youtube)?;
         let saved: SavedState = fs::read_to_string(self.state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
         let video_path = self.parts_dir.join("video.mp4");
@@ -725,7 +725,7 @@ impl YoutubeGrabber {
             let out = self.output_path.with_extension(ext);
             let _ = fs::remove_file(&out);
             fs::rename(&staged, &out).or_else(|_| fs::copy(&staged, &out).map(|_| ()))?;
-            let _ = fs::remove_dir_all(&self.parts_dir);
+            let _ = super::video::resume::clear(&self.parts_dir, super::video::resume::Source::Youtube);
             return Ok(out);
         } else if self.spec.video.is_some() {
             let (v, a, out) = (video_path, audio_path, self.output_path.clone());
@@ -740,7 +740,7 @@ impl YoutubeGrabber {
                 .map_err(|e| format!("Internal error: {}", e))?
                 .map_err(|e| format!("Cannot write the audio file: {}", e))?;
         }
-        let _ = fs::remove_dir_all(&self.parts_dir);
+        let _ = super::video::resume::clear(&self.parts_dir, super::video::resume::Source::Youtube);
         Ok(self.output_path.clone())
     }
 

@@ -10,6 +10,7 @@ pub mod discover;
 mod html;
 mod extractor;
 pub mod tools;
+pub(crate) mod resume;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

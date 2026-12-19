@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use super::dash;
+use super::video::resume::{self, Revision, Source};
 use super::engine::{wait_for_true, DownloadStopped};
 use super::http::{self, RequestOptions};
 use super::tracks::{self, StreamTracks, Track};
@@ -425,14 +426,23 @@ impl HLSGrabber {
         self.load_keys(&client, parts.iter().map(|(_, _, p)| p), &mut keys).await?;
         let keys = Arc::new(keys);
 
-        fs::create_dir_all(&self.temp_dir)?;
+        let mut revision = Revision::default();
+        for (stream, index, part) in &parts {
+            let key = part.key.as_ref().and_then(|k| keys.get(&k.uri));
+            revision.segment(stream.prefix(), *index, part, key);
+        }
+        revision.check(&self.temp_dir, Source::Hls)?;
         let semaphore = Arc::new(Semaphore::new(self.connections));
         let mut tasks: JoinSet<Result<(), String>> = JoinSet::new();
 
         for (stream, idx, part) in &parts {
             let part_path = self.part_path(*stream, *idx);
             if let Ok(meta) = fs::metadata(&part_path) {
-                // Parts are renamed into place only when complete.
+                // Parts are renamed into place only when complete. Never count
+                // an empty or truncated range as successfully downloaded.
+                if meta.len() == 0 || (part.key.is_none() && part.byte_range.is_some_and(|(_, n)| meta.len() != n)) {
+                    return Err(resume::CHANGED.into());
+                }
                 self.progress.bytes.fetch_add(meta.len(), Ordering::Relaxed);
                 self.progress.done_parts.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -628,7 +638,7 @@ impl HLSGrabber {
             }
         };
 
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        let _ = resume::clear(&self.temp_dir, Source::Hls);
         Ok((final_path, start))
     }
 
@@ -743,6 +753,9 @@ async fn fetch_part(
     if let Err(e) = result {
         progress.bytes.fetch_sub(received, Ordering::Relaxed);
         return Err(e);
+    }
+    if received == 0 {
+        return Err("Empty media segment".into());
     }
     if let Some((_, len)) = part.byte_range {
         if received != len {

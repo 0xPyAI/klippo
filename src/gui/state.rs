@@ -2160,7 +2160,7 @@ impl KlippoApp {
                         if let Some(item) = self.item(existing) {
                             for path in item.temp_paths().into_iter().filter(|p| *p != item.save_path) {
                                 if path.is_dir() {
-                                    let _ = fs::remove_dir_all(&path);
+                                    let _ = crate::core::video::resume::discard_directory(&path);
                                 } else {
                                     let _ = fs::remove_file(&path);
                                 }

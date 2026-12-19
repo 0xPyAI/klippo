@@ -318,7 +318,7 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
                     }
                     for path in delete_paths {
                         if path.is_dir() {
-                            let _ = std::fs::remove_dir_all(&path);
+                            let _ = crate::core::video::resume::discard_directory(&path);
                         } else if path.exists() {
                             let _ = std::fs::remove_file(&path);
                         }
@@ -463,9 +463,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             (Control::Http(control), Box::pin(run_http(req.id, engine, sink)))
         }
         DownloadKind::Hls => {
-            if req.fresh {
-                let _ = std::fs::remove_dir_all(HLSGrabber::temp_dir_for(&req.save_path));
-            }
+            let reset = req.fresh.then(|| HLSGrabber::temp_dir_for(&req.save_path));
             let mut grabber = HLSGrabber::new(&req.url, &req.save_path, req.connections);
             grabber.set_request_options(req.request.clone());
             grabber.set_audio_url(req.audio_url.clone());
@@ -477,6 +475,9 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             let progress = grabber.progress();
             let (id, notes_sink) = (req.id, sink.clone());
             let job = async move {
+                if let Some(dir) = reset {
+                    crate::core::video::resume::clear(&dir, crate::core::video::resume::Source::Hls)?;
+                }
                 let result = grabber.run().await;
                 for text in grabber.take_notes() {
                     notes_sink.send(GuiEvent::Note { id, text });
@@ -486,9 +487,7 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             (Control::Hls(control), Box::pin(run_stream(req.id, progress, job, sink)))
         }
         DownloadKind::Youtube => {
-            if req.fresh {
-                let _ = std::fs::remove_dir_all(YoutubeGrabber::parts_dir_for(&req.save_path));
-            }
+            let reset = req.fresh.then(|| YoutubeGrabber::parts_dir_for(&req.save_path));
             let spec = req.youtube.clone().unwrap_or_default();
             // The subtitles chosen in the dialog, else by the settings' languages.
             let captions = match (&req.subtitles, &req.subtitle_langs) {
@@ -502,6 +501,9 @@ fn build_job(req: DownloadRequest, global_limiter: TokenBucketLimiter, sink: Eve
             let progress = grabber.progress();
             let (id, notes_sink, request) = (req.id, sink.clone(), req.request.clone());
             let job = async move {
+                if let Some(dir) = reset {
+                    crate::core::video::resume::clear(&dir, crate::core::video::resume::Source::Youtube)?;
+                }
                 let path = grabber.run().await?;
                 for text in crate::core::tracks::save_subtitles(&request, &captions, &path, 0.0).await {
                     notes_sink.send(GuiEvent::Note { id, text });
