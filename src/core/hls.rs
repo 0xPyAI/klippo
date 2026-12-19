@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::Client;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
@@ -479,7 +479,8 @@ impl HLSGrabber {
                             progress.done_parts.fetch_add(1, Ordering::Relaxed);
                             return Ok(());
                         }
-                        Err(e) => last_err = e,
+                        Err(PartError::Stop(e)) => return Err(format!("Segment {label} failed: {e}")),
+                        Err(PartError::Retry(e)) => last_err = e,
                     }
                 }
                 Err(format!("Segment {} failed: {}", label, last_err))
@@ -708,6 +709,17 @@ fn free_path(wanted: &Path, original: &Path) -> PathBuf {
         .unwrap_or_else(|| wanted.to_path_buf())
 }
 
+enum PartError {
+    Stop(String),
+    Retry(String),
+}
+
+impl From<String> for PartError {
+    fn from(reason: String) -> Self {
+        Self::Retry(reason)
+    }
+}
+
 /// Downloads one part to `path` (through a temporary name), counting bytes as
 /// they arrive; encrypted parts are decrypted before they are stored.
 async fn fetch_part(
@@ -717,14 +729,27 @@ async fn fetch_part(
     path: &Path,
     progress: &HlsProgress,
     keys: &HashMap<String, [u8; 16]>,
-) -> Result<(), String> {
+) -> Result<(), PartError> {
     let mut req = request.get(client, &part.url);
-    if let Some((offset, len)) = part.byte_range {
-        req = req.header(RANGE, format!("bytes={}-{}", offset, offset + len.saturating_sub(1)));
-    }
+    let range = if let Some((start, len)) = part.byte_range {
+        let end = len.checked_sub(1).and_then(|n| start.checked_add(n)).ok_or_else(|| PartError::Stop("Invalid byte range".into()))?;
+        req = req.header(RANGE, format!("bytes={start}-{end}"));
+        Some((start, end))
+    } else {
+        None
+    };
     let resp = req.send().await.map_err(|e| http::describe_error(&e))?;
+    if matches!(resp.status().as_u16(), 401 | 403 | 410) {
+        return Err(PartError::Stop(format!("HTTP {}. Refresh the download address.", resp.status().as_u16())));
+    }
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+        return Err(PartError::Retry(format!("HTTP {}", resp.status().as_u16())));
+    }
+    if range.is_some() {
+        let actual = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range);
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT || actual.and_then(|(bytes, _)| bytes) != range {
+            return Err(PartError::Stop("Server returned a different media range".into()));
+        }
     }
     let tmp = path.with_extension("tmp");
     let mut file = io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
@@ -752,19 +777,19 @@ async fn fetch_part(
     .await;
     if let Err(e) = result {
         progress.bytes.fetch_sub(received, Ordering::Relaxed);
-        return Err(e);
+        return Err(e.into());
     }
     if received == 0 {
-        return Err("Empty media segment".into());
+        return Err(PartError::Retry("Empty media segment".into()));
     }
     if let Some((_, len)) = part.byte_range {
         if received != len {
             progress.bytes.fetch_sub(received, Ordering::Relaxed);
-            return Err(format!("expected {} bytes, got {}", len, received));
+            return Err(PartError::Retry(format!("expected {} bytes, got {}", len, received)));
         }
     }
     drop(file);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    fs::rename(&tmp, path).map_err(|e| PartError::Stop(e.to_string()))
 }
 
 pub(crate) enum Playlist {
@@ -805,10 +830,11 @@ pub(crate) fn attr_value(attrs: &str, key: &str) -> Option<String> {
 }
 
 fn parse_byte_range(spec: &str, next_offset: u64) -> Option<(u64, u64)> {
-    let (len, offset) = match spec.split_once('@') {
+    let (len, offset): (u64, u64) = match spec.split_once('@') {
         Some((l, o)) => (l.trim().parse().ok()?, o.trim().parse().ok()?),
         None => (spec.trim().parse().ok()?, next_offset),
     };
+    offset.checked_add(len.checked_sub(1)?)?;
     Some((offset, len))
 }
 
@@ -891,7 +917,7 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
             }
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             if let Some(uri) = attr_value(attrs, "URI") {
-                let byte_range = attr_value(attrs, "BYTERANGE").and_then(|r| parse_byte_range(&r, 0));
+                let byte_range = attr_value(attrs, "BYTERANGE").map(|r| parse_byte_range(&r, 0).ok_or("Invalid map range")).transpose()?;
                 media.init = Some(HlsSegment { url: base.join(&uri)?.to_string(), byte_range, key: key_for(&key, sequence) });
             }
         } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
@@ -902,12 +928,12 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
             variants.push((rank, base.join(line)?.to_string(), audio_group, subtitle_group));
         } else {
             let url = base.join(line)?.to_string();
-            let byte_range = pending_range.take().and_then(|r| parse_byte_range(&r, next_offset));
+            let byte_range = pending_range.take().map(|r| parse_byte_range(&r, next_offset).ok_or("Invalid segment range")).transpose()?;
             if let Some((offset, len)) = byte_range {
-                next_offset = offset + len;
+                next_offset = offset.checked_add(len).ok_or("Invalid segment range")?;
             }
             media.segments.push(HlsSegment { url, byte_range, key: key_for(&key, sequence) });
-            sequence += 1;
+            sequence = sequence.checked_add(1).ok_or("Invalid segment sequence")?;
         }
     }
 
@@ -973,6 +999,34 @@ mod tests {
         assert_eq!(tracks.subtitles.len(), 2);
         let Playlist::Master { tracks, .. } = parse_playlist_with(text, &base, &[], Some("https://cdn.example.com/show/high-ac3.m3u8")).unwrap() else { panic!() };
         assert_eq!((tracks.audio.len(), tracks.subtitles.len()), (1, 0), "the AC-3 variant has its own audio and no subtitles");
+    }
+
+    #[test]
+    fn invalid_ranges_do_not_turn_into_whole_segment_downloads() {
+        let base = Url::parse("https://example.org/playlist.m3u8").unwrap();
+        for spec in ["bad", "0@1", "5@18446744073709551614"] {
+            let text = format!("#EXTM3U\n#EXT-X-BYTERANGE:{spec}\ntrack.ts\n#EXT-X-ENDLIST");
+            assert!(parse_playlist(&text, &base).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_range_of_the_right_size_is_not_saved() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/clip", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/9\r\n\r\nabc").await.unwrap();
+        });
+        let part = HlsSegment { url, byte_range: Some((3, 3)), key: None };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v_00000.part");
+        let result = fetch_part(&Client::new(), &RequestOptions::default(), &part, &path, &HlsProgress::default(), &HashMap::new()).await;
+        assert!(matches!(result, Err(PartError::Stop(e)) if e.contains("different media range")));
+        assert!(!path.exists());
     }
 
     #[test]

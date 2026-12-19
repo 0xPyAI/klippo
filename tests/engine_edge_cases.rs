@@ -14,7 +14,7 @@ use klippo::core::engine::{DownloadEngine, EngineStatus};
 use klippo::core::rate_limiter::TokenBucketLimiter;
 use klippo::core::resume::ResumeManager;
 use klippo::core::segment::Segment;
-use klippo::core::{DownloadStopped, HLSGrabber};
+use klippo::core::{DownloadStopped, HLSGrabber, RequestOptions};
 
 fn payload(size: usize) -> Arc<Vec<u8>> {
     Arc::new((0..size).map(|i| (i * 7 % 251) as u8).collect())
@@ -44,6 +44,8 @@ struct Behavior {
     fail_headers: String,
     /// The total size that the Content-Range of the body answers gives (the probe gives the real size).
     body_total: Option<usize>,
+    /// Start offset of the most recent body request, for checking resume.
+    last_start: Option<Arc<AtomicUsize>>,
 }
 
 /// Serves `data`; returns the address and a counter of body (non-probe) requests.
@@ -91,6 +93,9 @@ async fn serve(data: Arc<Vec<u8>>, behavior: Behavior) -> (SocketAddr, Arc<Atomi
 
                 let mut truncate = false;
                 if !is_probe {
+                    if let Some(last) = &b.last_start {
+                        last.store(range.map_or(0, |(start, _)| start), Ordering::SeqCst);
+                    }
                     let nth = counter.fetch_add(1, Ordering::SeqCst);
                     if nth < b.fail_first {
                         let resp = format!("HTTP/1.1 503 Service Unavailable\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", b.fail_headers);
@@ -363,6 +368,45 @@ async fn pause_then_resume_keeps_progress() {
 }
 
 #[tokio::test]
+async fn private_pause_resumes_from_memory_without_writing_a_sidecar() {
+    let data = payload(2 * 1024 * 1024);
+    let offset = Arc::new(AtomicUsize::new(0));
+    let (addr, _) = serve(data.clone(), Behavior { last_start: Some(offset.clone()), ..ranged() }).await;
+    let url = format!("http://{addr}/private.bin?token=temporary");
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("private.bin");
+    let options = RequestOptions { private_session: Some(Default::default()), ..Default::default() };
+    let memory = ResumeManager::new(&target).with_session(options.private_session.clone());
+    let mut engine = DownloadEngine::new(&url, Some(dir.path()), None, 1, 512 * 1024);
+    engine.set_request_options(options.clone());
+    let control = engine.control();
+    let segments = engine.segments.clone();
+    let stopper = tokio::spawn(async move {
+        while !segments.read().await.iter().any(|s| s.downloaded_bytes() > 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        control.stop();
+    });
+    let stopped = engine.run().await.expect_err("download should pause");
+    assert!(stopped.is::<DownloadStopped>());
+    stopper.await.unwrap();
+    let partial = engine.downloaded_bytes().await as usize;
+    assert!(partial > 0 && partial < data.len());
+    drop(engine);
+    assert!(memory.exists());
+    assert!(!ResumeManager::state_path_for(&target).exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let mut resumed = DownloadEngine::new(&url, Some(dir.path()), None, 1, 0);
+    resumed.set_request_options(options);
+    resumed.run().await.expect("resume private transfer");
+    assert_eq!(offset.load(Ordering::SeqCst), partial);
+    assert_eq!(sha(&fs::read(&target).unwrap()), sha(&data));
+    assert!(!memory.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn fresh_start_ignores_saved_progress() {
     let data = payload(1024 * 1024);
     let (addr, _) = serve(data.clone(), ranged()).await;
@@ -483,6 +527,52 @@ async fn hls_grabber_end_to_end() {
     assert!(got[2000..].iter().all(|&b| b == b'C'));
     assert_eq!(progress.fraction(), 1.0);
     assert!(!HLSGrabber::temp_dir_for(&out).exists());
+}
+
+#[tokio::test]
+async fn renewed_hls_reuses_only_matching_parts_after_a_rejected_link() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let first = Arc::new(AtomicUsize::new(0));
+    let fetched = first.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or_default();
+            let (status, body) = match path.split_once("?token=") {
+                Some(("/index.m3u8", token)) => {
+                    let tail = if token == "changed" { "other" } else { "end" };
+                    ("200 OK", format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nstart.ts?token={token}\n\
+                        #EXTINF:4,\n{tail}.ts?token={token}\n#EXT-X-ENDLIST\n"))
+                }
+                Some(("/start.ts", _)) => {
+                    fetched.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", "first".into())
+                }
+                Some(("/end.ts", "fresh")) => ("200 OK", "second".into()),
+                _ => ("403 Forbidden", String::new()),
+            };
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("movie.ts");
+    let parts = HLSGrabber::temp_dir_for(&out);
+    let session = |token: &str| HLSGrabber::new(&format!("{origin}/index.m3u8?token={token}"), &out, 1);
+    let expired = session("old");
+    let error = tokio::time::timeout(Duration::from_secs(5), expired.run()).await.expect("do not retry expired links").unwrap_err();
+    assert!(error.to_string().contains("HTTP 403"));
+    assert_eq!(fs::read(parts.join("v_00000.part")).unwrap(), b"first");
+    assert!(session("changed").run().await.unwrap_err().to_string().contains("saved parts do not match"));
+    assert!(!out.exists());
+    session("fresh").run().await.expect("renewed stream");
+    assert_eq!(first.load(Ordering::SeqCst), 1, "the saved part should be reused");
+    assert_eq!(fs::read(out).unwrap(), b"firstsecond");
+    assert!(!parts.exists());
 }
 
 #[tokio::test]
