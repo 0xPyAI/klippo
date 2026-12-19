@@ -12,7 +12,7 @@ pub fn locate(configured: &str, name: &str) -> Option<PathBuf> {
     locate_with(configured, name, |key| std::env::var_os(key))
 }
 
-// Use the same search order in Settings and when starting an inspection.
+// Settings and media jobs must agree on which installation to use.
 fn locate_with(configured: &str, name: &str, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let configured = configured.trim().trim_matches('"');
     let valid =
@@ -25,22 +25,50 @@ fn locate_with(configured: &str, name: &str, env: impl Fn(&str) -> Option<OsStri
     let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = env("PATH").unwrap_or_default();
     let found = std::env::split_paths(&path).filter(|dir| dir.is_absolute()).map(|dir| dir.join(&executable)).find(valid);
-    if found.is_some() || !cfg!(windows) || name != "yt-dlp" {
+    if found.is_some() || !cfg!(windows) {
         return found;
     }
 
     // GUI processes can inherit an old PATH after a per-user installation.
-    [
-        ("LOCALAPPDATA", r"Programs\yt-dlp"),
-        ("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
-        ("ProgramFiles", "yt-dlp"),
-        ("USERPROFILE", r".local\bin"),
-        ("USERPROFILE", r"scoop\shims"),
-        ("ProgramData", r"chocolatey\bin"),
-    ]
-    .into_iter()
-    .filter_map(|(key, subdir)| env(key).map(|root| PathBuf::from(root).join(subdir).join(&executable)))
-    .find(valid)
+    let dirs: &[(&str, &str)] = match name {
+        "yt-dlp" => &[("LOCALAPPDATA", r"Programs\yt-dlp"), ("LOCALAPPDATA", r"Microsoft\WinGet\Links"), ("ProgramFiles", "yt-dlp")],
+        "ffmpeg" | "ffprobe" => &[
+            ("LOCALAPPDATA", r"Programs\FFmpeg\bin"),
+            ("LOCALAPPDATA", r"Programs\FFmpeg"),
+            ("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
+            ("ProgramFiles", r"FFmpeg\bin"),
+            ("ProgramFiles", "FFmpeg"),
+            ("ProgramFiles", r"WinGet\Links"),
+        ],
+        _ => return None,
+    };
+    let common = [("USERPROFILE", r".local\bin"), ("USERPROFILE", r"scoop\shims"), ("ProgramData", r"chocolatey\bin")];
+    let root = |key: &str| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let installed = dirs.iter().chain(&common).filter_map(|(key, dir)| Some(root(key)?.join(dir).join(&executable))).find(valid);
+    if installed.is_some() || name == "yt-dlp" {
+        return installed;
+    }
+    [("LOCALAPPDATA", r"Microsoft\WinGet\Packages"), ("ProgramFiles", r"WinGet\Packages")]
+        .into_iter()
+        .find_map(|(key, dir)| winget_ffmpeg(root(key)?.join(dir), &executable))
+}
+
+// WinGet can put a versioned bin directory directly on PATH without creating
+// links. Inspect only the FFmpeg package and prefer the newest installed build.
+fn winget_ffmpeg(packages: PathBuf, executable: &str) -> Option<PathBuf> {
+    let package = packages.join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe");
+    std::fs::read_dir(package)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let folder = entry.file_name();
+            let version = folder.to_str()?.strip_prefix("ffmpeg-")?.strip_suffix("-full_build")?;
+            let numbers = version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
+            let path = entry.path().join("bin").join(executable);
+            path.is_file().then_some((numbers, path))
+        })
+        .max()
+        .map(|(_, path)| path)
 }
 
 pub fn command(configured: &str, name: &str) -> Result<Command, String> {
@@ -113,5 +141,49 @@ mod tests {
         assert_eq!(locate_with("", "ffmpeg", env), None);
         let both = |key: &str| (key == "PATH").then(|| dir.path().as_os_str().to_owned()).or_else(|| env(key));
         assert_eq!(locate_with("", "yt-dlp", both), Some(on_path));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_respects_manual_and_path_choices_before_windows_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(r"Programs\FFmpeg\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let local = bin.join("ffmpeg.exe");
+        let probe = bin.join("ffprobe.exe");
+        let on_path = dir.path().join("ffmpeg.exe");
+        for file in [&local, &probe, &on_path] {
+            std::fs::write(file, []).unwrap();
+        }
+        let env = |key: &str| (key == "LOCALAPPDATA").then(|| dir.path().as_os_str().to_owned());
+        assert_eq!(locate_with("", "ffmpeg", env), Some(local.clone()));
+        assert_eq!(locate_with("", "ffprobe", env), Some(probe));
+        let both = |key: &str| (key == "PATH").then(|| dir.path().as_os_str().to_owned()).or_else(|| env(key));
+        assert_eq!(locate_with("", "ffmpeg", both), Some(on_path));
+        assert_eq!(locate_with(local.to_str().unwrap(), "ffmpeg", both), Some(local.clone()));
+        std::fs::remove_file(&local).unwrap();
+        assert_eq!(locate_with(local.to_str().unwrap(), "ffmpeg", both), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winget_finds_the_latest_complete_ffmpeg_binary_without_a_path_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = dir.path().join(r"Microsoft\WinGet\Packages");
+        let package = packages.join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        let env = |key: &str| (key == "LOCALAPPDATA").then(|| dir.path().as_os_str().to_owned());
+        for bin in [packages.join(r"Other\ffmpeg-99-full_build\bin"), package.join(r"ffmpeg-nightly-full_build\bin")] {
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("ffmpeg.exe"), []).unwrap();
+        }
+        assert_eq!(locate_with("", "ffmpeg", env), None);
+        std::fs::create_dir_all(package.join(r"ffmpeg-9.0-full_build\bin")).unwrap();
+        for version in ["8.9", "8.10.1"] {
+            let bin = package.join(format!("ffmpeg-{version}-full_build")).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("ffmpeg.exe"), []).unwrap();
+        }
+        assert_eq!(locate_with("", "ffmpeg", env), Some(package.join(r"ffmpeg-8.10.1-full_build\bin\ffmpeg.exe")));
+        assert_eq!(locate_with("", "ffprobe", env), None);
     }
 }

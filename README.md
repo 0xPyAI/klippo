@@ -34,7 +34,7 @@ backup you make secure because it may contain cookies or passwords.
 ### Find a video or playlist
 
 For YouTube playlists, install **yt-dlp** and check its location in
-**Settings > Downloads > Video streams**. [See how Klippo finds yt-dlp](#how-klippo-finds-yt-dlp).
+**Settings > Downloads > Video streams**. [See how Klippo finds yt-dlp](#how-klippo-finds-ffmpeg-and-yt-dlp).
 
 1. Choose **Find videos** and paste an HTTP or HTTPS link. You can also
    press **Ctrl+V** in the main window, drop a link, or use **Add link >
@@ -82,9 +82,9 @@ full source. The finished size counts only the clips you kept.
   Dynamic or signed-in pages may require the browser extension. Klippo
   skips DRM-protected media.
 - Optional **yt-dlp** can inspect additional video pages and playlists.
-  **FFmpeg** provides local thumbnails, previews and conversion. Klippo
-  finds FFmpeg on `PATH` or at the location you choose in **Settings >
-  Downloads > Video streams**. FFprobe helps estimate conversion progress.
+  **FFmpeg** provides local thumbnails, previews, chapter export and
+  conversion. Keep **FFprobe** beside FFmpeg so Klippo can read the
+  duration for conversion progress.
 - Choose **Preview video** for up to six seconds of muted playback. Preview
   can work during a transfer once the first frames are readable. Some
   formats need the complete file.
@@ -92,31 +92,38 @@ full source. The finished size counts only the clips you kept.
   WebM, MP3, M4A or WAV and a destination. Klippo keeps the original,
   refuses to replace an existing output and lets you cancel the conversion.
 
-### How Klippo finds yt-dlp
+### How Klippo finds FFmpeg and yt-dlp
 
-**In the 1.9.3 installer**, Klippo checks `PATH` when the yt-dlp field is
-empty. If Windows cannot find it there, choose **Browse…** and select
-`yt-dlp.exe` in **Settings > Downloads > Video streams**.
+Open **Settings > Downloads > Video streams**. In the **1.9.3 installer**,
+an empty field uses Windows `PATH`. Choose **Browse…** to select
+`ffmpeg.exe` or `yt-dlp.exe` if it is installed elsewhere.
 
-**In the updated source**, leave the field empty or choose **Auto** to
-show the detected path. Klippo checks `PATH` first, then looks for
-`yt-dlp.exe` in these Windows folders in order.
+**In the updated source**, each program has its own **Auto** button.
+Leave the field empty or choose **Auto** to clear that program's manual
+path and see which copy Klippo found. You can select and copy the path.
+If you have just installed a program, choose **Auto** to check again.
 
-1. `%LOCALAPPDATA%\Programs\yt-dlp`
-2. `%LOCALAPPDATA%\Microsoft\WinGet\Links`
-3. `%ProgramFiles%\yt-dlp`
-4. `%USERPROFILE%\.local\bin`
-5. `%USERPROFILE%\scoop\shims`
-6. `%ProgramData%\chocolatey\bin`
+Klippo checks `PATH` first, then the Windows folders below in order.
 
-Klippo checks again when you inspect a link. It leaves Windows `PATH`
-unchanged and does not install software. A path you enter or choose with
-**Browse…** takes priority. If that copy moves, select it again or choose
-**Auto** to clear the manual setting.
+| Program | Additional locations |
+| --- | --- |
+| FFmpeg | `%LOCALAPPDATA%\Programs\FFmpeg\bin`, its parent folder, `%LOCALAPPDATA%\Microsoft\WinGet\Links`, `%ProgramFiles%\FFmpeg\bin`, its parent folder and `%ProgramFiles%\WinGet\Links` |
+| yt-dlp | `%LOCALAPPDATA%\Programs\yt-dlp`, `%LOCALAPPDATA%\Microsoft\WinGet\Links` and `%ProgramFiles%\yt-dlp` |
+| Both | `%USERPROFILE%\.local\bin`, `%USERPROFILE%\scoop\shims` and `%ProgramData%\chocolatey\bin` |
+
+If FFmpeg is still missing, Klippo checks the WinGet **Gyan.FFmpeg**
+package under `%LOCALAPPDATA%\Microsoft\WinGet\Packages` and then
+`%ProgramFiles%\WinGet\Packages`. It uses the newest numbered full build
+with an installed `bin\ffmpeg.exe` in the first matching package.
+
+A path you enter or choose with **Browse…** takes priority. If that copy
+moves, select it again or choose **Auto**. Klippo checks the location
+when a job needs the program. It leaves Windows `PATH` unchanged and
+does not install software.
 
 ### Save individual chapters
 
-Chapter export requires **FFmpeg**. Install it on your `PATH` or select it
+Chapter export requires **FFmpeg**. [Check its location](#how-klippo-finds-ffmpeg-and-yt-dlp)
 in **Settings > Downloads > Video streams**.
 
 1. Play a YouTube video with chapters and use **Download this video** in
@@ -744,7 +751,7 @@ instead of doing them.
   switches and native-message framing.
 - Video tests cover inspection against a local web server, playlist and
   format selection, duplicate matching, stream recovery and file checks.
-  With FFmpeg on `PATH`, they also generate a sample video and exercise
+  When Klippo finds FFmpeg, they also generate a sample video and exercise
   all five conversion formats and previews of incomplete media.
 - Run the browser extension tests with Node.js as described in the
   [extension test guide](extension/README.md#tests).

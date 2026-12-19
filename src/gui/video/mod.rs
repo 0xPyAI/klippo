@@ -81,10 +81,10 @@ pub fn quality_picker(ui: &mut egui::Ui, quality: &mut Quality) -> bool {
 }
 
 /// Check once when the dialog opens or the user chooses Auto. A network
-/// location on PATH should never block the UI. Inspections search afresh.
-fn show_automatic_extractor(ui: &mut egui::Ui, refresh: bool) {
+/// location on PATH should never block the UI. Media jobs search afresh.
+fn show_automatic_helper(ui: &mut egui::Ui, name: &'static str, label: &str, refresh: bool) {
     type Search = Arc<OnceLock<Option<PathBuf>>>;
-    let id = ui.make_persistent_id("automatic_yt_dlp");
+    let id = ui.make_persistent_id(("automatic_helper", name));
     let pass = ui.ctx().cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let cached = ui.data(|d| d.get_temp::<(u64, Search)>(id));
     let search = match cached {
@@ -93,8 +93,8 @@ fn show_automatic_extractor(ui: &mut egui::Ui, refresh: bool) {
             let search = Search::default();
             let result = search.clone();
             let ctx = ui.ctx().clone();
-            let worker = std::thread::Builder::new().name("klippo-find-yt-dlp".into()).spawn(move || {
-                let _ = result.set(video::tools::locate("", "yt-dlp"));
+            let worker = std::thread::Builder::new().name(format!("klippo-find-{name}")).spawn(move || {
+                let _ = result.set(video::tools::locate("", name));
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
             if worker.is_err() {
@@ -106,18 +106,18 @@ fn show_automatic_extractor(ui: &mut egui::Ui, refresh: bool) {
     ui.data_mut(|d| d.insert_temp(id, (pass, search.clone())));
     match search.get() {
         Some(Some(path)) => {
-            let text = egui::RichText::new(format!("Detected yt-dlp at {}", path.display()))
+            let text = egui::RichText::new(format!("Detected {label} at {}", path.display()))
                 .size(crate::gui::theme::LIST_FONT)
                 .color(crate::gui::theme::current(ui.ctx()).text_secondary);
             ui.add(egui::Label::new(text).wrap().selectable(true));
         }
-        Some(None) => note(ui, "yt-dlp not found. Browse for the program or install it and choose Auto."),
-        None => note(ui, "Checking for yt-dlp…"),
+        Some(None) => note(ui, &format!("{label} not found. Browse for the program or install it and choose Auto.")),
+        None => note(ui, &format!("Checking for {label}…")),
     }
 }
 
 pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
-    let mut refresh = false;
+    let mut automatic = Vec::new();
     egui::Grid::new("video_preferences").spacing([15., 7.]).num_columns(2).show(ui, |ui| {
         ui.label("Preferred quality");
         quality_picker(ui, &mut prefs.quality);
@@ -130,29 +130,36 @@ pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
         });
         name_combo(&combo, "Group videos by", prefs.organize.label());
         ui.end_row();
-        for (label, path, hint) in
-            [("FFmpeg", &mut prefs.ffmpeg, "Auto-detect on PATH"), ("yt-dlp", &mut prefs.extractor, "Detect automatically")]
-        {
+        for (name, label, path) in [("ffmpeg", "FFmpeg", &mut prefs.ffmpeg), ("yt-dlp", "yt-dlp", &mut prefs.extractor)] {
             let title = ui.label(label);
+            let mut refresh = false;
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(path).desired_width(210.).hint_text(hint)).labelled_by(title.id);
-                if ui.button("Browse…").clicked() {
+                ui.add(egui::TextEdit::singleline(path).desired_width(210.).hint_text("Detect automatically")).labelled_by(title.id);
+                if ui.button("Browse…").labelled_by(title.id).clicked() {
                     if let Some(file) =
                         rfd::FileDialog::new().set_title(format!("Select {label}")).add_filter("Program", &["exe"]).pick_file()
                     {
                         *path = file.display().to_string();
                     }
                 }
-                if label == "yt-dlp" && ui.button("Auto").on_hover_text("Clear the chosen path and search for yt-dlp again").clicked() {
+                if ui
+                    .button("Auto")
+                    .labelled_by(title.id)
+                    .on_hover_text(format!("Clear the chosen path and search for {label} again"))
+                    .clicked()
+                {
                     path.clear();
                     refresh = true;
                 }
             });
+            if path.trim().trim_matches('"').is_empty() {
+                automatic.push((name, label, refresh));
+            }
             ui.end_row();
         }
     });
-    if prefs.extractor.trim().trim_matches('"').is_empty() {
-        show_automatic_extractor(ui, refresh);
+    for (name, label, refresh) in automatic {
+        show_automatic_helper(ui, name, label, refresh);
     }
     note(ui, "FFmpeg enables previews and conversion. Optional yt-dlp supports additional video pages and playlists.");
     ui.add_space(6.);
@@ -242,7 +249,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_clears_only_the_yt_dlp_override() {
+    fn auto_clears_only_the_selected_helper_override() {
         let ctx = egui::Context::default();
         let mut prefs = Preferences { ffmpeg: "custom-ffmpeg.exe".into(), extractor: "custom-yt-dlp.exe".into(), ..Default::default() };
         let frame = |prefs: &mut Preferences, events| {
@@ -252,22 +259,33 @@ mod tests {
             })
         };
         frame(&mut prefs, vec![]);
-        let pos = frame(&mut prefs, vec![])
+        let mut buttons: Vec<_> = frame(&mut prefs, vec![])
             .shapes
             .into_iter()
-            .find_map(|shape| match shape.shape {
+            .filter_map(|shape| match shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == "Auto" => Some(t.pos + t.galley.size() / 2.),
                 _ => None,
             })
-            .expect("Auto button");
-        assert!(pos.x < 488.);
-        assert_eq!(prefs.extractor, "custom-yt-dlp.exe");
-        for pressed in [true, false] {
-            let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            frame(&mut prefs, vec![egui::Event::PointerMoved(pos), button]);
-        }
-        assert!(prefs.extractor.is_empty());
+            .collect();
+        buttons.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(buttons.len(), 2);
+        assert!(buttons.iter().all(|pos| pos.x < 488.));
         assert_eq!(prefs.ffmpeg, "custom-ffmpeg.exe");
+        assert_eq!(prefs.extractor, "custom-yt-dlp.exe");
+        let click = |pos, mut settings: Preferences| {
+            for pressed in [true, false] {
+                let button =
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame(&mut settings, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            settings
+        };
+        let first = click(buttons[0], prefs.clone());
+        assert!(first.ffmpeg.is_empty());
+        assert_eq!(first.extractor, prefs.extractor);
+        let second = click(buttons[1], prefs.clone());
+        assert!(second.extractor.is_empty());
+        assert_eq!(second.ffmpeg, prefs.ffmpeg);
     }
 
     #[test]
