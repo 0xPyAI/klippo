@@ -327,6 +327,10 @@ impl SegmentSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadItem {
+    #[serde(skip)]
+    pub(super) recovery: super::recovery::Attempt,
+    #[serde(default)]
+    pub priority: super::queues::Priority,
     #[serde(default, skip_serializing_if = "crate::core::video::Media::is_empty")]
     pub media: crate::core::video::Media,
     #[serde(skip)]
@@ -582,7 +586,7 @@ impl DownloadItem {
     }
 
     pub fn status_string(&self) -> String {
-        if self.schedule.is_some() || self.repairing {
+        if self.schedule.is_some() || self.repairing || self.recovery.label().is_some() {
             return self.display_status();
         }
         if let Some(step) = self.chapter_progress() {
@@ -804,6 +808,8 @@ impl PanelSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub reconnect: bool,
+    pub auto_refresh_links: bool,
     pub video: crate::core::video::Preferences,
     pub default_dir: PathBuf,
     pub category_dirs: HashMap<Category, PathBuf>,
@@ -1010,6 +1016,9 @@ pub struct AppSettings {
     pub check_updates_weekly: bool,
     /// When the weekly check last ran (seconds since 1970).
     pub last_update_check: u64,
+    /// Weekly updates for opted-in, Klippo-managed video helpers only.
+    pub update_video_tools: bool,
+    pub video_tools_checked: u64,
     /// Speed Limiter settings > "Change the speed limit by time of day".
     pub speed_rules_enabled: bool,
     /// The first rule that applies sets the limit for all downloads.
@@ -1047,6 +1056,8 @@ impl Default for AppSettings {
         let temp_dir = app_data_dir().join("Temp");
 
         Self {
+            reconnect: true,
+            auto_refresh_links: true,
             video: Default::default(),
             default_dir,
             category_dirs,
@@ -1189,6 +1200,8 @@ impl Default for AppSettings {
             proxy_protocol_https: true,
             check_updates_weekly: false,
             last_update_check: 0,
+            update_video_tools: false,
+            video_tools_checked: 0,
             speed_rules_enabled: false,
             speed_rules: Vec::new(),
             keep_awake: true,
@@ -1621,6 +1634,7 @@ pub enum AddStep {
 /// State of the "Enter new address to download" / "Download File Info" dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
+    pub priority: super::queues::Priority,
     pub schedule: Option<super::schedule::Form>,
     pub(crate) torrent_session: crate::core::resume::PrivateSession,
     pub reveal_url: bool,
@@ -1916,6 +1930,7 @@ impl HashAlgo {
 /// What a new download needs, from any source (dialog, batch, browser).
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {
+    pub priority: super::queues::Priority,
     pub(crate) torrent_session: Option<crate::core::resume::PrivateSession>,
     pub media: crate::core::video::Media,
     /// An explicit folder wins over automatic video subfolders.
@@ -2085,6 +2100,7 @@ pub struct KlippoApp {
     pub queue_name_edit: Option<(Option<u32>, String)>,
     /// Queue files the user stopped by hand; the queue leaves them alone.
     pub queue_skip: HashSet<u64>,
+    pub(super) recovery: super::recovery::Recovery,
     pub retry_not_before: HashMap<u64, Instant>,
     /// `/q`: exit once nothing is left to download.
     pub quit_when_done: bool,
@@ -2125,6 +2141,7 @@ pub struct KlippoApp {
     pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::gui::update::UpdateStatus>>,
     /// The running check is the weekly one: a new version shows a balloon.
     pub(crate) update_auto: bool,
+    pub(crate) helpers: super::update::helpers::Manager,
     pub(crate) update_transfer: crate::gui::update::Transfer,
     /// An approved installer is handed to the outer GUI runner on shutdown.
     pub(crate) install_tx: Option<std::sync::mpsc::Sender<crate::gui::update::PreparedInstaller>>,
@@ -2243,6 +2260,7 @@ impl KlippoApp {
             new_queue_name: String::new(),
             queue_name_edit: None,
             queue_skip: HashSet::new(),
+            recovery: Default::default(),
             retry_not_before: HashMap::new(),
             quit_when_done: false,
             scheduler_last_minute: None,
@@ -2271,6 +2289,7 @@ impl KlippoApp {
             update_status: None,
             update_rx: None,
             update_auto: false,
+            helpers: Default::default(),
             update_transfer: Default::default(),
             install_tx: None,
             applied_limit_bps: Some(limit_bps),
@@ -2398,6 +2417,7 @@ impl KlippoApp {
                         item.username = new.username.clone();
                         item.password = new.password.clone();
                     }
+                    item.priority = new.priority;
                     item.downloaded_bytes = 0;
                     item.segments.clear();
                     item.error_message = None;
@@ -2749,6 +2769,7 @@ impl KlippoApp {
             filename = "download".to_string();
         }
         let mut new = NewDownload {
+            priority: self.add.priority,
             torrent_session: None,
             private: self.add.private,
             media: self.add.media.clone(),
@@ -2853,10 +2874,12 @@ impl KlippoApp {
         let wanted = self.add.dir.join(http::sanitize_filename(self.add.filename.trim()));
         let description = self.add.description.clone();
         let category = self.add.category;
+        let priority = self.add.priority;
         let changed_place = self.add.filename_edited || self.add.dir_edited;
         if let Some(item) = self.item_mut(id) {
             item.description = description;
             item.category = category;
+            item.priority = priority;
             if changed_place && wanted != item.save_path && !wanted.as_os_str().is_empty() {
                 item.move_to = Some(wanted);
             }
@@ -2933,6 +2956,8 @@ impl KlippoApp {
             private: new.private,
             private_session: new.private.then(|| new.torrent_session.take().unwrap_or_default()),
             chapter_step: 0,
+            recovery: Default::default(),
+            priority: new.priority,
             id,
             url: new.url,
             category: if new.kind == DownloadKind::Hls && new.category != Category::Music { Category::Video } else { new.category },
@@ -3112,6 +3137,8 @@ impl KlippoApp {
             speed_limit_bps: item.speed_limit_kbps.saturating_mul(1024),
             request,
             fresh,
+            protect_partial: !fresh && item.recovery.automatic() && item.kind == DownloadKind::Http &&
+                (item.downloaded_bytes > 0 || crate::core::ResumeManager::new(&item.save_path).with_session(item.private_session.clone()).exists()),
             max_retries: self.settings.max_retries,
             ignore_time_changes: self.settings.ignore_time_changes,
             set_file_time: self.settings.set_file_time_from_server,
@@ -3178,6 +3205,9 @@ impl KlippoApp {
         if self.verifications.contains_key(&id) {
             return;
         }
+        if !fresh && self.refresh_before_start(id) {
+            return;
+        }
         self.file_hashes.remove(&id);
         self.covers.remove(id);
         // A retry of the source should not replace either copy or give an MP4
@@ -3241,6 +3271,7 @@ impl KlippoApp {
         self.queue_skip.remove(&id);
         if let Some(item) = self.item_mut(id) {
             item.retries_done = 0;
+            item.recovery = Default::default();
         }
         self.start_item(id, false);
         if self.settings.show_progress_window {
@@ -3260,10 +3291,16 @@ impl KlippoApp {
             return;
         }
         let queue = item.queue;
+        let recovering = item.recovery.label().is_some();
+        item.recovery = Default::default();
         item.status = if item.media.live { DownloadStatus::Merging } else { DownloadStatus::Paused };
         item.speed_bps = 0.0;
         item.eta_seconds = None;
-        self.bridge.pause_download(id);
+        if recovering {
+            self.recovery.cancel(id);
+        } else {
+            self.bridge.pause_download(id);
+        }
         // A running queue must not restart a file the user stopped.
         if queue.is_some_and(|q| self.running_queues.contains(&q)) {
             self.queue_skip.insert(id);
@@ -3290,7 +3327,7 @@ impl KlippoApp {
         let ids: Vec<u64> = self
             .downloads
             .iter()
-            .filter(|d| d.status.transferring() && d.resumable_transfer())
+            .filter(|d| d.status.transferring() && (d.resumable_transfer() || d.recovery.label().is_some()))
             .map(|d| d.id)
             .collect();
         let count = ids.len();
@@ -3309,6 +3346,8 @@ impl KlippoApp {
             return;
         }
         self.queue_skip.remove(&id);
+        self.recovery.cancel(id);
+        self.item_mut(id).unwrap().recovery = Default::default();
         self.start_item(id, true);
         if self.settings.show_progress_window {
             self.show_progress_window(id);
@@ -3367,6 +3406,8 @@ impl KlippoApp {
                 continue;
             }
             let Some(idx) = self.downloads.iter().position(|d| d.id == id) else { continue };
+            self.recovery.cancel(id);
+            self.retry_not_before.remove(&id);
             let item = self.downloads.remove(idx);
             // Unfinished downloads leave no partial data behind.
             let mut paths = if item.status.has_finished_file() { Vec::new() } else { item.temp_paths() };
@@ -3473,7 +3514,8 @@ impl KlippoApp {
                     }
                     let Some(item) = self.item_mut(id) else { continue };
                     // A late "Downloading" must not undo a pause the user just made.
-                    if item.status == DownloadStatus::Paused && status.is_active() {
+                    if item.recovery.label().is_some() ||
+                        (item.status == DownloadStatus::Paused && (status.is_active() || status == DownloadStatus::Failed)) {
                         continue;
                     }
                     if item.media.live && item.status == DownloadStatus::Merging && status.transferring() {
@@ -3568,6 +3610,9 @@ impl KlippoApp {
             return;
         }
         let error = self.item(id).and_then(|i| i.error_message.clone()).unwrap_or_default();
+        if self.recover_failure(id, &error) {
+            return;
+        }
         if error.contains("HTTP 401") && self.login_prompt.is_none() {
             let realm = error
                 .split("realm \"")
@@ -3606,6 +3651,7 @@ impl KlippoApp {
             }
         }
         if let Some(item) = self.item_mut(id) {
+            item.recovery = Default::default();
             item.record_output(save_path);
         }
         if !self.check_before_open(id) {
@@ -3795,6 +3841,7 @@ impl KlippoApp {
         }
         let busy = self.downloads.iter().any(|d| d.status.is_active())
             || self.converting()
+            || self.helpers.busy()
             || self.queues_have_waiting()
             || self.downloads.iter().any(|d| d.schedule.is_some())
             || self.add.open;
@@ -3993,6 +4040,8 @@ impl KlippoApp {
         self.covers.clear();
         self.inspector = None;
         self.refresh = None;
+        self.recovery = Default::default();
+        self.helpers = Default::default();
         let recording = self.downloads.iter().any(|d| d.media.live && d.status.is_active());
         self.bridge.shutdown(Duration::from_secs(if recording { 60 } else { 4 }));
         // Stop finalizes live recordings. Capture the actual output path (often

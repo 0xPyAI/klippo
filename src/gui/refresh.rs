@@ -202,9 +202,10 @@ pub fn looks_expired(error: &str) -> bool {
         return true;
     }
     let e = error.to_lowercase();
-    ["http 401", "http 403", "http 404", "http 410", "expired", "forbidden", "gone", "no recorded stream", "saved parts do not match"]
-        .iter()
-        .any(|k| e.contains(k))
+    [
+        "http 401", "http 403", "http 404", "http 410", "expired", "forbidden", "gone", "no recorded stream",
+        "saved parts do not match", "saved parts could not be confirmed",
+    ].iter().any(|k| e.contains(k))
 }
 
 fn file_verdict(item: &DownloadItem, address: &NewAddress, probe: &ProbeInfo) -> RefreshVerdict {
@@ -265,6 +266,40 @@ fn stream_verdict(item: &DownloadItem, address: &mut NewAddress) -> RefreshVerdi
     RefreshVerdict::Continue
 }
 
+fn choices_for(videos: Vec<video::discover::Video>, media: &Media, original: &str, hls: bool) -> Vec<NewAddress> {
+    let mut choices = Vec::new();
+    for v in videos {
+        if !v.info.source_id.is_empty() && !media.source_id.is_empty() && media.source_id != v.info.source_id {
+            continue;
+        }
+        for (i, c) in v.variants.iter().enumerate() {
+            if c.stream != hls || c.audio_only != media.audio_only {
+                continue;
+            }
+            let next = v.metadata(i);
+            choices.push(NewAddress {
+                url: c.url.clone(),
+                audio_url: c.audio.clone(),
+                master_url: c.master.clone(),
+                stream: hls,
+                referer: (next.page != c.url).then(|| next.page.clone()),
+                media: next,
+                ..Default::default()
+            });
+        }
+    }
+    let old_key = video::identity(original);
+    choices.sort_by_key(|a| {
+        let format = !media.format_id.is_empty() && media.format_id == a.media.format_id;
+        let same = old_key.is_some() && video::identity(&a.url) == old_key;
+        (!same, !format, media.height.abs_diff(a.media.height), media.title != a.media.title)
+    });
+    choices
+}
+
+mod automatic;
+pub(super) use automatic::{auto_page, expired_error, expiring, expiry, renew};
+
 impl KlippoApp {
     pub fn open_refresh_dialog(&mut self, id: u64) {
         let Some(item) = self.item(id).filter(|i| refreshable(i)) else {
@@ -295,34 +330,7 @@ impl KlippoApp {
         r.choices.clear();
         r.lookup = Some(Job::start(ctx, "renew", move |_| async move {
             let videos = video::discover::inspect(&page, &options, &prefs, false).await?;
-            let mut choices = Vec::new();
-            for v in videos {
-                if !v.info.source_id.is_empty() && !media.source_id.is_empty() && media.source_id != v.info.source_id {
-                    continue;
-                }
-                for (i, c) in v.variants.iter().enumerate() {
-                    if c.stream != hls || c.audio_only != media.audio_only {
-                        continue;
-                    }
-                    let next = v.metadata(i);
-                    choices.push(NewAddress {
-                        url: c.url.clone(),
-                        audio_url: c.audio.clone(),
-                        master_url: c.master.clone(),
-                        stream: hls,
-                        referer: (next.page != c.url).then(|| next.page.clone()),
-                        media: next,
-                        ..Default::default()
-                    });
-                }
-            }
-            let old_key = video::identity(&original);
-            choices.sort_by_key(|a| {
-                let format = !media.format_id.is_empty() && media.format_id == a.media.format_id;
-                let same = old_key.is_some() && video::identity(&a.url) == old_key;
-                (!same, !format, media.height.abs_diff(a.media.height), media.title != a.media.title)
-            });
-            Ok(choices)
+            Ok(choices_for(videos, &media, &original, hls))
         }));
     }
 
@@ -509,6 +517,9 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
         }
         if next.channel.is_empty() {
             next.channel.clone_from(&item.media.channel);
+        }
+        if item.media.playlist_position.is_some() {
+            next.playlist_position = item.media.playlist_position;
         }
         if !item.media.playlist.is_empty() {
             next.playlist.clone_from(&item.media.playlist);

@@ -1,6 +1,7 @@
 //! Update checks are opt-in. Only a click in Klippo can download or launch an installer.
 
 mod download;
+pub(super) mod helpers;
 mod installer;
 
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -72,7 +73,7 @@ pub fn read_release(json: &str) -> Result<(String, String), String> {
     parse_release(json).map(|(version, page, _)| (version, page))
 }
 
-async fn release_json(url: &str, current: &str, options: &RequestOptions) -> Result<String, String> {
+async fn release_json(url: &str, current: &str, options: &RequestOptions, product: &str) -> Result<String, String> {
     let client = options.client_with_redirects(Policy::none()).map_err(|_| "Check the network proxy settings.")?;
     let mut resp = client
         .get(url)
@@ -84,7 +85,7 @@ async fn release_json(url: &str, current: &str, options: &RequestOptions) -> Res
         .map_err(|e| if e.is_timeout() { "GitHub did not answer in 20 seconds.".to_owned() } else { e.without_url().to_string() })?;
     match resp.status().as_u16() {
         200 => {}
-        404 => return Err("No release of Klippo is published yet".into()),
+        404 => return Err(format!("No release of {product} is published yet")),
         403 | 429 => return Err("GitHub temporarily refused the check. Please try again later.".into()),
         code => return Err(format!("GitHub answered with HTTP {code}.")),
     }
@@ -104,7 +105,7 @@ pub fn check(url: &str, current: &str, options: &RequestOptions) -> UpdateStatus
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(release_json(url, current, options)))
+        .and_then(|rt| rt.block_on(release_json(url, current, options, "Klippo")))
         .and_then(|json| parse_release(&json));
     match result {
         Ok((version, page, installer)) if is_newer(&version, current) => UpdateStatus::Available { version, page, installer },
@@ -158,6 +159,8 @@ impl KlippoApp {
     pub(crate) fn update_blocker(&self) -> Option<&'static str> {
         if self.downloads.iter().any(|d| d.status.is_active()) || self.any_queue_running() {
             Some("Finish or pause active downloads and stop running queues before installing.")
+        } else if self.helpers.busy() {
+            Some("Finish or cancel the video tool update before installing.")
         } else if self.converting() || self.preview.is_some() {
             Some("Finish the media conversion and close the video preview before installing.")
         } else if self.site_grabber.running() {

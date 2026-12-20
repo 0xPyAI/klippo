@@ -256,7 +256,13 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 })
                 .labelled_by(description.id);
             });
-            privacy_choice(app, ui);
+            ui.horizontal_wrapped(|ui| {
+                privacy_choice(app, ui);
+                if !app.add.media.live {
+                    ui.add_space(12.);
+                    super::dialog_ui::priority_picker(ui, &mut app.add.priority);
+                }
+            });
             let chapters_ok = chapter_rows(ui, &mut app.add.media, &app.settings.video.ffmpeg);
             crate::gui::video::storage_hint(app, ui);
             tracks_rows(app, ui, label_w);

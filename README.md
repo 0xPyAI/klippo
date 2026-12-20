@@ -37,6 +37,34 @@ confirmed imports, shared video presets, playback checks and the tools below.
 - **Site preset** remembers quality, preferred format and audio languages
   for a website. **Check videos** tests playback after saving a video.
 
+### Keep downloads moving
+
+In **Settings > Downloads**, both recovery options start enabled. You can
+turn either one off independently.
+
+- **Resume interrupted downloads when the connection returns** keeps a
+  transfer waiting while Windows reports an outage. When you reconnect,
+  Klippo retries eligible transfers and checks saved parts before resuming.
+  If the server is still unreachable, retries back off from 5 to 80 seconds
+  and stop after five attempts. **Pause** or **Stop** cancels recovery.
+  Keep Klippo open or in the tray. Live recordings, submitted forms and
+  partial files that cannot resume need a manual start.
+- **Refresh expiring video links automatically** checks a known public
+  source page when a queued or scheduled video starts with an expired or
+  nearly expired link. It can also recover a signed link after an expiry
+  error. Klippo requires one matching video and format. If the match or
+  saved file version is uncertain, right-click **Refresh download address**.
+  Private downloads, signed-in pages and browser-only sessions still need
+  a manual refresh.
+
+Choose **Priority** in **Download File Info** or when adding a playlist.
+You can also select several downloads, right-click and choose **Priority**.
+Each queue starts **High**, **Normal**, then **Low** as slots open. Existing
+downloads default to **Normal**. A change leaves active transfers running.
+In **Scheduler > Files in the queue**, select a row to change its priority
+or use **Move up** and **Move down** within the same priority. Scheduled
+files still wait for their chosen times.
+
 ### Find duplicates and organize playlists
 
 **Find videos** and **Download File Info** recognize signed links with new
@@ -46,6 +74,14 @@ audio-only versions, chapter selections and live recordings stay separate.
 Matching titles, channels and durations alone produce a **Possible
 duplicate** warning.
 Only stronger matches are skipped when adding a playlist.
+
+**Number playlist files** adds positions to yt-dlp and M3U playlist
+filenames by default. If you select entries 1 and 3, you get
+`01 - Introduction.mp4` and `03 - Practice.mp4`. The numbers keep the
+original order through unavailable entries and duplicate skips. Large
+playlists use extra digits. Clear the checkbox in **Find videos** for one
+selection or in **Settings > Downloads > Video streams** to change the
+default. Single videos outside playlists and existing files keep their names.
 
 Choose **Tasks > Find duplicate videos** to compare completed local videos,
 including copies from different websites. Klippo compares sizes first,
@@ -79,8 +115,9 @@ Right-click a paused or queued file to set a start time, or use
   uses the existing Windows wake timer when the computer supports it.
   A missed start runs when Klippo reopens. Private schedules end when
   Klippo exits. Live recordings must begin while the stream is playing.
-- Temporary links can expire before the scheduled time. Use **Refresh
-  download address** to replace an expired link.
+- Klippo can [refresh temporary video links](#keep-downloads-moving)
+  before the transfer starts. **Refresh download address** remains
+  available when a site requires you to capture a new link yourself.
 
 ### Save several subtitle languages
 
@@ -190,7 +227,7 @@ For YouTube playlists, install **yt-dlp** and check its location in
    select the entries first and choose **Load formats**.
 3. For one item, choose **Continue** and review the name, destination and
    estimated space for both the final file and temporary tracks. For a
-   selection, choose a queue, then **Add to queue** or **Add and start
+   selection, choose a queue and priority, then **Add to queue** or **Add and start
    queue**. A selection skips matching downloads already in the list.
 4. Use **Video library** in the sidebar to search and browse videos.
    Progress distinguishes downloading, merging, converting and verifying.
@@ -236,6 +273,27 @@ full source. The finished size counts only the clips you kept.
   WebM, MP3, M4A or WAV and a destination. Klippo keeps the original,
   refuses to replace an existing output and lets you cancel the conversion.
 
+### Install or update video tools
+
+In the current Windows x64 source, choose **Tasks > Video tools** or
+**Settings > Downloads > Video streams > Install or update video tools**.
+
+1. Choose **Find latest version** for yt-dlp or FFmpeg. Review the version
+   and download size, then choose **Install**. FFmpeg includes FFprobe.
+2. For an existing Klippo copy, choose **Check for updates** and **Update**.
+   The window can close while a download continues. **Cancel** keeps the
+   current copy.
+3. Optionally enable **Automatically update Klippo copies weekly**.
+   This setting starts off. It updates only tools installed here with
+   automatic path selection. It never installs a missing tool on its own.
+
+Klippo checks stable releases from [https://github.com/yt-dlp/yt-dlp/releases](https://github.com/yt-dlp/yt-dlp/releases)
+and [https://github.com/GyanD/codexffmpeg/releases](https://github.com/GyanD/codexffmpeg/releases).
+It verifies the published size and SHA-256 checksum before preparing a
+new copy under `%APPDATA%\Klippo\Tools`. The previous copy stays available
+while an active job finishes. Other installations and Windows `PATH` stay
+unchanged. Klippo's own installer updates are managed separately in **Help**.
+
 ### How Klippo finds FFmpeg and yt-dlp
 
 Open **Settings > Downloads > Video streams**. In the **1.9.3 installer**,
@@ -247,7 +305,8 @@ Leave the field empty or choose **Auto** to clear that program's manual
 path and see which copy Klippo found. You can select and copy the path.
 If you have just installed a program, choose **Auto** to check again.
 
-Klippo checks `PATH` first, then the Windows folders below in order.
+With automatic selection, Klippo checks its own installed copy first,
+then `PATH` and the Windows folders below in order.
 
 | Program | Additional locations |
 | --- | --- |
@@ -262,8 +321,8 @@ with an installed `bin\ffmpeg.exe` in the first matching package.
 
 A path you enter or choose with **Browse…** takes priority. If that copy
 moves, select it again or choose **Auto**. Klippo checks the location
-when a job needs the program. It leaves Windows `PATH` unchanged and
-does not install software.
+when a job needs the program. Choosing **Auto** only changes the search
+path. Use [Video tools](#install-or-update-video-tools) to install a copy.
 
 ### Save individual chapters
 
@@ -934,6 +993,8 @@ instead of doing them.
 - Unit tests for header parsing, file names, wildcards, playlists, batch
   patterns, settings compatibility, capture rules, site logins, command-line
   switches and native-message framing.
+- Tests cover priority order, reconnect timing, expired links, playlist
+  numbering, package checksums, archive selection and tool update failures.
 - Video tests cover inspection against a local web server, playlist and
   format selection, duplicate matching, stream recovery and file checks.
   When Klippo finds FFmpeg, they also generate a sample video and exercise

@@ -106,6 +106,7 @@ pub struct DownloadEngine {
     min_split_size: u64,
     max_retries: u32,
     fresh_start: bool,
+    protect_partial: bool,
     ignore_time_changes: bool,
     set_file_time: bool,
 
@@ -168,6 +169,7 @@ impl DownloadEngine {
             min_split_size: Self::DEFAULT_MIN_SPLIT,
             max_retries: Self::DEFAULT_MAX_RETRIES,
             fresh_start: false,
+            protect_partial: false,
             ignore_time_changes: true,
             set_file_time: false,
 
@@ -210,6 +212,11 @@ impl DownloadEngine {
     /// Discards saved progress and existing file data before downloading.
     pub fn set_fresh_start(&mut self, fresh: bool) {
         self.fresh_start = fresh;
+    }
+
+    /// Background recovery cannot silently start a partial file over.
+    pub fn protect_partial(&mut self, protect: bool) {
+        self.protect_partial = protect;
     }
 
     /// When false, a changed Last-Modified header restarts the download.
@@ -432,7 +439,7 @@ impl DownloadEngine {
     }
 
     /// Builds the segment list. Returns true when the target file must be truncated.
-    async fn init_segments(&mut self) -> bool {
+    async fn init_segments(&mut self) -> Result<bool, BoxError> {
         if self.fresh_start {
             self.resume_manager.cleanup();
         }
@@ -443,15 +450,20 @@ impl DownloadEngine {
                     self.total_size,
                     self.etag.as_deref(),
                     self.last_modified.as_deref(),
-                    self.ignore_time_changes,
-                ) && std::fs::metadata(&self.output_path).is_ok_and(|file| file.is_file() && state.is_consistent(file.len()));
+                    self.ignore_time_changes && !self.protect_partial,
+                ) && (!self.protect_partial || state.etag.is_none() || state.etag == self.etag)
+                    && (!self.protect_partial || state.last_modified.is_none() || state.last_modified == self.last_modified)
+                    && std::fs::metadata(&self.output_path).is_ok_and(|file| file.is_file() && state.is_consistent(file.len()));
                 if valid && !state.segments.is_empty() {
                     let restored = ResumeManager::reset_segments(state.segments);
                     self.next_segment_id = restored.iter().map(|s| s.segment_id).max().unwrap_or(0) + 1;
                     *self.segments.write().await = restored;
-                    return false;
+                    return Ok(false);
                 }
             }
+        }
+        if self.protect_partial && !self.fresh_start {
+            return Err("The saved parts could not be confirmed. Check the link or choose Redownload to start over.".into());
         }
         // No usable saved progress: start over.
         self.resume_manager.cleanup();
@@ -474,7 +486,7 @@ impl DownloadEngine {
             None => segs.push(Segment::new_unbounded(0)),
         }
         self.next_segment_id = segs.len();
-        true
+        Ok(true)
     }
 
     /// Start and run the download to completion (or until stopped).
@@ -504,7 +516,7 @@ impl DownloadEngine {
             _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
         }
 
-        let truncate = self.init_segments().await;
+        let truncate = self.init_segments().await?;
         let storage = self.storage.clone().expect("storage is set by probe_server");
         // More than one connection writes at different offsets at the same time.
         let opened = if self.resumable && self.total_size.is_some() && self.connections > 1 {
@@ -1067,6 +1079,28 @@ async fn segment_worker_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn automatic_recovery_never_truncates_an_unconfirmed_partial_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut engine = DownloadEngine::new("https://example.org/a", Some(folder.path()), Some("video.mp4"), 1, 0);
+        let mut part = Segment::new(0, 0, 9);
+        part.current_offset = 4;
+        std::fs::write(&engine.output_path, b"keep").unwrap();
+        engine.resume_manager.save_state("", Some(10), Some("before"), None, &[part]).unwrap();
+        engine.protect_partial(true);
+        engine.resumable = true;
+        engine.total_size = Some(10);
+        for tag in [None, Some("changed")] {
+            engine.etag = tag.map(str::to_owned);
+            assert!(engine.init_segments().await.is_err());
+            assert!(engine.resume_manager.exists());
+            assert_eq!(std::fs::read(&engine.output_path).unwrap(), b"keep");
+        }
+        engine.etag = Some("before".into());
+        assert!(!engine.init_segments().await.unwrap());
+        assert_eq!(engine.segments.read().await[0].current_offset, 4);
+    }
 
     #[test]
     fn retry_pause_grows_and_follows_the_server() {

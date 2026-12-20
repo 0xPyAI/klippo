@@ -53,6 +53,10 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
                 app.schedule_dialog = Some(Default::default());
                 ui.close_menu();
             }
+            if ui.button("Video tools…").clicked() {
+                app.helpers.open = true;
+                ui.close_menu();
+            }
             if ui.button("Download statistics…").clicked() {
                 app.statistics.open = true;
                 ui.close_menu();

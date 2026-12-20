@@ -7,11 +7,38 @@ use std::time::{Duration, Instant};
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
-use crate::gui::state::{DownloadStatus, KlippoApp};
+use crate::gui::state::{DownloadItem, DownloadStatus, KlippoApp};
 use crate::gui::system::{self, SoundEvent};
 
 /// Id of the "Main download queue"; it always exists.
 pub const MAIN_QUEUE: u32 = 0;
+
+/// Declaration order is dispatch order. Manual moves are the tie-breaker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl Priority {
+    pub const ALL: [Self; 3] = [Self::High, Self::Normal, Self::Low];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "High",
+            Self::Normal => "Normal",
+            Self::Low => "Low",
+        }
+    }
+}
+
+pub(super) fn ordered_ids<'a>(items: impl Iterator<Item = &'a DownloadItem>) -> Vec<u64> {
+    let mut items: Vec<_> = items.map(|d| (d.priority, d.id)).collect();
+    items.sort_by_key(|&(priority, _)| priority);
+    items.into_iter().map(|(_, id)| id).collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -177,14 +204,24 @@ impl KlippoApp {
         self.save_downloads();
     }
 
-    /// Moves a file before the previous / after the next file of the same queue.
+    pub fn set_priority(&mut self, ids: &[u64], priority: Priority) {
+        for &id in ids {
+            if let Some(item) = self.item_mut(id) {
+                item.priority = priority;
+            }
+        }
+        self.save_downloads();
+        self.set_status(format!("{} priority · active transfers continue", priority.label()));
+    }
+
+    /// Moves a file within its priority group without disturbing other queues.
     pub fn move_in_queue(&mut self, id: u64, up: bool) {
-        let Some(queue) = self.item(id).and_then(|d| d.queue) else { return };
+        let Some((queue, priority)) = self.item(id).and_then(|d| Some((d.queue?, d.priority))) else { return };
         let queue_idx: Vec<usize> = self
             .downloads
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.queue == Some(queue))
+            .filter(|(_, d)| d.queue == Some(queue) && d.priority == priority)
             .map(|(i, _)| i)
             .collect();
         let Some(pos) = queue_idx.iter().position(|&i| self.downloads[i].id == id) else { return };
@@ -206,6 +243,9 @@ impl KlippoApp {
         self.queue_skip.retain(|i| !ids.contains(i));
         for item in self.downloads.iter_mut().filter(|d| d.queue == Some(id)) {
             item.retries_done = 0;
+            if item.status.can_start() {
+                item.recovery = Default::default();
+            }
         }
         self.start_sync_checks(id);
         self.queue_tick();
@@ -235,14 +275,12 @@ impl KlippoApp {
 
     fn queue_waiting(&self, queue: u32, retries: u32) -> Vec<u64> {
         let now = Instant::now();
-        self.downloads
+        ordered_ids(self.downloads
             .iter()
             .filter(|d| d.queue == Some(queue) && d.status.can_start() && !self.queue_skip.contains(&d.id))
             .filter(|d| self.refresh.as_ref().is_none_or(|r| r.id != d.id))
             .filter(|d| d.status != DownloadStatus::Failed || d.retries_done < retries)
-            .filter(|d| self.retry_not_before.get(&d.id).is_none_or(|t| now >= *t))
-            .map(|d| d.id)
-            .collect()
+            .filter(|d| self.retry_not_before.get(&d.id).is_none_or(|t| now >= *t)))
     }
 
     /// True when a running queue still has files to start.
@@ -258,7 +296,10 @@ impl KlippoApp {
         let running: Vec<u32> = self.running_queues.iter().copied().collect();
         for queue in running {
             let cfg = self.queue_config(queue);
-            let active = self.downloads.iter().filter(|d| d.queue == Some(queue) && d.status.is_active()).count();
+            if self.downloads.iter().any(|d| d.queue == Some(queue) && d.recovery.offline()) {
+                continue;
+            }
+            let active = self.downloads.iter().filter(|d| d.queue == Some(queue) && d.status.is_active() && !d.recovery.yields_slot()).count();
             let waiting = self.queue_waiting(queue, cfg.retries);
 
             for id in waiting.iter().take(cfg.simultaneous.max(1).saturating_sub(active)) {
@@ -279,7 +320,8 @@ impl KlippoApp {
                     && d.retries_done < cfg.retries
                     && !self.queue_skip.contains(&d.id)
             });
-            let recovering = self.refresh.as_ref().and_then(|r| self.item(r.id)).is_some_and(|d| d.queue == Some(queue));
+            let recovering = self.refresh.as_ref().and_then(|r| self.item(r.id)).is_some_and(|d| d.queue == Some(queue))
+                || self.downloads.iter().any(|d| d.queue == Some(queue) && d.recovery.waiting());
             if active == 0 && waiting.is_empty() && !pending_retry && !recovering && !self.sync_checks_pending(queue) {
                 let did_work = self.queue_did_work.remove(&queue);
                 if cfg.stop_when_done || !did_work {
@@ -293,6 +335,10 @@ impl KlippoApp {
     }
 
     fn on_queue_complete(&mut self, cfg: &QueueConfig) {
+        if self.downloads.iter().any(|d| d.queue == Some(cfg.id) && d.status == DownloadStatus::Failed && d.recovery.automatic()) {
+            self.set_status(format!("{} needs attention. Check the interrupted downloads before continuing.", cfg.name));
+            return;
+        }
         if self.downloads.iter().any(|d| d.queue == Some(cfg.id) && d.status == DownloadStatus::Blocked) {
             self.set_status(format!("{} has files that failed verification. Check them before continuing.", cfg.name));
             return;
@@ -366,6 +412,24 @@ impl KlippoApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_keeps_manual_order_and_old_history_defaults_to_normal() {
+        let original: DownloadItem = serde_json::from_value(serde_json::json!({
+            "id":1, "url":"https://example.org/file", "filename":"file", "save_path":"file", "category":"General",
+            "downloaded_bytes":0, "status":"Queued", "speed_bps":0., "date_added":"", "resumable":false,"connections":4,"segments":[]
+        })).unwrap();
+        assert_eq!(original.priority, Priority::Normal);
+        use Priority::*;
+        let items: Vec<_> = [(5, Low), (9, High), (4, Normal), (3, High), (1, Normal)].into_iter().map(|(id, priority)| {
+            let mut item = original.clone();
+            item.id = id;
+            item.priority = priority;
+            serde_json::from_slice::<DownloadItem>(&serde_json::to_vec(&item).unwrap()).unwrap()
+        }).collect();
+        assert_eq!(ordered_ids(items.iter()), [9, 3, 4, 1, 5]);
+        assert_eq!(ordered_ids(items.iter().filter(|i| i.id != 9)), [3, 4, 1, 5]);
+    }
 
     #[test]
     fn time_normalization() {

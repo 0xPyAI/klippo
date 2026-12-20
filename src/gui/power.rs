@@ -164,7 +164,7 @@ impl KlippoApp {
         self.power_checked = Some(Instant::now());
         let now = Local::now();
         let next_start = self.next_wake_start(now);
-        let downloading = self.settings.keep_awake && self.downloads.iter().any(|d| d.status.is_active());
+        let downloading = self.settings.keep_awake && self.downloads.iter().any(|d| d.status.is_active() && !d.recovery.offline());
         let start_soon = next_start.is_some_and(|t| t - now <= STAY_UP_BEFORE_START);
         let awake = downloading || start_soon;
         if self.system_awake != awake {

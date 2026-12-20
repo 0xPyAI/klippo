@@ -142,6 +142,17 @@ pub fn name_combo<R>(combo: &egui::InnerResponse<R>, name: &str, shown: &str) {
     });
 }
 
+pub fn priority_picker(ui: &mut Ui, priority: &mut crate::gui::queues::Priority) {
+    ui.label("Priority");
+    let combo = egui::ComboBox::from_id_salt("priority").selected_text(priority.label()).width(84.).show_ui(ui, |ui| {
+        for p in crate::gui::queues::Priority::ALL {
+            ui.selectable_value(priority, p, p.label());
+        }
+    });
+    name_combo(&combo, "Download priority", priority.label());
+    combo.response.on_hover_text("High starts first in a queue. Equal priorities keep their order. Active downloads continue.");
+}
+
 /// A gray explanation line.
 pub fn note(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(theme::LIST_FONT).color(theme::current(ui.ctx()).text_secondary));
