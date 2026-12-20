@@ -18,6 +18,7 @@ pub mod power;
 pub mod privacy;
 mod safety;
 pub mod refresh;
+mod recovery;
 pub mod streams;
 pub mod torrents;
 pub mod speed_rules;
@@ -112,12 +113,14 @@ impl eframe::App for KlippoApp {
         self.tick_add_probe();
         self.tick_add_tracks();
         self.tick_add_torrent();
+        self.recovery_tick(ctx);
         self.queue_tick();
         self.scheduler_tick();
         self.limits_tick();
         self.speed_rules_tick();
         self.power_tick();
         self.update_check_tick(ctx);
+        self.video_tools_tick(ctx);
         self.check_quit_when_done();
         self.flush_if_dirty();
 
@@ -223,6 +226,7 @@ impl eframe::App for KlippoApp {
         video::preview::render(self, ctx);
         video::converter::render(self, ctx);
         render_options_modal(self, ctx);
+        update::helpers::render(self, ctx);
         render_scheduler_modal(self, ctx);
         schedule::render(self, ctx);
         statistics::render(self, ctx);
@@ -252,7 +256,7 @@ impl eframe::App for KlippoApp {
         }
 
         // Background events wake the GUI; this only drives timers and animations.
-        let any_active = self.downloads.iter().any(|d| d.status.is_active());
+        let any_active = self.helpers.busy() || self.downloads.iter().any(|d| d.status.is_active() && !d.recovery.offline());
         ctx.request_repaint_after(if any_active {
             Duration::from_millis(250)
         } else {

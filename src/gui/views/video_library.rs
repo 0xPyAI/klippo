@@ -117,6 +117,9 @@ fn card(app: &KlippoApp, ui: &Ui, item: &DownloadItem, rect: Rect, events: &mut 
             .unwrap_or_default()
     };
     let mut parts = vec![];
+    if item.priority != Default::default() {
+        parts.push(format!("{} priority", item.priority.label()));
+    }
     if item.private {
         parts.push("Private".into());
     }

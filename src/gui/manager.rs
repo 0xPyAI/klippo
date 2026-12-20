@@ -36,6 +36,8 @@ pub struct DownloadRequest {
     pub request: RequestOptions,
     /// Discard saved progress (Redownload).
     pub fresh: bool,
+    /// Fail closed if automatic recovery cannot reuse the saved segment map.
+    pub protect_partial: bool,
     pub max_retries: u32,
     pub ignore_time_changes: bool,
     /// Give the finished file the server's Last-Modified time.
@@ -395,7 +397,7 @@ async fn supervisor(mut cmd_rx: UnboundedReceiver<Command>, sink: EventSink) {
     }
 }
 
-async fn probe(url: &str, dir: &Path, request: RequestOptions) -> Result<ProbeInfo, String> {
+pub(super) async fn probe(url: &str, dir: &Path, request: RequestOptions) -> Result<ProbeInfo, String> {
     let mut engine = DownloadEngine::new(url, Some(dir), None, 1, 0);
     engine.set_request_options(request);
     match tokio::time::timeout(Duration::from_secs(25), engine.probe_server()).await {
@@ -512,6 +514,7 @@ fn build_job(mut req: DownloadRequest, global_limiter: TokenBucketLimiter, sink:
             engine.set_request_options(req.request.clone());
             engine.set_global_limiter(Some(global_limiter));
             engine.set_fresh_start(req.fresh);
+            engine.protect_partial(req.protect_partial);
             engine.set_max_retries(req.max_retries);
             engine.set_ignore_time_changes(req.ignore_time_changes);
             engine.set_file_time_from_server(req.set_file_time);
@@ -657,7 +660,7 @@ async fn run_http(
         loop {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let current = info.lock().unwrap().clone();
-            if !current.probed {
+            if !current.probed || segments.read().await.is_empty() {
                 continue;
             }
             if !info_sent {
@@ -699,7 +702,10 @@ async fn run_http(
         (segs.iter().map(|s| s.downloaded_bytes()).sum::<u64>(), snapshot(&segs))
     };
     let info = engine.info.lock().unwrap().clone();
-    if info.probed && !splitting {
+    // A failed probe has no segment map. Preserve the previous progress and
+    // validators in the GUI so a reconnect cannot look like a fresh request.
+    let has_progress = !snaps.is_empty() || result.is_ok();
+    if info.probed && !splitting && has_progress {
         sink.send(GuiEvent::Info {
             id,
             filename: info.filename.clone(),
@@ -708,14 +714,16 @@ async fn run_http(
             resumable: info.resumable,
         });
     }
-    sink.send(GuiEvent::Progress {
-        id,
-        downloaded,
-        total: engine.total_size,
-        speed_bps: 0.0,
-        eta_seconds: None,
-        segments: snaps,
-    });
+    if has_progress {
+        sink.send(GuiEvent::Progress {
+            id,
+            downloaded,
+            total: engine.total_size,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            segments: snaps,
+        });
+    }
 
     let final_status = *engine.status.read().await;
     match final_status {

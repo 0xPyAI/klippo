@@ -119,7 +119,8 @@ pub fn quality_picker(ui: &mut egui::Ui, quality: &mut Quality) -> bool {
 /// location on PATH should never block the UI. Media jobs search afresh.
 fn show_automatic_helper(ui: &mut egui::Ui, name: &'static str, label: &str, refresh: bool) {
     type Search = Arc<OnceLock<Option<PathBuf>>>;
-    let id = ui.make_persistent_id(("automatic_helper", name));
+    let revision = ui.data(|d| d.get_temp::<u64>(egui::Id::new("video_tool_revision")).unwrap_or_default());
+    let id = ui.make_persistent_id(("automatic_helper", name, revision));
     let pass = ui.ctx().cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let cached = ui.data(|d| d.get_temp::<(u64, Search)>(id));
     let search = match cached {
@@ -146,8 +147,16 @@ fn show_automatic_helper(ui: &mut egui::Ui, name: &'static str, label: &str, ref
                 .color(crate::gui::theme::current(ui.ctx()).text_secondary);
             ui.add(egui::Label::new(text).wrap().selectable(true));
         }
-        Some(None) => note(ui, &format!("{label} not found. Browse for the program or install it and choose Auto.")),
+        Some(None) => note(ui, &format!("{label} not found. Choose Install or update video tools, or browse for a local copy.")),
         None => note(ui, &format!("Checking for {label}…")),
+    }
+}
+
+fn playlist_numbering(ui: &mut egui::Ui, style: &mut video::PlaylistNames) {
+    use video::PlaylistNames::{Numbered, Title};
+    let mut numbered = *style == Numbered;
+    if ui.checkbox(&mut numbered, "Number playlist files").on_hover_text("Keep the original positions, e.g. 01 - Introduction.mp4").changed() {
+        *style = if numbered { Numbered } else { Title };
     }
 }
 
@@ -213,6 +222,7 @@ pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
             ui.end_row();
         }
     });
+    playlist_numbering(ui, &mut prefs.playlist_names);
     for (name, label, refresh) in automatic {
         show_automatic_helper(ui, name, label, refresh);
     }

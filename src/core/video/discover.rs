@@ -372,6 +372,8 @@ async fn manifest(client: &reqwest::Client, url: &Url, options: &RequestOptions,
 }
 
 fn m3u(text: &str, url: &Url) -> Vec<Video> {
+    let count = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).count() as u32;
+    let mut index = 0;
     let mut out = vec![];
     let mut pending = None;
     let mut seen = HashSet::new();
@@ -379,6 +381,7 @@ fn m3u(text: &str, url: &Url) -> Vec<Video> {
         if let Some(ext) = line.strip_prefix("#EXTINF:") {
             pending = ext.split_once(',');
         } else if !line.starts_with('#') {
+            index += 1;
             let tag = pending.take();
             let Some(link) = related(url, line) else {
                 continue;
@@ -387,6 +390,7 @@ fn m3u(text: &str, url: &Url) -> Vec<Video> {
                 continue;
             }
             let mut item = Video::for_page(&link);
+            item.info.playlist_position = Some(super::PlaylistPosition { index, count });
             if let Some((duration, name)) = tag {
                 if !name.trim().is_empty() {
                     item.info.title = name.trim().to_string();
@@ -742,6 +746,8 @@ mod tests {
         let items = m3u("#EXTM3U\n#EXTINF:96,A track\ntrack.mp3\ntrack.mp3\nhttps://media.example.org/movie.mp4\nfile:///bad", &url);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].info.title, "A track");
+        assert_eq!(items[0].info.playlist_name("A track.mp3", Default::default()), "01 - A track.mp3");
+        assert_eq!(items[1].info.playlist_name("Movie.mp4", Default::default()), "03 - Movie.mp4");
         assert!(items[0].variants[0].audio_only);
         let nested = m3u("#EXTM3U\nshow.m3u8\nshow.mpd\nshow.mp4", &url);
         assert!(nested[0].deferred && nested[1].deferred && !nested[2].deferred);
@@ -750,6 +756,7 @@ mod tests {
         let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nvideo.ts\n";
         let live = hls_video(live, &url, &[]).unwrap().metadata(0);
         assert!(live.live);
+        assert!(live.playlist_position.is_none());
         assert_eq!((live.duration, live.estimate), (0, None));
     }
 

@@ -30,8 +30,16 @@ pub struct Preferences {
     #[serde(skip)]
     pub audio_languages: Vec<String>,
     pub organize: Organize,
+    pub playlist_names: PlaylistNames,
     pub ffmpeg: String,
     pub extractor: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistNames {
+    #[default]
+    Numbered,
+    Title,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +141,9 @@ pub struct Media {
     pub channel: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub playlist: String,
+    /// Original one-based position, retained when only some entries are selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_position: Option<PlaylistPosition>,
     /// Only the chosen tracks belong in history.
     #[serde(skip)]
     pub captions: Vec<crate::core::tracks::Track>,
@@ -156,7 +167,26 @@ pub struct Media {
     pub format_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistPosition {
+    pub index: u32,
+    pub count: u32,
+}
+
 impl Media {
+    pub fn playlist_name(&self, name: &str, style: PlaylistNames) -> String {
+        if let (PlaylistNames::Numbered, Some(position)) = (style, self.playlist_position) {
+            if position.index > 0 {
+                let width = position.count.max(position.index).to_string().len().max(2);
+                let prefix = format!("{:0width$} - ", position.index);
+                if !name.starts_with(&prefix) {
+                    return format!("{prefix}{name}");
+                }
+            }
+        }
+        name.to_owned()
+    }
+
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }

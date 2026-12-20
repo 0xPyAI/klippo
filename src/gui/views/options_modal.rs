@@ -352,6 +352,10 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
             .on_hover_text("Regular files from the browser or clipboard start at once. Videos wait for your selections.");
         ui.checkbox(&mut s.queue_panel_on_later, "Let me choose a queue when I select Download Later");
         ui.checkbox(&mut s.queue_panel_on_batch, "Let me choose a queue after adding a batch");
+        ui.checkbox(&mut s.reconnect, "Resume interrupted downloads when the connection returns")
+            .on_hover_text("Wait for the network and retry temporary connection failures while Klippo is running.");
+        ui.checkbox(&mut s.auto_refresh_links, "Refresh expiring video links automatically")
+            .on_hover_text("Check the original public video page before a queued or scheduled link expires, or after an expiry error.");
         ui.checkbox(&mut s.ignore_time_changes, "Ignore changes to the file date when resuming");
         ui.checkbox(&mut s.keep_awake, "Keep the computer awake while files download")
             .on_hover_text("Windows does not go to sleep while a download runs. The screen can still turn off.");
@@ -827,6 +831,9 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                 }
                 OptionsSub::Streams => {
                     page_header(ui, PageIcon::Video, "Video streams");
+                    if button(ui, true, "Install or update video tools…").clicked() {
+                        app.helpers.open = true;
+                    }
                     crate::gui::video::settings(ui, &mut s.video);
                     let muted = crate::gui::theme::current(ui.ctx()).text_secondary;
                     ui.checkbox(&mut s.ts_to_mp4, "Save TS video streams as MP4 (H.264 and AAC)")

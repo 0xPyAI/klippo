@@ -38,7 +38,7 @@ impl Row {
         let choice = preset.choice(&video);
         Self { video, choice, selected: true, error: None }
     }
-    fn message(&self, private: bool) -> Option<IpcMessage> {
+    fn message(&self, private: bool, style: video::PlaylistNames) -> Option<IpcMessage> {
         let variant = self.video.variants.get(self.choice)?;
         let media = self.video.metadata(self.choice);
         let title = media.title.replace(['\\', '/'], "_");
@@ -49,7 +49,7 @@ impl Row {
         Some(IpcMessage {
             url: variant.url.clone(),
             hls: variant.stream,
-            filename: Some(http::sanitize_filename(&file)),
+            filename: Some(http::sanitize_filename(&media.playlist_name(&file, style))),
             audio_url: variant.audio.clone(),
             master_url: variant.master.clone(),
             referer,
@@ -73,6 +73,8 @@ pub struct Inspector {
     work: Option<Job<Search>>,
     resolving: usize,
     queue: u32,
+    priority: crate::gui::queues::Priority,
+    playlist_names: video::PlaylistNames,
     private: bool,
     focus: bool,
     automatic: bool,
@@ -133,6 +135,8 @@ pub fn open(app: &mut KlippoApp, ctx: &Context, automatic: bool) {
         resolving: 0,
         error: None,
         queue: app.settings.queues.first().map_or(0, |q| q.id),
+        priority: app.add.priority,
+        playlist_names: app.settings.video.playlist_names,
         private: app.add.private,
         focus: !automatic,
         automatic,
@@ -219,6 +223,7 @@ impl Inspector {
                             if v.info.channel.is_empty() {
                                 v.info.channel.clone_from(&row.video.info.channel);
                             }
+                            v.info.playlist_position = row.video.info.playlist_position;
                             if !row.video.info.playlist.is_empty() {
                                 v.info.playlist.clone_from(&row.video.info.playlist);
                             }
@@ -265,10 +270,11 @@ impl Inspector {
         let mut added = 0;
         let mut skipped = 0;
         let mut first = None;
-        let mut messages = self.rows.iter().filter(|r| r.selected).filter_map(|r| r.message(self.private)).peekable();
+        let mut messages = self.rows.iter().filter(|r| r.selected).filter_map(|r| r.message(self.private, self.playlist_names)).peekable();
         if let Some(msg) = messages.next() {
             if messages.peek().is_none() {
                 app.open_inspected_video(&msg);
+                app.add.priority = self.priority;
                 return;
             }
             first = Some(msg);
@@ -282,6 +288,7 @@ impl Inspector {
             let new = NewDownload {
                 url: msg.url,
                 private: self.private,
+                priority: self.priority,
                 filename: msg.filename.unwrap_or_else(|| "Video.mp4".into()),
                 dir: app.settings.category_dir(category),
                 category,
@@ -321,7 +328,7 @@ fn label(v: &Variant) -> String {
     format!("{quality} · {}{bitrate}", v.ext.to_ascii_uppercase())
 }
 
-fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool) {
+fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool, style: video::PlaylistNames) {
     let look = theme::current(ui.ctx());
     let v = &row.video;
     ui.horizontal(|ui| {
@@ -335,7 +342,7 @@ fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool) {
         ui.allocate_ui_with_layout(egui::vec2(text_width, 48.), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(text_width);
             let title = ui
-                .add(egui::Label::new(RichText::new(&v.info.title).font(theme::semibold(14.))).truncate().sense(egui::Sense::click()))
+                .add(egui::Label::new(RichText::new(v.info.playlist_name(&v.info.title, style)).font(theme::semibold(14.))).truncate().sense(egui::Sense::click()))
                 .on_hover_text(&v.info.title);
             if title.clicked() {
                 row.selected = !row.selected;
@@ -532,6 +539,9 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                         row.selected = false;
                     }
                 }
+                if view.rows.iter().any(|row| row.video.info.playlist_position.is_some()) {
+                    super::playlist_numbering(ui, &mut view.playlist_names);
+                }
                 if view.rows.len() >= discover::MAX_ENTRIES {
                     note(ui, "Showing the first 200 entries");
                 }
@@ -542,7 +552,7 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                 view.rows.len(),
                 |ui, range| {
                     for i in range {
-                        ui.push_id(i, |ui| row_ui(ui, &mut view.rows[i], app, view.private));
+                        ui.push_id(i, |ui| row_ui(ui, &mut view.rows[i], app, view.private, view.playlist_names));
                     }
                 },
             );
@@ -606,7 +616,8 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                         }
                     });
                     name_combo(&combo, "Queue", selected);
-                    note(ui, "Use category folders and skip existing downloads.");
+                    crate::gui::views::dialog_ui::priority_picker(ui, &mut view.priority);
+                    note(ui, "Skip duplicates.");
                 });
             }
         }
@@ -714,13 +725,21 @@ mod tests {
             ..Default::default()
         };
         let row = Row::new(video, &SitePreset { quality: Quality::Hd, ..Default::default() });
-        let msg = row.message(true).unwrap();
+        let msg = row.message(true, Default::default()).unwrap();
         assert_eq!(msg.filename.as_deref(), Some("Music _ demo.mp4"));
         assert_eq!(msg.url, "https://cdn.example/low");
         assert_eq!(msg.media.estimate, Some(900));
         assert_eq!(msg.audio_url.as_deref(), Some("https://cdn.example/sound"));
         assert!(msg.cookies.is_none());
         assert!(msg.private && msg.hls);
-        assert!(Row::new(Video::default(), &SitePreset::default()).message(false).is_none());
+        let mut row = row;
+        row.video.info.playlist_position = Some(video::PlaylistPosition { index: 2, count: 6 });
+        let named = row.message(true, Default::default()).unwrap();
+        assert_eq!(named.filename.as_deref(), Some("02 - Music _ demo.mp4"));
+        assert_eq!(named.media.title, "Music / demo");
+        row.video.info.title = "Long".repeat(80);
+        let long = row.message(false, Default::default()).unwrap().filename.unwrap();
+        assert!(long.starts_with("02 - ") && long.ends_with(".mp4") && long.chars().count() <= 200);
+        assert!(Row::new(Video::default(), &SitePreset::default()).message(false, Default::default()).is_none());
     }
 }

@@ -188,6 +188,8 @@ impl KlippoApp {
             || self.file_hashes.values().any(|s| matches!(s, HashState::Computing))
         {
             Some("Pause transfers, stop queues and finish file checks or browser imports before restoring.")
+        } else if self.helpers.busy() {
+            Some("Finish or cancel video tool updates before restoring.")
         } else if self.converting() || self.site_grabber.running() || self.preview.is_some() || self.refresh.is_some() {
             Some("Finish media work and close previews and link refresh before restoring.")
         } else if self.settings_backup.is_some()
@@ -256,6 +258,8 @@ impl KlippoApp {
         self.queue_did_work.clear();
         self.queue_last_start.clear();
         self.queue_skip.clear();
+        self.helpers = Default::default();
+        self.recovery = Default::default();
         self.retry_not_before.clear();
         self.sync_fresh.clear();
         self.sync_tally.clear();

@@ -177,6 +177,7 @@ pub(super) enum TableAction {
     CopyLink,
     ShowProgress,
     ShowProperties,
+    Priority(crate::gui::queues::Priority),
     MoveToQueue(u32),
     RemoveFromQueue,
     Delete,
@@ -322,6 +323,7 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
             }
             TableAction::ShowProgress => app.show_progress_window(id),
             TableAction::ShowProperties => app.show_file_properties_dialog = Some(id),
+            TableAction::Priority(p) => app.set_priority(&targets, p),
             TableAction::MoveToQueue(q) => app.set_queue(&targets, Some(q)),
             TableAction::RemoveFromQueue => app.set_queue(&targets, None),
             TableAction::Delete => app.request_delete(targets),
@@ -396,6 +398,9 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                     let mut status = item.display_status();
                                     if !item.saving_chapters() && item.total_size.is_some() && (item.status.is_active() || item.status == DownloadStatus::Paused) {
                                         status = format!("{status}  {:.0}%", item.progress_fraction() * 100.);
+                                    }
+                                    if item.priority != Default::default() {
+                                        status.push_str(&format!(" · {}", item.priority.label()));
                                     }
                                     let label = ui.add(egui::Label::new(RichText::new(status).color(color)).truncate());
                                     if let Some(when) = item.schedule {
@@ -497,6 +502,14 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
     pick(ui, action, id, item.can_stop(), if item.media.live { "Stop & save recording" } else { "Stop download" }, TableAction::Stop);
     if item.can_schedule() {
         pick(ui, action, id, true, if item.schedule.is_some() { "Edit schedule…" } else { "Schedule download…" }, TableAction::Schedule);
+    }
+    if !item.media.live {
+        ui.menu_button("Priority", |ui| {
+            for p in crate::gui::queues::Priority::ALL {
+                let marker = if p == item.priority { "• " } else { "" };
+                pick(ui, action, id, true, &format!("{marker}{}", p.label()), TableAction::Priority(p));
+            }
+        });
     }
     pick(ui, action, id, !item.status.is_active(), "Redownload", TableAction::Redownload);
     let refreshable = crate::gui::refresh::refreshable(item);

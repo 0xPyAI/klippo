@@ -194,6 +194,10 @@ fn parse_entry(data: &Value, original: &Url, flat: bool, languages: &[String]) -
     (!video.variants.is_empty()).then_some(video)
 }
 
+fn positive(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| value.as_str()?.parse().ok()).filter(|n| *n > 0)
+}
+
 fn parse_with_languages(data: &[u8], base: &Url, languages: &[String]) -> Result<Vec<Video>, String> {
     let result: Value = serde_json::from_slice(data).map_err(|_| "The video helper returned an invalid response.")?;
     if protected(&result) {
@@ -202,8 +206,15 @@ fn parse_with_languages(data: &[u8], base: &Url, languages: &[String]) -> Result
     let videos: Vec<_> = if let Some(entries) = result["entries"].as_array() {
         let title = super::clean_text(field(&result, "title"), 160);
         let channel = super::clean_text(field(&result, "channel"), 120);
-        entries.iter().take(MAX_ENTRIES).filter_map(|item| {
+        let count = positive(&result["playlist_count"]).or_else(|| positive(&result["n_entries"]))
+            .unwrap_or(0).max(entries.len() as u32);
+        let count = entries.iter().take(MAX_ENTRIES).filter_map(|entry| positive(&entry["playlist_index"])).fold(count, u32::max);
+        entries.iter().take(MAX_ENTRIES).enumerate().filter_map(|(i, item)| {
             let mut video = parse_entry(item, base, true, languages)?;
+            video.info.playlist_position = Some(super::PlaylistPosition {
+                index: positive(&item["playlist_index"]).unwrap_or(i as u32 + 1),
+                count,
+            });
             if video.info.playlist.is_empty() {
                 video.info.playlist.clone_from(&title);
             }
@@ -375,5 +386,18 @@ mod tests {
         assert!(v[0].deferred);
         assert_eq!(v[0].info.duration, 70);
         assert_eq!(v[1].info.page, "https://video.example.org/two");
+        assert_eq!(v[1].info.playlist_name("Two.mp4", Default::default()), "04 - Two.mp4");
+    }
+
+    #[test]
+    fn explicit_playlist_positions_and_width_survive_filtering_and_a_reload() {
+        use crate::core::video::{Media, PlaylistNames};
+        let url = Url::parse("https://video.example.org/playlist").unwrap();
+        let v = parse(br#"{"playlist_count":150,"entries":[null,{"url":"/a","playlist_index":"7"},{"url":"/b","playlist_index":0}]}"#, &url).unwrap();
+        let media: Media = serde_json::from_slice(&serde_json::to_vec(&v[0].metadata(0)).unwrap()).unwrap();
+        assert_eq!(media.playlist_name("A.mp4", Default::default()), "007 - A.mp4");
+        assert_eq!(media.playlist_name("007 - A.mp4", Default::default()), "007 - A.mp4");
+        assert_eq!(media.playlist_name("A.mp4", PlaylistNames::Title), "A.mp4");
+        assert_eq!(v[1].info.playlist_name("B.mp4", Default::default()), "003 - B.mp4");
     }
 }

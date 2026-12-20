@@ -39,6 +39,7 @@ suppaftp = "12"
 socks = "0.3"
 getrandom = "0.3"
 tempfile = "3"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 same-file = "1"
 # BitTorrent and magnet links (core/torrent.rs).
 librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"] }
@@ -53,6 +54,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Media_Audio",
     "Win32_System_Registry",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_Graphics_Dwm",
@@ -73,9 +75,6 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [build-dependencies]
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[dev-dependencies]
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [patch.crates-io]

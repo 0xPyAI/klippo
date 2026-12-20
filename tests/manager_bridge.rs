@@ -84,6 +84,7 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         speed_limit_bps: 0,
         request: RequestOptions::default(),
         fresh: false,
+        protect_partial: false,
         max_retries: 3,
         ignore_time_changes: true,
         set_file_time: false,
@@ -198,6 +199,36 @@ fn bridge_reports_speed_pauses_resumes_and_removes() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(!target.exists());
+}
+
+#[test]
+fn automatic_resume_waits_for_the_same_version_before_reusing_bytes() {
+    let data = Arc::new(b"unchanged file".to_vec());
+    let wrong = serve(Arc::new(b"short".to_vec()));
+    let original = serve(data.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("partial.bin");
+    let mut part = klippo::core::Segment::new(0, 0, data.len() as u64 - 1);
+    part.current_offset = 4;
+    std::fs::write(&target, &data[..4]).unwrap();
+    let saved = ResumeManager::new(&target);
+    saved.save_state("", Some(data.len() as u64), None, None, &[part]).unwrap();
+
+    let bridge = DownloadManagerBridge::new();
+    let mut req = request(1, &format!("{wrong}/file"), target.clone());
+    req.protect_partial = true;
+    bridge.start_download(req.clone());
+    assert!(wait(&bridge, Duration::from_secs(5), |ev| {
+        assert!(!matches!(ev, GuiEvent::Progress { downloaded: 0, .. } | GuiEvent::Completed { .. }));
+        matches!(ev, GuiEvent::StatusChanged { status: DownloadStatus::Failed, error: Some(e), .. } if e.contains("saved parts"))
+    }));
+    assert_eq!(std::fs::read(&target).unwrap(), data[..4]);
+    assert!(saved.exists());
+    req.url = format!("{original}/file");
+    bridge.start_download(req);
+    assert!(wait(&bridge, Duration::from_secs(5), |ev| matches!(ev, GuiEvent::Completed { .. })));
+    assert_eq!(std::fs::read(&target).unwrap(), *data);
+    assert!(!saved.exists());
 }
 
 #[test]

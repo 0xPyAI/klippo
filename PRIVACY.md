@@ -105,6 +105,12 @@ files are kept. Manage the extension itself in your browser.
   find titles, formats, durations and sizes. Inspection uses the configured
   proxy and user agent without sending saved site passwords or browser
   cookies. The download itself can use credentials for the original site.
+- Automatic video link refresh can revisit a public source page and
+  check replacement media links. It skips private downloads, browser
+  cookies, form submissions and known signed-in sources. Automatic
+  reconnection uses Windows connectivity information and retries the
+  original transfer. It makes no separate request to a connectivity test
+  service. Turn either feature off in **Settings > Downloads**.
 - When you inspect or add a video, Klippo may fetch a poster from the
   page's image host. Selecting **Private download** disables new poster
   requests. The list can also generate thumbnails from local media.
@@ -123,10 +129,17 @@ files are kept. Manage the extension itself in your browser.
   **Download update** retrieves the Windows installer from `github.com` and
   GitHub's release asset servers. GitHub sees your IP address and Klippo
   version. These requests exclude browser cookies, saved site logins and
-  your download list. The weekly check never downloads or installs updates.
+  your download list. The weekly Klippo app check only checks for new versions.
   Verified installers are staged in Klippo's temporary data folder. Choosing
   **Discard** removes the staged copy. After Windows Installer takes over,
   Klippo removes leftover update files older than one day on a later start.
+- **Tasks > Video tools** contacts GitHub for yt-dlp and FFmpeg release
+  information and downloads. These requests include the Klippo version
+  and your IP address. They omit browser cookies, site logins and download
+  history. The separate weekly tool update option starts off. If enabled,
+  it downloads and updates eligible Klippo copies in the app data folder.
+  Binaries are excluded from profile backups. Selecting the uninstall
+  option to remove app data also removes those copies.
 - For a torrent (a magnet link or a .torrent file that you download): its
   trackers, the other computers that share it (peers), and, when DHT is on
   in Options > Downloads > BitTorrent, the nodes of the DHT network. They

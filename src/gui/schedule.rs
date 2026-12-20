@@ -104,6 +104,7 @@ impl DownloadItem {
     pub fn schedule_start(&mut self, schedule: Option<Schedule>) {
         self.schedule = schedule;
         if schedule.is_some() {
+            self.recovery = Default::default();
             self.queue = None;
             self.legacy_in_queue = false;
             self.retries_done = 0;
@@ -121,6 +122,9 @@ impl DownloadItem {
     }
 
     pub fn display_status(&self) -> String {
+        if let Some(label) = self.recovery.label() {
+            return label.to_string();
+        }
         if self.repairing {
             return "Repairing video".into();
         }
@@ -134,8 +138,9 @@ impl DownloadItem {
 impl KlippoApp {
     pub(super) fn scheduled_downloads_tick(&mut self, now: i64) {
         // A stopped transfer may finish pausing after it was scheduled.
-        let due: Vec<_> =
-            self.downloads.iter().filter(|d| d.due(now) && !self.refresh.as_ref().is_some_and(|r| r.id == d.id)).map(|d| d.id).collect();
+        let due = super::queues::ordered_ids(
+            self.downloads.iter().filter(|d| d.due(now) && !self.refresh.as_ref().is_some_and(|r| r.id == d.id))
+        );
         for id in due {
             if self.limit_reached() {
                 break;

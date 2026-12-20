@@ -289,32 +289,32 @@ fn files_tab(app: &mut KlippoApp, qid: u32, idx: usize, ui: &mut Ui) {
         ui.add(egui::DragValue::new(&mut app.settings.queues[idx].simultaneous).range(1..=10));
         ui.label("files at the same time");
     });
-    let ids: Vec<u64> = app.downloads.iter().filter(|d| d.queue == Some(qid)).map(|d| d.id).collect();
-    let rows: Vec<[String; 4]> = ids
+    let ids = crate::gui::queues::ordered_ids(app.downloads.iter().filter(|d| d.queue == Some(qid)));
+    let rows: Vec<[String; 5]> = ids
         .iter()
         .filter_map(|id| app.item(*id))
-        .map(|d| [d.filename.clone(), d.size_string(), d.status_string(), d.eta_string()])
+        .map(|d| [d.filename.clone(), d.priority.label().into(), d.size_string(), d.status_string(), d.eta_string()])
         .collect();
     let sel_id = egui::Id::new(("queue_files_sel", qid));
-    let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id)).flatten();
+    let selected: Option<u64> = ui.data(|d| d.get_temp(sel_id));
+    let mut sel = ids.iter().position(|id| Some(*id) == selected);
     ui.horizontal_top(|ui| {
         ui.allocate_ui(egui::vec2(ui.available_width() - 80.0, 300.0), |ui| {
-            list_view(ui, "queue_files", &[("File Name", 130.0), ("Size", 60.0), ("Status", 60.0), ("Time left", 55.0)], rows.len(), 300.0, &mut sel, |ui, row, col| {
+            list_view(ui, "queue_files", &[("File Name", 110.), ("Priority", 58.), ("Size", 54.), ("Status", 62.), ("Time left", 55.)], rows.len(), 300.0, &mut sel, |ui, row, col| {
                 ui.label(&rows[row][col]);
             });
         });
         ui.vertical(|ui| {
             let picked = sel.and_then(|i| ids.get(i).copied());
-            if button(ui, picked.is_some() && sel != Some(0), "Move up").clicked() {
+            let same = |i: usize, j: usize| rows.get(j).is_some_and(|r| r[1] == rows[i][1]);
+            if button(ui, sel.is_some_and(|i| i > 0 && same(i, i - 1)), "Move up").clicked() {
                 if let Some(id) = picked {
                     app.move_in_queue(id, true);
-                    sel = sel.map(|i| i - 1);
                 }
             }
-            if button(ui, picked.is_some() && sel.is_some_and(|i| i + 1 < ids.len()), "Move down").clicked() {
+            if button(ui, sel.is_some_and(|i| same(i, i + 1)), "Move down").clicked() {
                 if let Some(id) = picked {
                     app.move_in_queue(id, false);
-                    sel = sel.map(|i| i + 1);
                 }
             }
             if button(ui, picked.is_some(), "Remove").on_hover_text("Remove the file from this queue").clicked() {
@@ -325,5 +325,18 @@ fn files_tab(app: &mut KlippoApp, qid: u32, idx: usize, ui: &mut Ui) {
             }
         });
     });
-    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+    if let Some(id) = sel.and_then(|i| ids.get(i)).copied() {
+        ui.data_mut(|d| d.insert_temp(sel_id, id));
+        if let Some(mut priority) = app.item(id).map(|d| d.priority) {
+            ui.horizontal_wrapped(|ui| {
+                super::dialog_ui::priority_picker(ui, &mut priority);
+                ui.label("Move files within the same priority.");
+            });
+            if app.item(id).is_some_and(|d| d.priority != priority) {
+                app.set_priority(&[id], priority);
+            }
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<u64>(sel_id));
+    }
 }

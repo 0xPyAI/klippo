@@ -1,5 +1,7 @@
 //! Helpers are opt-in local programs. Never resolve an executable relative to a
 //! download directory or use a shell to interpret a media name.
+pub(crate) mod managed;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -21,6 +23,11 @@ fn locate_with(configured: &str, name: &str, env: impl Fn(&str) -> Option<OsStri
     if !configured.is_empty() {
         let p = PathBuf::from(configured);
         return valid(&p).then_some(p);
+    }
+    if cfg!(windows) {
+        if let Some(path) = env("APPDATA").and_then(|root| managed::locate(&PathBuf::from(root).join("Klippo"), name)) {
+            return Some(path);
+        }
     }
     let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = env("PATH").unwrap_or_default();

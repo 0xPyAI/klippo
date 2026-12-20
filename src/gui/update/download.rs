@@ -38,14 +38,7 @@ impl Package {
         if assets.next().is_some() || asset["state"] != "uploaded" || !(1..=MAX_BYTES).contains(&size) {
             return None;
         }
-        let hex = asset["digest"].as_str()?.strip_prefix("sha256:")?;
-        if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        let mut digest = [0; 32];
-        for (i, byte) in digest.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-        }
+        let digest = sha256_digest(asset["digest"].as_str()?)?;
         let package = Self { version: version.into(), size, digest };
         (asset["browser_download_url"] == package.url()).then_some(package)
     }
@@ -132,6 +125,18 @@ impl Transfer {
     }
 }
 
+pub(super) fn sha256_digest(value: &str) -> Option<[u8; 32]> {
+    let hex = value.strip_prefix("sha256:")?;
+    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
 fn trusted_redirect(url: &url::Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
@@ -140,7 +145,7 @@ fn trusted_redirect(url: &url::Url) -> bool {
         && matches!(url.host_str(), Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
 }
 
-async fn fetch(package: &Package, options: &RequestOptions, received: &AtomicU64, ctx: &egui::Context) -> Result<Vec<u8>, String> {
+pub(super) fn release_client(options: &RequestOptions) -> Result<reqwest::Client, String> {
     let policy =
         Policy::custom(
             |attempt| {
@@ -151,7 +156,11 @@ async fn fetch(package: &Package, options: &RequestOptions, received: &AtomicU64
                 }
             },
         );
-    let client = options.client_with_redirects(policy).map_err(|_| "Check the network proxy settings.")?;
+    options.client_with_redirects(policy).map_err(|_| "Check the network proxy settings.".into())
+}
+
+async fn fetch(package: &Package, options: &RequestOptions, received: &AtomicU64, ctx: &egui::Context) -> Result<Vec<u8>, String> {
+    let client = release_client(options)?;
     let response = client
         .get(package.url())
         .header("User-Agent", format!("Klippo/{CURRENT}"))

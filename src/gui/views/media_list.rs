@@ -205,6 +205,9 @@ pub(super) fn source(item: &DownloadItem) -> String {
     let ext =
         std::path::Path::new(&item.filename).extension().and_then(|s| s.to_str()).filter(|s| s.len() <= 8).map(str::to_ascii_uppercase);
     let mut format = kind.map(str::to_owned).or(ext).unwrap_or_else(|| item.category.name());
+    if item.priority != Default::default() {
+        format = format!("{} priority  ·  {format}", item.priority.label());
+    }
     if item.private {
         format = format!("Private  ·  {format}");
     }
@@ -221,6 +224,17 @@ fn status_cell(ui: &Ui, rect: Rect, item: &DownloadItem, look: &Theme) {
     use DownloadStatus::*;
     let color = status_color(look, item.status);
     let p = ui.painter();
+    if let Some(label) = item.recovery.label() {
+        let short = if item.recovery.offline() && rect.width() < 135. { "Offline" } else { label };
+        text_line(p, top_line(rect), short, theme::semibold(12.5), color);
+        let hint = if item.downloaded_bytes > 0 {
+            format!("{} saved", crate::gui::state::format_bytes(item.downloaded_bytes))
+        } else {
+            "Pause to stop".into()
+        };
+        text_line(p, bottom_line(rect), &hint, FontId::proportional(12.), look.text_secondary);
+        return;
+    }
     let label = if item.repairing { "Repairing video" } else { item.status.display_text() };
     if let Some(when) = item.schedule {
         text_line(p, top_line(rect), "Scheduled", theme::semibold(12.5), look.accent);
