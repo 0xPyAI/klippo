@@ -49,6 +49,22 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
                 ui.close_menu();
             }
             ui.separator();
+            if ui.button("Scheduled downloads…").clicked() {
+                app.schedule_dialog = Some(Default::default());
+                ui.close_menu();
+            }
+            if ui.button("Download statistics…").clicked() {
+                app.statistics.open = true;
+                ui.close_menu();
+            }
+            if ui.button("Find duplicate videos…").clicked() {
+                app.find_duplicate_videos(ui.ctx());
+                ui.close_menu();
+            }
+            if ui.button("Backup and restore…").clicked() {
+                app.backup = Some(Default::default());
+                ui.close_menu();
+            }
             ui.menu_button("Export", |ui| {
                 crate::gui::theme::menu_style(ui);
                 let scope = if app.selection.len() > 1 { ExportScope::Selected } else { ExportScope::All };
@@ -395,6 +411,10 @@ pub fn render_menu_bar(app: &mut KlippoApp, ui: &mut Ui, compact: bool) {
                     let tip = limit.as_deref().unwrap_or("Set a speed limit");
                     if ui.button(egui::RichText::new(speed).font(theme::semibold(12.5)).color(color)).on_hover_text(tip).clicked() {
                         app.show_speed_limiter_dialog = true;
+                    }
+                    if !app.settings.show_status_bar && ui.available_width() > 270. && app.statistics.graph(ui, None, true)
+                        .on_hover_text("Download statistics · Last 60 seconds, excluding private transfers").clicked() {
+                        app.statistics.open = true;
                     }
                     let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
                     Icon::Download.paint(ui.painter(), r, color);

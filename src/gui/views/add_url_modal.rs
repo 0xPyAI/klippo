@@ -269,6 +269,23 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                 && matches!(app.add.torrent, TorrentProbe::Done(ref i) if i.files.len() > 1)
                 && !app.add.torrent_choice.contains(&true);
             let valid = url_ok(&app.add.url) && !app.add.filename.trim().is_empty() && !no_files && chapters_ok;
+            if app.add.media.live || app.add.early_done.is_some() {
+                app.add.schedule = None;
+            }
+            if let Some(form) = &mut app.add.schedule {
+                ui.separator();
+                let selected = form.fields(ui, app.add.private);
+                right_buttons(ui, |ui| {
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (primary_button(ui, valid && selected.is_some(), "Schedule download").clicked() || enter) && valid {
+                        submit = selected.map(StartMode::Scheduled);
+                    }
+                    if button(ui, true, "Back").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        app.add.schedule = None;
+                    }
+                });
+                return;
+            }
             ui.horizontal(|ui| {
                 right_buttons(ui, |ui| {
                     let live = app.add.media.live;
@@ -303,12 +320,18 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                             }
                         }
                     });
+                    if button(ui, valid && !live && app.add.early_done.is_none(), "Schedule…").clicked() {
+                        if let Some(id) = app.add.started_id {
+                            app.pause_download(id);
+                        }
+                        app.add.schedule = Some(Default::default());
+                    }
                     if button(ui, true, "Cancel").clicked() {
                         cancel = true;
                     }
                 });
             });
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid && submit.is_none() {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid && submit.is_none() && app.add.schedule.is_none() {
                 submit = Some(StartMode::Now);
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -429,6 +452,9 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
                 }
             });
             name_combo(&combo, "Audio language", &current);
+            if let Some(track) = found.audio.get(app.add.audio_choice) {
+                app.add.media.audio_language = crate::core::video::clean_text(&track.lang, 48);
+            }
         });
     }
     if !app.add.media.live && app.add.media.selected_chapters() == 0 && !found.subtitles.is_empty() {
@@ -437,12 +463,30 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
             ui.add_sized([label_w, 20.0], egui::Label::new("Subtitles"));
             let chosen: Vec<String> =
                 found.subtitles.iter().zip(&app.add.subtitle_choice).filter(|(_, on)| **on).map(|(t, _)| t.label()).collect();
-            let summary = if chosen.is_empty() { "None".to_string() } else { chosen.join(", ") };
+            let summary = match chosen.len() {
+                0 => "None".to_string(),
+                1 | 2 if chosen.join(", ").chars().count() < 34 => chosen.join(", "),
+                n => format!("{n} of {} subtitle tracks", found.subtitles.len()),
+            };
             let combo = egui::ComboBox::from_id_salt("dfi_subtitles")
                 .width(300.0)
                 .selected_text(&summary)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("All").clicked() {
+                            app.add.subtitle_choice.fill(true);
+                        }
+                        if ui.small_button("None").clicked() {
+                            app.add.subtitle_choice.fill(false);
+                        }
+                        if ui.small_button("Use settings").clicked() {
+                            let selected = app.settings.subtitle_langs()
+                                .map(|langs| crate::core::tracks::choose_subtitles(&found.subtitles, &langs)).unwrap_or_default();
+                            app.add.subtitle_choice = found.subtitles.iter().map(|t| selected.contains(t)).collect();
+                        }
+                    });
+                    ui.separator();
                     for (t, on) in found.subtitles.iter().zip(app.add.subtitle_choice.iter_mut()) {
                         ui.checkbox(on, t.label());
                     }
@@ -573,6 +617,8 @@ fn notes(app: &mut KlippoApp, ui: &mut egui::Ui) {
                 ui.checkbox(&mut app.add.dup_remember, "Remember this choice for identical links");
             }
         });
+    } else if let Some(other) = app.similar_video(&app.add.media, app.add.private, app.add.started_id) {
+        note(ui, &format!("Possible duplicate of “{}” based on title, channel and duration. Continuing will save a separate copy.", other.filename));
     }
 }
 

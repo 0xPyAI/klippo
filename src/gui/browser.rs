@@ -19,6 +19,10 @@ pub(super) struct BrowserTransfers {
 }
 
 impl BrowserTransfers {
+    pub(super) fn importing(&self) -> bool {
+        !self.imports.is_empty()
+    }
+
     pub(super) fn reserved(&self, path: &Path) -> bool {
         self.imports.iter().any(|item| item.job.target == path)
     }

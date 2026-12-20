@@ -55,6 +55,7 @@
       videoId: r.videoDetails.videoId,
       title: r.videoDetails.title || "",
       channel: r.videoDetails.author || "",
+      playlist: playlistTitle(r.videoDetails.videoId),
       poster: r.videoDetails.thumbnail?.thumbnails?.at(-1)?.url || "",
       lengthSeconds,
       isLive,
@@ -70,6 +71,25 @@
     if (!n) return "";
     if (n.simpleText) return String(n.simpleText);
     return Array.isArray(n.runs) ? n.runs.map((x) => x.text || "").join("") : "";
+  }
+
+  // A previous playlist can remain in the page after in-place navigation.
+  // Only send a title when the playlist and current video both match.
+  function playlistTitle(videoId) {
+    const list = new URL(location.href).searchParams.get("list");
+    if (!list) return "";
+    let current;
+    try { current = document.querySelector?.("ytd-watch-flexy")?.data; } catch {}
+    for (const page of [current, window.ytInitialData]) {
+      const panel = page?.contents?.twoColumnWatchNextResults?.playlist?.playlist;
+      if (panel?.playlistId !== list) continue;
+      const playing = page.currentVideoEndpoint?.watchEndpoint?.videoId
+        || panel.contents?.[panel.currentIndex]?.playlistPanelVideoRenderer?.videoId;
+      if (playing !== videoId) continue;
+      const title = typeof panel.title === "string" ? panel.title : textOf(panel.title);
+      if (title) return title.trim().slice(0, 160);
+    }
+    return "";
   }
 
   // Prefer the player bar's authored chapters, then automatic chapters.

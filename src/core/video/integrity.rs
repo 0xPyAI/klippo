@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
+mod repair;
+pub use repair::Repair;
+pub(crate) use repair::Candidate;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     Off,
@@ -71,14 +75,24 @@ fn inspect(data: &Value, expected: u64, audio: Option<bool>) -> Result<Tracks, S
 }
 
 impl Check {
+    pub(crate) fn available(configured: &str) -> bool {
+        ffmpeg::probe(configured).is_some()
+    }
+
     pub async fn run(&self, path: &Path) -> Result<String, String> {
-        let Some(mut probe) = ffmpeg::probe(&self.ffmpeg) else {
+        if !Self::available(&self.ffmpeg) {
             return if self.mode == Mode::Quick {
                 Ok("Playback not checked. Install FFmpeg and FFprobe to enable checks.".into())
             } else {
                 Err("Full playback check needs FFmpeg with FFprobe. Check Video streams settings.".into())
             };
         };
+        let tracks = self.read_tracks(path).await?;
+        self.verify(path, tracks).await
+    }
+
+    async fn read_tracks(&self, path: &Path) -> Result<Tracks, String> {
+        let mut probe = ffmpeg::probe(&self.ffmpeg).ok_or("Repair requires FFmpeg and FFprobe.")?;
         ffmpeg::check_file(path)?;
         probe
             .args([
@@ -92,9 +106,12 @@ impl Check {
             .arg(path);
         let data = tools::capture(&mut probe, 256 * 1024, 30, "FFprobe").await?;
         let metadata = serde_json::from_slice(&data).map_err(|_| "Could not read track information.")?;
-        let tracks = inspect(&metadata, self.duration, self.audio)?;
+        inspect(&metadata, self.duration, self.audio)
+    }
+
+    async fn verify(&self, path: &Path, tracks: Tracks) -> Result<String, String> {
         let full = self.mode == Mode::Full;
-        let decoded = self.decode(path, 0., full).await?;
+        let decoded = self.decode(path, 0., full, false).await?;
         let mut summary = if full {
             if let Some(actual) = decoded {
                 check_duration(self.duration as f64, actual, "playback")?;
@@ -104,7 +121,7 @@ impl Check {
             }
             "Full playback check passed".to_owned()
         } else if let Some(length) = tracks.seconds.or_else(|| (self.duration > 0).then_some(self.duration as f64)).filter(|n| *n > 3.) {
-            self.decode(path, length - 2., false).await?;
+            self.decode(path, length - 2., false, false).await?;
             "Start and end samples passed".to_owned()
         } else {
             "Opening sample passed".to_owned()
@@ -115,13 +132,16 @@ impl Check {
         Ok(summary)
     }
 
-    async fn decode(&self, path: &Path, start: f64, full: bool) -> Result<Option<f64>, String> {
+    async fn decode(&self, path: &Path, start: f64, full: bool, video_only: bool) -> Result<Option<f64>, String> {
         let mut cmd = ffmpeg::decoder(&self.ffmpeg)?;
         cmd.args(["-xerror", "-err_detect", "explode", "-nostats", "-stats_period", "30", "-progress", "pipe:1"]);
         if start > 0. {
             cmd.args(["-ss", &format!("{start:.3}")]);
         }
-        cmd.arg("-i").arg(path).args(["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn"]);
+        cmd.arg("-i").arg(path).args(["-map", "0:V:0", "-sn", "-dn"]);
+        if !video_only {
+            cmd.args(["-map", "0:a:0?"]);
+        }
         if !full {
             cmd.args(["-t", "3"]);
         }

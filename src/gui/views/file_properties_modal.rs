@@ -276,6 +276,11 @@ pub fn render_file_properties_modal(app: &mut KlippoApp, ctx: &Context) {
                     ui.add(egui::Label::new(report).wrap());
                     ui.end_row();
                 }
+                if let Some(original) = &item.repaired_from {
+                    ui.label("Original kept");
+                    ui.add(egui::Label::new(original.display().to_string()).wrap().selectable(true));
+                    ui.end_row();
+                }
                 ui.label("Checksum");
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("prop_algo").width(92.0).selected_text(buffer.algo.label()).show_ui(ui, |ui| {

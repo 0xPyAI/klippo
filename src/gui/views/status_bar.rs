@@ -39,6 +39,11 @@ pub fn render_status_bar(app: &mut KlippoApp, ui: &mut Ui) {
         if let Some(limit) = app.limit_text() {
             ui.label(RichText::new(limit).size(12.).color(look.warning));
         }
-        ui.label(RichText::new(total_speed(app)).font(theme::semibold(12.)));
+        let graph = app.statistics.graph(ui, None, true).on_hover_text("Download statistics · Last 60 seconds, excluding private transfers");
+        let speed = ui.add(egui::Label::new(RichText::new(total_speed(app)).font(theme::semibold(12.))).sense(egui::Sense::click()))
+            .on_hover_text("Open download statistics");
+        if graph.clicked() || speed.clicked() {
+            app.statistics.open = true;
+        }
     });
 }

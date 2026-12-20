@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_head.js", "transfe
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026121901;
+const EXTENSION_BUILD = 2026122001;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -1761,6 +1761,7 @@ async function downloadYoutube(tabId, key) {
       media_type: "youtube",
       media: {
         page: url, title: name, channel: yt.info.channel || "", poster: yt.info.poster || "",
+        playlist: yt.info.playlist || "",
         height: video?.height || 0, audio_only: !video, estimate: youtubeSize(yt.info, video, audio),
         duration: Math.round(yt.info.lengthSeconds || 0),
         chapters: yt.info.chapters || [],
@@ -1962,7 +1963,8 @@ async function handleMessage(msg, sender) {
         .filter(c => typeof c?.title === "string" && Number.isSafeInteger(c.start_ms) && c.start_ms >= 0 &&
           Number.isSafeInteger(c.end_ms) && c.end_ms > c.start_ms && c.end_ms <= info.lengthSeconds * 1000)
         .map(c => ({ title: c.title.slice(0, 160), start_ms: c.start_ms, end_ms: c.end_ms })) : [];
-      yt.info = { ...info, chapters };
+      const playlist = typeof info.playlist === "string" ? info.playlist.slice(0, 160).replace(/[\x00-\x1f]/g, "").trim() : "";
+      yt.info = { ...info, chapters, playlist };
       if (info.isLive && !info.drm && info.liveManifest) {
         try {
           const url = new URL(info.liveManifest);

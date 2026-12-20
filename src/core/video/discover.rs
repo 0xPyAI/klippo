@@ -57,6 +57,9 @@ impl Video {
         if let Some(format) = self.variants.get(i) {
             info.height = format.height;
             info.audio_only = format.audio_only;
+            if !format.language.is_empty() {
+                info.audio_language.clone_from(&format.language);
+            }
             info.expects_audio = format.audio.as_ref().map(|_| true).or(format.expects_audio).or(info.expects_audio);
             let millis = if self.duration_ms > 0 { self.duration_ms } else { info.duration.saturating_mul(1000) };
             let projected = if format.peak_only { None } else { estimate(format.bandwidth, millis) };

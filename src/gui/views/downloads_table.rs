@@ -21,6 +21,7 @@ fn matches_download(d: &DownloadItem, category: CategoryFilter, status: Option<D
             || d.filename.to_lowercase().contains(query)
             || d.description.to_lowercase().contains(query)
             || d.media.channel.to_lowercase().contains(query)
+            || d.media.playlist.to_lowercase().contains(query)
             || d.media.title.to_lowercase().contains(query)
             || d.media.quality_text().to_lowercase().contains(query)
             || d.media.page.to_lowercase().contains(query)
@@ -160,11 +161,14 @@ impl KlippoApp {
 pub(super) enum TableAction {
     PauseOne,
     ResumeOne,
+    Schedule,
     Open,
     OpenWith,
     OpenFolder,
     Preview,
     CheckVideo,
+    RepairVideo,
+    StopRepair,
     Convert,
     Resume,
     Stop,
@@ -279,8 +283,11 @@ pub fn render_downloads_table(app: &mut KlippoApp, ui: &mut Ui) {
         match act {
             TableAction::PauseOne => app.pause_download(id),
             TableAction::ResumeOne => app.resume_download(id),
+            TableAction::Schedule => app.edit_schedule(id),
             TableAction::Preview => app.preview_video(id, ui.ctx()),
             TableAction::CheckVideo => app.check_saved_video(id),
+            TableAction::RepairVideo => app.repair_saved_video(id),
+            TableAction::StopRepair => app.stop_repair(id),
             TableAction::Convert => app.convert_media(id),
             TableAction::Open => {
                 if let Some(item) = app.item(id).filter(|i| i.status == DownloadStatus::Completed) {
@@ -386,12 +393,14 @@ fn detail_table(app: &KlippoApp, ui: &mut Ui, items: &[&DownloadItem], scroll: O
                                     }
                                 }
                                 "status" => {
-                                    let mut status = item.chapter_progress().unwrap_or_else(|| item.status.display_text().to_owned());
+                                    let mut status = item.display_status();
                                     if !item.saving_chapters() && item.total_size.is_some() && (item.status.is_active() || item.status == DownloadStatus::Paused) {
                                         status = format!("{status}  {:.0}%", item.progress_fraction() * 100.);
                                     }
                                     let label = ui.add(egui::Label::new(RichText::new(status).color(color)).truncate());
-                                    if let Some(e) = &item.error_message {
+                                    if let Some(when) = item.schedule {
+                                        label.on_hover_text(when.label());
+                                    } else if let Some(e) = &item.error_message {
                                         label.on_hover_text(e);
                                     }
                                 }
@@ -462,6 +471,12 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
         if completed && item.checkable_video() {
             pick(ui, action, id, true, "Check video", TableAction::CheckVideo);
         }
+        if (completed || item.status == DownloadStatus::Blocked) && item.checkable_video() && item.expected_hash.trim().is_empty() {
+            pick(ui, action, id, true, "Check and repair video", TableAction::RepairVideo);
+        }
+        if item.repairing {
+            pick(ui, action, id, true, "Stop repair", TableAction::StopRepair);
+        }
     }
     if item.can_convert() {
         pick(ui, action, id, true, "Convert media...", TableAction::Convert);
@@ -480,6 +495,9 @@ fn context_actions(ui: &mut Ui, item: &DownloadItem, queues: &[crate::gui::queue
         pick(ui, action, id, item.status.can_start(), item.resume_label(), TableAction::Resume);
     }
     pick(ui, action, id, item.can_stop(), if item.media.live { "Stop & save recording" } else { "Stop download" }, TableAction::Stop);
+    if item.can_schedule() {
+        pick(ui, action, id, true, if item.schedule.is_some() { "Edit schedule…" } else { "Schedule download…" }, TableAction::Schedule);
+    }
     pick(ui, action, id, !item.status.is_active(), "Redownload", TableAction::Redownload);
     let refreshable = crate::gui::refresh::refreshable(item);
     pick(ui, action, id, refreshable, "Refresh download address...", TableAction::RefreshAddress);

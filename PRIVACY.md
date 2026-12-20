@@ -22,8 +22,9 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >
   Downloads > BitTorrent);
-- on YouTube, the player's list of streams, live playlist address when
-  available, chapter titles and times, stream request and subtitle token.
+- on YouTube, the player's list of streams, channel name, current playlist
+  title when available, live playlist address, chapter titles and times,
+  stream request and subtitle token.
   These let you choose the quality, audio language, chapters and subtitles
   or record a live broadcast. The Chrome Web Store version omits YouTube support.
 
@@ -73,6 +74,16 @@ Use the same Windows account to read them. Earlier Klippo versions cannot
 read the protected format. Separate copies you made before upgrading and
 explicit EF2 exports can still contain unprotected logins and cookies.
 
+In the current desktop source, **Backup and restore** saves settings,
+saved logins, download links and non-private history in a file protected
+for your Windows account. It excludes the downloaded media and temporary
+file data. Restoring creates a protected recovery copy in the Klippo
+profile. You manage any copies saved outside that profile separately.
+
+Download speed samples stay in memory. The speed history and the local
+duplicate scan exclude private downloads. Duplicate detection compares
+local file sizes and SHA-256 checksums without uploading them.
+
 **Private download** keeps a download visible for this session and excludes
 it from saved history and list exports. The updated extension selects it
 for downloads from private windows. Klippo keeps private resume information
@@ -101,10 +112,13 @@ files are kept. Manage the extension itself in your browser.
 - If yt-dlp is available, Klippo may pass it the page URL, including any
   query parameters, to look up supported videos or playlists. The helper
   makes its own network requests. Klippo disables its saved configuration,
-  plugins, remote components and cache for these lookups.
+  plugins, remote components and cache for these lookups. When you choose
+  subtitles, Klippo can contact the caption hosts listed by the helper.
+  These requests omit saved site logins and browser cookies.
 - FFmpeg and FFprobe, when available, process local media for thumbnails,
-  previews, duration and conversion. A configured antivirus scanner also
-  receives the downloaded file path. Its own privacy settings apply.
+  previews, duration, conversion, playback checks and repair. A configured
+  antivirus scanner also receives the downloaded file path and the path
+  to any repaired copy. Its own privacy settings apply.
 - `api.github.com` for manual and optional weekly update checks. Selecting
   **Download update** retrieves the Windows installer from `github.com` and
   GitHub's release asset servers. GitHub sees your IP address and Klippo

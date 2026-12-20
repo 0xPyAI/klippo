@@ -149,7 +149,9 @@ pub fn filetime(time: SystemTime) -> Option<i64> {
 impl KlippoApp {
     /// The next start of a queue that wakes the computer.
     pub fn next_wake_start(&self, now: DateTime<Local>) -> Option<DateTime<Local>> {
-        self.settings.queues.iter().filter(|q| q.wake_to_start).filter_map(|q| q.next_start(now)).min()
+        let individual = self.downloads.iter().filter(|d| d.can_schedule()).filter_map(|item| item.schedule)
+            .filter(|s| s.wake && s.at > now.timestamp()).filter_map(|s| s.local());
+        self.settings.queues.iter().filter(|q| q.wake_to_start).filter_map(|q| q.next_start(now)).chain(individual).min()
     }
 
     /// Every 2 seconds: keeps Windows awake while files download (or just
@@ -185,7 +187,7 @@ impl KlippoApp {
             }
             if let Err(e) = result {
                 if self.wake_error.as_deref() != Some(e.as_str()) {
-                    self.set_status(format!("Klippo cannot wake the computer for the queue: {e}"));
+                    self.set_status(format!("Klippo cannot wake the computer for a scheduled download. {e}"));
                     self.wake_error = Some(e);
                 }
             } else {

@@ -219,6 +219,12 @@ impl Inspector {
                             if v.info.channel.is_empty() {
                                 v.info.channel.clone_from(&row.video.info.channel);
                             }
+                            if !row.video.info.playlist.is_empty() {
+                                v.info.playlist.clone_from(&row.video.info.playlist);
+                            }
+                            if v.info.source_id.is_empty() {
+                                v.info.source_id.clone_from(&row.video.info.source_id);
+                            }
                             if v.info.poster.is_empty() {
                                 v.info.poster.clone_from(&row.video.info.poster);
                             }
@@ -336,16 +342,18 @@ fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool) {
             }
             let media = v.metadata(row.choice);
             let duplicate = v.variants.get(row.choice).is_some_and(|c| app.media_duplicate(&c.url, &media, private, None).is_some());
+            let similar = !duplicate && app.similar_video(&media, private, None).is_some();
             let detail = if let Some(error) = &row.error {
                 error.to_string()
             } else {
                 let info = [
+                    if duplicate { "Already in list".into() } else if similar { "Possible duplicate".into() } else { String::new() },
                     media.channel.clone(),
+                    media.playlist.clone(),
                     if media.live { "Live HLS".into() } else { String::new() },
                     if media.chapters.is_empty() { String::new() } else { format!("{} chapters", media.chapters.len()) },
                     media.duration_text(),
                     media.estimate.map(|n| format!("~{}", format_bytes(n))).unwrap_or_default(),
-                    if duplicate { "Already in list".into() } else { String::new() },
                 ];
                 info.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ")
             };
@@ -360,7 +368,7 @@ fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool) {
             };
             let color = if row.error.is_some() {
                 look.danger
-            } else if duplicate {
+            } else if duplicate || similar {
                 look.warning
             } else {
                 look.text_secondary
