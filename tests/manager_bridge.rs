@@ -119,6 +119,45 @@ fn wait(bridge: &DownloadManagerBridge, timeout: Duration, mut done: impl FnMut(
 }
 
 #[test]
+fn direct_video_saves_multiple_caption_languages_and_keeps_going_after_an_invalid_track() {
+    use klippo::core::tracks::Track;
+    let movie = Arc::new(vec![42; 120_000]);
+    let server = serve(movie.clone());
+    let folder = tempfile::tempdir().unwrap();
+    let video = folder.path().join("Example.mp4");
+    let mut job = request(17, &format!("{server}/clip.mp4"), video.clone());
+    let track = |lang: &str, text: &str| Track {
+        lang: lang.into(),
+        url: format!("{}/captions", serve(Arc::new(text.as_bytes().to_owned()))),
+        external: true,
+        ..Default::default()
+    };
+    job.subtitles = Some(vec![
+        track("en", "WEBVTT\n\n00:00.500 --> 00:03.400\nHello\n"),
+        track("de", "invalid captions"),
+        track("ta", "1\r\n00:00:01,000 --> 00:00:02,500\r\nவணக்கம்\r\n"),
+    ]);
+    std::fs::write(folder.path().join("Example.en.srt"), "mine").unwrap();
+    let bridge = DownloadManagerBridge::new();
+    bridge.start_download(job);
+    let mut warned = false;
+    assert!(wait(&bridge, Duration::from_secs(8), |ev| {
+        if let GuiEvent::Note { id: 17, text } = ev {
+            warned |= text.contains("Subtitles");
+        }
+        matches!(ev, GuiEvent::Completed { id: 17, .. })
+    }));
+    assert!(warned);
+    assert_eq!(std::fs::read(&video).unwrap(), *movie);
+    let read = |name: &str| std::fs::read_to_string(folder.path().join(name)).unwrap();
+    assert_eq!(read("Example.en.srt"), "mine");
+    assert!(read("Example.en.2.srt").contains("Hello"));
+    assert!(read("Example.ta.srt").contains("வணக்கம்"));
+    assert!(!folder.path().join("Example.de.srt").exists());
+    bridge.shutdown(Duration::from_secs(2));
+}
+
+#[test]
 fn bridge_reports_speed_pauses_resumes_and_removes() {
     let data: Arc<Vec<u8>> = Arc::new((0..4 * 1024 * 1024).map(|i| (i % 253) as u8).collect());
     let base = serve(data.clone());

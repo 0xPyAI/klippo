@@ -121,6 +121,7 @@ pub struct RefreshDialog {
     pub selected: usize,
     pub restart: bool,
     pub queue_after: Option<u32>,
+    pub schedule_after: Option<super::schedule::Schedule>,
 }
 
 impl RefreshDialog {
@@ -432,7 +433,19 @@ impl KlippoApp {
             item.server_version = None;
             item.total_size = address.media.estimate;
         }
+        if let Some(schedule) = refresh.schedule_after.or(item.schedule).filter(|_| refresh.queue_after.is_none()) {
+            item.restart_requested |= fresh;
+            if fresh {
+                item.segments.clear();
+                item.downloaded_bytes = 0;
+            }
+            item.schedule_start(Some(schedule));
+            self.save_downloads();
+            self.set_status("Updated the scheduled download link.");
+            return;
+        }
         if let Some(queue) = refresh.queue_after {
+            item.schedule = None;
             item.restart_requested = fresh;
             if fresh {
                 item.segments.clear();
@@ -487,6 +500,7 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
     }
     if !address.media.is_empty() {
         let mut next = address.media.clone();
+        next.captions.clear();
         if next.title.is_empty() {
             next.title.clone_from(&item.media.title);
         }
@@ -496,11 +510,17 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
         if next.channel.is_empty() {
             next.channel.clone_from(&item.media.channel);
         }
+        if !item.media.playlist.is_empty() {
+            next.playlist.clone_from(&item.media.playlist);
+        }
         if next.poster.is_empty() {
             next.poster.clone_from(&item.media.poster);
         }
         if next.height == 0 {
             next.height = item.media.height;
+        }
+        if next.audio_language.is_empty() {
+            next.audio_language.clone_from(&item.media.audio_language);
         }
         next.normalize();
         // The signed URLs can change without changing the requested clips.
@@ -518,12 +538,17 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
             *chosen =
                 chosen.iter().filter_map(|old| yt.captions.iter().find(|t| t.lang == old.lang && t.name == old.name).cloned()).collect();
         }
-    } else if address.stream {
+    } else if address.stream || !address.media.captions.is_empty() {
         item.master_url = address.master_url.clone();
         item.audio_url = address.audio_url.clone();
         // Old caption URLs often carry the same expired token. Resolve the
         // refreshed playlist's language preferences at transfer time.
-        if item.subtitles.as_ref().is_some_and(|s| !s.is_empty()) {
+        if !address.media.captions.is_empty() {
+            if let Some(chosen) = &mut item.subtitles {
+                *chosen = chosen.iter().filter_map(|old| address.media.captions.iter()
+                    .find(|t| t.lang == old.lang && t.auto == old.auto && t.forced == old.forced).cloned()).collect();
+            }
+        } else if item.subtitles.as_ref().is_some_and(|s| !s.is_empty()) {
             item.subtitles = None;
         }
     }

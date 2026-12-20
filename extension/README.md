@@ -190,6 +190,16 @@ fetching a temporary link twice. The extension remembers pending imports
 in browser session memory so they survive a background worker restart.
 Keep the browser running and capture enabled until the file finishes.
 
+### Playlist folders in the current source
+
+With the matching desktop source, open **Settings > Downloads > Video
+streams > Group videos by** and choose **Playlist** or **Channel / Playlist**.
+When a YouTube page identifies the current playlist and video, the bundled
+extension passes the playlist title along with the channel. It keeps the
+download address specific to the selected video. If the playlist title
+is missing or belongs to a previous page, Klippo skips the playlist folder.
+The published 1.9.3 downloads predate this change.
+
 ### Chapters and live recording in 1.9.3
 
 Use the 1.9.3 desktop app and its matching extension. If a control is

@@ -517,7 +517,7 @@ fn build_job(mut req: DownloadRequest, global_limiter: TokenBucketLimiter, sink:
             engine.set_file_time_from_server(req.set_file_time);
             let control = engine.control();
             let export = chapters.map(|p| (p, control.cancellation()));
-            (Control::Http(control), Box::pin(run_http(req.id, engine, sink, export)))
+            (Control::Http(control), Box::pin(run_http(req.id, engine, sink, export, req.request, req.subtitles.unwrap_or_default())))
         }
         DownloadKind::Hls => {
             let reset = req.fresh.then(|| HLSGrabber::temp_dir_for(&req.save_path));
@@ -636,7 +636,10 @@ fn eta(total: Option<u64>, downloaded: u64, speed_bps: f64) -> Option<u64> {
     }
 }
 
-async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink, chapters: Option<ChapterJob>) {
+async fn run_http(
+    id: u64, mut engine: DownloadEngine, sink: EventSink, chapters: Option<ChapterJob>,
+    options: crate::core::http::RequestOptions, captions: Vec<crate::core::tracks::Track>,
+) {
     sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Connecting, error: None });
 
     let segments = engine.segments.clone();
@@ -722,6 +725,9 @@ async fn run_http(id: u64, mut engine: DownloadEngine, sink: EventSink, chapters
                 return;
             }
             let version = crate::gui::sync::ServerVersion { size: engine.total_size, last_modified: engine.last_modified.clone(), etag: engine.etag.clone() };
+            for text in crate::core::tracks::save_subtitles(&options, &captions, engine.output_path(), 0.).await {
+                sink.send(GuiEvent::Note { id, text });
+            }
             sink.send(GuiEvent::Version { id, version });
             sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Completed, error: None });
             sink.send(GuiEvent::Completed { id, save_path: engine.output_path().to_path_buf() });

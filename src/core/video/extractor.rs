@@ -60,6 +60,50 @@ fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
         silent,
     ))
 }
+fn captions(data: &Value, page: &Url) -> Vec<crate::core::tracks::Track> {
+    use crate::core::tracks::Track;
+    let mut output = Vec::new();
+    for (key, auto) in [("subtitles", false), ("automatic_captions", true)] {
+        let Some(languages) = data[key].as_object() else { continue };
+        for (lang, versions) in languages.iter().take(256) {
+            let Some(versions) = versions.as_array() else { continue };
+            let choice = versions.iter().take(32).filter_map(|v| {
+                if protected(v) || v["fragments"].is_array() {
+                    return None;
+                }
+                let rank = match field(v, "ext") {
+                    "vtt" => 0,
+                    "srt" => 1,
+                    "ttml" => 2,
+                    _ => return None,
+                };
+                let url = related(page, field(v, "url"))?;
+                // Skip generated translations when "all" is selected.
+                if auto && url.query_pairs().any(|(key, _)| key == "tlang") {
+                    return None;
+                }
+                Some((rank, url, field(v, "name")))
+            }).min_by_key(|(rank, _, _)| *rank);
+            let Some((_, url, name)) = choice else { continue };
+            if output.iter().any(|t: &Track| t.url == url.as_str()) {
+                continue;
+            }
+            output.push(Track {
+                lang: super::clean_text(lang.trim_end_matches("-orig"), 32),
+                name: super::clean_text(name, 80),
+                url: url.into(),
+                auto,
+                external: true,
+                ..Default::default()
+            });
+            if output.len() == 128 {
+                return output;
+            }
+        }
+    }
+    output
+}
+
 fn parse_entry(data: &Value, original: &Url, flat: bool, languages: &[String]) -> Option<Video> {
     if !data.is_object() || protected(data) {
         return None;
@@ -78,6 +122,9 @@ fn parse_entry(data: &Value, original: &Url, flat: bool, languages: &[String]) -
         video.info.chapters = super::chapters::from_extractor(entries, video.duration_ms);
     }
     let info = &mut video.info;
+    if !info.live {
+        info.captions = captions(data, &page);
+    }
     if !field(data, "title").is_empty() {
         info.title = field(data, "title").into();
     }
@@ -85,6 +132,7 @@ fn parse_entry(data: &Value, original: &Url, flat: bool, languages: &[String]) -
     if info.channel.is_empty() {
         info.channel = field(data, "uploader").into();
     }
+    info.playlist = ["playlist_title", "playlist"].into_iter().map(|k| field(data, k)).find(|s| !s.is_empty()).unwrap_or_default().into();
     info.poster = related(&page, field(data, "thumbnail"))
         .or_else(|| data["thumbnails"].as_array()?.iter().rev().find_map(|v| related(&page, field(v, "url"))))
         .map(Into::into)
@@ -152,7 +200,18 @@ fn parse_with_languages(data: &[u8], base: &Url, languages: &[String]) -> Result
         return Err("Upcoming and protected media are not supported. Try again when the broadcast is available.".into());
     }
     let videos: Vec<_> = if let Some(entries) = result["entries"].as_array() {
-        entries.iter().take(MAX_ENTRIES).filter_map(|item| parse_entry(item, base, true, languages)).collect()
+        let title = super::clean_text(field(&result, "title"), 160);
+        let channel = super::clean_text(field(&result, "channel"), 120);
+        entries.iter().take(MAX_ENTRIES).filter_map(|item| {
+            let mut video = parse_entry(item, base, true, languages)?;
+            if video.info.playlist.is_empty() {
+                video.info.playlist.clone_from(&title);
+            }
+            if video.info.channel.is_empty() {
+                video.info.channel.clone_from(&channel);
+            }
+            Some(video)
+        }).collect()
     } else {
         parse_entry(&result, base, false, languages).into_iter().collect()
     };
@@ -282,6 +341,32 @@ mod tests {
         assert!(videos[0].info.source_id.is_empty());
         assert_eq!(videos[0].variants[0].url, "https://video.example.org/movie.mp4");
     }
+    #[test]
+    fn extractor_offers_one_usable_format_per_caption_language() {
+        let page = Url::parse("https://video.example.org/watch").unwrap();
+        let media = parse(br#"{
+          "url":"/clip.mp4","ext":"mp4",
+          "subtitles":{"ta":[{"ext":"vtt","url":"/ta.vtt"}],"en":[{"ext":"ttml","url":"/en.xml"},{"ext":"vtt","url":"/en.vtt"}],
+            "xx":[{"ext":"json3","url":"/no"},{"ext":"vtt","url":"file:///bad"}]},
+          "automatic_captions":{"fr":[{"ext":"vtt","url":"/fr?tlang=fr"}],"de-orig":[{"ext":"srt","url":"/de.srt"}]}
+        }"#, &page).unwrap().remove(0).metadata(0);
+        let captions = &media.captions;
+        assert_eq!(captions.len(), 3);
+        assert!(captions.iter().any(|c| c.auto && c.lang == "de"));
+        assert!(captions.iter().any(|c| c.lang == "en" && c.url.ends_with("/en.vtt")));
+        assert!(captions.iter().all(|t| t.external));
+        assert!(!serde_json::to_string(&media).unwrap().contains(".vtt"));
+    }
+
+    #[test]
+    fn playlist_items_keep_their_own_channel_and_the_collection_title() {
+        let url = Url::parse("https://video.example.org/playlist").unwrap();
+        let v = parse(br#"{"title":"Lessons","channel":"Studio","entries":[{"url":"/one","channel":"Guest"},{"url":"/two"}]}"#, &url).unwrap();
+        assert_eq!(v[0].metadata(0).playlist, "Lessons");
+        assert_eq!(v[0].info.channel, "Guest");
+        assert_eq!(v[1].info.channel, "Studio");
+    }
+
     #[test]
     fn extractor_only_resolves_selected_playlist_entries_later() {
         let url = Url::parse("https://video.example.org/playlist").unwrap();

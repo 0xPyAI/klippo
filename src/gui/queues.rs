@@ -169,6 +169,9 @@ impl KlippoApp {
         for &id in ids {
             if let Some(item) = self.item_mut(id) {
                 item.queue = if item.media.live || (item.status == DownloadStatus::Completed && !sync) { None } else { queue };
+                if item.queue.is_some() {
+                    item.schedule = None;
+                }
             }
         }
         self.save_downloads();
@@ -326,6 +329,7 @@ impl KlippoApp {
     /// Starts/stops queues at their scheduled minute; restarts periodic queues.
     pub fn scheduler_tick(&mut self) {
         let now = chrono::Local::now();
+        self.scheduled_downloads_tick(now.timestamp());
         let minute = now.format("%Y-%m-%d %H:%M").to_string();
         if self.scheduler_last_minute.as_deref() == Some(minute.as_str()) {
             return;

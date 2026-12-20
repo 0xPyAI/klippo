@@ -353,6 +353,8 @@ pub struct DownloadItem {
     /// Queue the file belongs to (`None` = not queued).
     #[serde(default)]
     pub queue: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<super::schedule::Schedule>,
     /// Older versions only had one queue; read and migrated into `queue`.
     #[serde(default, rename = "in_queue", skip_serializing)]
     pub legacy_in_queue: bool,
@@ -415,6 +417,10 @@ pub struct DownloadItem {
     pub verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_from: Option<PathBuf>,
+    #[serde(skip)]
+    pub repairing: bool,
     /// The server's size, date and ETag at the last download (for synchronization queues).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version: Option<crate::gui::sync::ServerVersion>,
@@ -450,7 +456,9 @@ impl DownloadItem {
     }
 
     pub fn resume_label(&self) -> &'static str {
-        if self.media.live {
+        if self.schedule.is_some() {
+            "Start now"
+        } else if self.media.live {
             "Record again"
         } else if self.media.selected_chapters() > 0 && !self.resumable_transfer() {
             "Restart download"
@@ -574,6 +582,9 @@ impl DownloadItem {
     }
 
     pub fn status_string(&self) -> String {
+        if self.schedule.is_some() || self.repairing {
+            return self.display_status();
+        }
         if let Some(step) = self.chapter_progress() {
             return step;
         }
@@ -1483,6 +1494,9 @@ pub fn load_state_from_disk() -> (Vec<DownloadItem>, AppSettings) {
             if item.legacy_in_queue && item.queue.is_none() {
                 item.queue = Some(MAIN_QUEUE);
             }
+            if item.queue.is_some() || !item.can_schedule() || item.schedule.is_some_and(|s| s.local().is_none()) {
+                item.schedule = None;
+            }
             if item.status == DownloadStatus::Verifying {
                 item.status = DownloadStatus::Blocked;
                 item.error_message = Some("Verification was interrupted. Check the file again.".into());
@@ -1551,7 +1565,7 @@ fn read_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(T, S
 }
 
 /// Settings as written to settings.json (secrets the user chose not to keep are left out).
-fn settings_for_disk(settings: &AppSettings) -> std::borrow::Cow<'_, AppSettings> {
+pub(super) fn settings_for_disk(settings: &AppSettings) -> std::borrow::Cow<'_, AppSettings> {
     if settings.dialup_save_pass || settings.dialup_pass.is_empty() {
         return std::borrow::Cow::Borrowed(settings);
     }
@@ -1560,7 +1574,7 @@ fn settings_for_disk(settings: &AppSettings) -> std::borrow::Cow<'_, AppSettings
     std::borrow::Cow::Owned(copy)
 }
 
-fn history(downloads: &[DownloadItem]) -> Vec<&DownloadItem> {
+pub(super) fn history(downloads: &[DownloadItem]) -> Vec<&DownloadItem> {
     downloads.iter().filter(|item| !item.private).collect()
 }
 
@@ -1607,6 +1621,7 @@ pub enum AddStep {
 /// State of the "Enter new address to download" / "Download File Info" dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AddDialog {
+    pub schedule: Option<super::schedule::Form>,
     pub(crate) torrent_session: crate::core::resume::PrivateSession,
     pub reveal_url: bool,
     pub media: crate::core::video::Media,
@@ -1940,6 +1955,7 @@ pub struct NewDownload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
     Now,
+    Scheduled(super::schedule::Schedule),
     /// Add to a queue without starting.
     Queue(u32),
     /// Add to the list only.
@@ -1998,6 +2014,9 @@ pub struct KlippoApp {
     // Dialogs
     pub add: AddDialog,
     pub inspector: Option<super::video::inspector::Inspector>,
+    pub schedule_dialog: Option<super::schedule::Dialog>,
+    pub duplicates: Option<super::video::duplicates::Review>,
+    pub(super) backup: Option<super::backup::Dialog>,
     pub covers: super::video::covers::Covers,
     pub preview: Option<super::video::preview::Preview>,
     pub converter: Option<super::video::converter::Converter>,
@@ -2023,6 +2042,7 @@ pub struct KlippoApp {
     pub limit_dialog: Option<LimitDialog>,
     /// Bytes received, for "Download no more than N MB every M hours".
     pub byte_history: VecDeque<(Instant, u64)>,
+    pub(super) statistics: super::statistics::Statistics,
     pub limit_ignored_until: Option<Instant>,
     /// Ctrl+F shows the "Find file" dialog.
     pub focus_search: bool,
@@ -2167,6 +2187,9 @@ impl KlippoApp {
 
             add: AddDialog::default(),
             inspector: None,
+            schedule_dialog: None,
+            duplicates: None,
+            backup: None,
             covers: Default::default(),
             preview: None,
             converter: None,
@@ -2189,6 +2212,7 @@ impl KlippoApp {
             export_dialog: None,
             limit_dialog: None,
             byte_history: VecDeque::new(),
+            statistics: Default::default(),
             limit_ignored_until: None,
             focus_search: false,
             find_options: Default::default(),
@@ -2329,6 +2353,9 @@ impl KlippoApp {
         if item.kind != new.kind || self.converting_item(existing) || (item.status.is_active() && !item.status.transferring()) {
             return false;
         }
+        if matches!(mode, StartMode::Scheduled(_)) && item.status.is_active() {
+            return false;
+        }
         match action {
             DuplicateAction::Ask | DuplicateAction::Numbered => false,
             DuplicateAction::ResumeExisting => {
@@ -2341,10 +2368,17 @@ impl KlippoApp {
                     if let (Some(r), StartMode::Queue(q)) = (&mut self.refresh, mode) {
                         r.queue_after = Some(q);
                     }
+                    if let (Some(r), StartMode::Scheduled(s)) = (&mut self.refresh, mode) {
+                        r.schedule_after = Some(s);
+                    }
                     self.refresh_check(crate::gui::refresh::NewAddress::from_new(new));
                 } else {
                     match mode {
                         StartMode::Queue(q) => self.set_queue(&[existing], Some(q)),
+                        StartMode::Scheduled(s) => {
+                            self.item_mut(existing).unwrap().schedule_start(Some(s));
+                            self.save_downloads();
+                        }
                         _ => self.resume_download(existing),
                     }
                 }
@@ -2387,6 +2421,9 @@ impl KlippoApp {
                             item.status = DownloadStatus::Queued;
                             if let StartMode::Queue(q) = mode {
                                 item.queue = Some(q);
+                                item.schedule = None;
+                            } else if let StartMode::Scheduled(s) = mode {
+                                item.schedule_start(Some(s));
                             }
                         }
                         self.save_downloads();
@@ -2497,9 +2534,13 @@ impl KlippoApp {
         self.add.step = AddStep::Info;
         self.add.to_front = true;
         self.add.open = true;
+        if !self.add.media.captions.is_empty() && (self.add.kind == DownloadKind::Http || self.add.audio_url.is_some()) {
+            self.show_tracks(Default::default());
+        }
     }
 
     pub fn on_add_url_changed(&mut self) {
+        self.add.schedule = None;
         self.add.overwrite_confirmed = None;
         self.add.media = Default::default();
         let url = self.add.url.trim().to_string();
@@ -2686,7 +2727,10 @@ impl KlippoApp {
             || self.add.started_id.is_some()
             || self.add.step != AddStep::Info
             || self.add.kind != DownloadKind::Http
-            || !self.add.media.chapters.is_empty()
+            // Videos need a chance to select a schedule, captions or clips
+            // before any transfer starts, even for short browser captures.
+            || self.add.category == Category::Video
+            || !self.add.media.is_empty()
             || !ok_url
             || self.add_dialog_duplicate().is_some()
         {
@@ -2829,11 +2873,19 @@ impl KlippoApp {
         if let StartMode::Queue(q) = mode {
             self.pause_download(id);
             self.set_queue(&[id], Some(q));
-        } else if self.settings.show_progress_window {
-            self.show_progress_window(id);
-            // Keep the progress window in front after Start Download (see
-            // submit_add_dialog), not behind the browser or seemingly minimized.
-            self.progress_front = Some(id);
+        } else if let StartMode::Scheduled(s) = mode {
+            self.pause_download(id);
+            if let Some(item) = self.item_mut(id).filter(|i| i.can_schedule()) {
+                item.schedule_start(Some(s));
+            }
+        } else {
+            if self.item(id).is_some_and(|item| item.status == DownloadStatus::Paused) {
+                self.resume_download(id);
+            }
+            if self.settings.show_progress_window {
+                self.show_progress_window(id);
+                self.progress_front = Some(id);
+            }
         }
         self.reset_add_dialog();
         self.save_downloads();
@@ -2859,6 +2911,11 @@ impl KlippoApp {
         if let Some(yt) = &new.youtube {
             new.media.read_youtube(yt);
         }
+        // Multi-select and early submissions have no interactive track picker.
+        if new.subtitles.is_none() && !new.media.captions.is_empty() && !new.media.live && new.media.selected_chapters() == 0 {
+            new.subtitles = self.settings.subtitle_langs().map(|w| crate::core::tracks::choose_subtitles(&new.media.captions, &w));
+        }
+        new.media.captions.clear();
         if !new.explicit_dir && new.dir == self.settings.category_dir(new.category) {
             new.dir = self.settings.media_directory(new.category, new.kind, &new.url, &new.media);
         }
@@ -2895,6 +2952,10 @@ impl KlippoApp {
                 StartMode::Queue(q) => Some(q),
                 _ => None,
             },
+            schedule: match mode {
+                StartMode::Scheduled(s) => Some(s),
+                _ => None,
+            },
             legacy_in_queue: false,
             kind: new.kind,
             filename_auto: new.filename_auto,
@@ -2919,6 +2980,8 @@ impl KlippoApp {
             hash_algo: HashAlgo::default(),
             verified: None,
             video_check: None,
+            repaired_from: None,
+            repairing: false,
             server_version: None,
             subtitles: new.subtitles,
             master_url: new.master_url,
@@ -3117,9 +3180,20 @@ impl KlippoApp {
         }
         self.file_hashes.remove(&id);
         self.covers.remove(id);
+        // A retry of the source should not replace either copy or give an MP4
+        // download the repaired Matroska file's extension.
+        let retry_path = self.item(id).and_then(|d| d.repaired_from.as_deref().map(|path| self.new_item_path(path, d.kind)));
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let Some(item) = self.item_mut(id) else { return };
+        if let Some(path) = retry_path {
+            item.repaired_from = None;
+            item.filename = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            item.save_path = path;
+            item.video_check = None;
+            item.restart_requested = true;
+        }
         item.status = DownloadStatus::Connecting;
+        item.schedule = None;
         item.chapter_step = 0;
         if item.media.live {
             item.media.duration = 0;
@@ -3370,6 +3444,9 @@ impl KlippoApp {
                 }
                 GuiEvent::Progress { id, downloaded, total, speed_bps, eta_seconds, segments } => {
                     let previous = self.item(id).map(|d| d.downloaded_bytes).unwrap_or(0);
+                    if downloaded > previous && self.item(id).is_some_and(|d| !d.private && d.status.transferring()) {
+                        self.statistics.progress(id, downloaded - previous);
+                    }
                     if downloaded > previous && self.settings.download_limit_enabled {
                         self.byte_history.push_back((Instant::now(), downloaded - previous));
                     }
@@ -3540,6 +3617,7 @@ impl KlippoApp {
         let keep_in_queue = self.is_sync_queue(self.item(id).and_then(|i| i.queue));
         let Some(item) = self.item_mut(id) else { return };
         item.status = DownloadStatus::Completed;
+        item.schedule = None;
         if !keep_in_queue {
             item.queue = None;
         }
@@ -3718,6 +3796,7 @@ impl KlippoApp {
         let busy = self.downloads.iter().any(|d| d.status.is_active())
             || self.converting()
             || self.queues_have_waiting()
+            || self.downloads.iter().any(|d| d.schedule.is_some())
             || self.add.open;
         if !busy {
             self.quit_when_done = false;
@@ -3907,6 +3986,8 @@ impl KlippoApp {
 
     /// Stops all downloads (saving resume data) before the process exits.
     pub fn shutdown_background(&mut self) {
+        self.verifications.clear();
+        self.duplicates = None;
         self.converter = None;
         self.preview = None;
         self.covers.clear();

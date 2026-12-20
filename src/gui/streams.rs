@@ -94,13 +94,19 @@ impl KlippoApp {
         }
         match result {
             Ok(found) => self.show_tracks(found),
+            Err(_) if !self.add.media.captions.is_empty() => self.show_tracks(StreamTracks::default()),
             Err(e) => self.add.tracks = TracksState::Failed(e),
         }
     }
 
     /// Shows the choices, selected by the settings. Without audio languages
     /// in the settings, the audio that the browser sent stays.
-    pub(crate) fn show_tracks(&mut self, found: StreamTracks) {
+    pub(crate) fn show_tracks(&mut self, mut found: StreamTracks) {
+        for track in &self.add.media.captions {
+            if !found.subtitles.iter().any(|s| s.url == track.url || (s.lang == track.lang && s.auto == track.auto && s.forced == track.forced)) {
+                found.subtitles.push(track.clone());
+            }
+        }
         if found.live && self.add.kind == DownloadKind::Hls {
             self.add.media.live = true;
             self.add.media.chapters.clear();
@@ -112,6 +118,9 @@ impl KlippoApp {
         self.add.audio_choice = found.selected_audio.or(from_browser)
             .or_else(|| tracks::choose_audio(&found.audio, &langs).and_then(|t| found.audio.iter().position(|x| x == t)))
             .unwrap_or(0);
+        if let Some(track) = found.audio.get(self.add.audio_choice).filter(|track| !track.lang.is_empty()) {
+            self.add.media.audio_language = crate::core::video::clean_text(&track.lang, 48);
+        }
         let picked = self.settings.subtitle_langs().map(|w| tracks::choose_subtitles(&found.subtitles, &w)).unwrap_or_default();
         self.add.subtitle_choice = found.subtitles.iter().map(|t| picked.contains(t)).collect();
         self.add.tracks = TracksState::Done(found);
@@ -185,6 +194,7 @@ impl AddDialog {
         }
         let TracksState::Done(found) = &self.tracks else { return };
         if let Some(track) = self.selected_audio() {
+            new.media.audio_language = crate::core::video::clean_text(&track.lang, 48);
             match new.kind {
                 DownloadKind::Youtube => {
                     if let Some(spec) = new.youtube.as_mut() {
@@ -247,6 +257,7 @@ mod tests {
         };
         add.media.chapters = vec![Chapter { title: "Song".into(), start_ms: 1000, end_ms: 2500, selected: true }];
         let job = queued(&add);
+        assert_eq!(job.media.audio_language, "es");
         assert_eq!(job.youtube.unwrap().audio.xtags, "es");
         assert!(job.media.audio_only && job.media.chapter_plan("").is_some());
         assert_eq!(job.subtitles, Some(Vec::new()));

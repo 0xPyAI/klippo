@@ -12,6 +12,7 @@ enum ProgressAction {
     Pause(u64),
     Resume(u64),
     Cancel(u64),
+    StopRepair(u64),
     Hide(u64),
     SetLimit(u64, u64),
     /// "Remember the speed limit for this server".
@@ -84,7 +85,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 });
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
-                    let label = item.chapter_progress().unwrap_or_else(|| item.status.display_text().into());
+                    let label = item.display_status();
                     ui.label(egui::RichText::new(label).font(theme::semibold(13.)).color(color));
                     right_buttons(ui, |ui| {
                         if item.saving_chapters() {
@@ -110,7 +111,11 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                     }
                 }
                 ui.add_space(10.);
-                tabs(ui, &[(0u8, "Download status"), (1u8, "Speed limiter"), (2u8, "On completion")], &mut tab);
+                let mut pages = vec![(0u8, "Download status"), (1u8, "Speed limiter"), (2u8, "On completion")];
+                if !item.private {
+                    pages.push((3u8, "Speed graph"));
+                }
+                tabs(ui, &pages, &mut tab);
                 tab_page(ui, 54.0, |ui| match tab {
                     0 => {
                         ui.columns(3, |columns| {
@@ -158,6 +163,9 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                             note(ui, "A stream download is limited by the global Speed Limiter (Downloads > Speed Limiter).");
                         }
                     }
+                    3 if !item.private => {
+                        app.statistics.graph(ui, Some(item.id), false);
+                    }
                     _ => {
                         ui.checkbox(&mut show_complete, "Show download complete dialog");
                         ui.add_enabled(false, egui::Checkbox::new(&mut false, "Hang up modem when done"));
@@ -185,6 +193,12 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                         actions.push(ProgressAction::Refresh(id));
                     }
                     right_buttons(ui, |ui| {
+                        if item.repairing {
+                            if button(ui, true, "Stop repair").clicked() {
+                                actions.push(ProgressAction::StopRepair(id));
+                            }
+                            return;
+                        }
                         if !item.media.live && button(ui, item.can_stop(), "Cancel")
                             .on_hover_text(if item.resumable_transfer() { "Stop and resume later" } else { "Stop and discard the temporary output" })
                             .clicked()
@@ -277,6 +291,7 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
             ProgressAction::Preview(id) => app.preview_video(id, ctx),
             ProgressAction::Refresh(id) => app.open_refresh_dialog(id),
             ProgressAction::Resume(id) => app.resume_download(id),
+            ProgressAction::StopRepair(id) => app.stop_repair(id),
             ProgressAction::Cancel(id) => {
                 app.pause_download(id);
                 app.hide_progress_window(id);

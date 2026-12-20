@@ -23,7 +23,7 @@ Klippo is an independent, free project.
 The published **1.9.3 installer** predates these changes. Use the
 [current extension](extension/README.md) for browser-managed transfers and
 capture activity. Use the matching desktop source for live progress,
-confirmed imports, shared video presets and playback checks.
+confirmed imports, shared video presets, playback checks and the tools below.
 
 - **Browser downloads** shows received bytes, speed and pause state while
   Klippo is open. A known total adds percentage and time remaining. The
@@ -36,6 +36,92 @@ confirmed imports, shared video presets and playback checks.
   before starting over if the replacement cannot reuse the saved parts.
 - **Site preset** remembers quality, preferred format and audio languages
   for a website. **Check videos** tests playback after saving a video.
+
+### Find duplicates and organize playlists
+
+**Find videos** and **Download File Info** recognize signed links with new
+expiry parameters, alternate YouTube and Vimeo links, and matching video
+IDs from an extractor. Different known resolutions, formats, audio languages,
+audio-only versions, chapter selections and live recordings stay separate.
+Matching titles, channels and durations alone produce a **Possible
+duplicate** warning.
+Only stronger matches are skipped when adding a playlist.
+
+Choose **Tasks > Find duplicate videos** to compare completed local videos,
+including copies from different websites. Klippo compares sizes first,
+then reads files of the same size to compare their SHA-256 checksums.
+**Show in folder** opens a match for review. The scan excludes private
+downloads and never deletes files.
+
+In **Settings > Downloads > Video streams > Group videos by**, choose
+**Playlist** or **Channel / Playlist**. For example, a video from Studio
+in the Lessons playlist goes under `Video\Studio\Lessons`. A missing
+channel falls back to the website, and a missing playlist adds no folder.
+You can search the library by playlist name. Manually chosen folders
+take priority. Existing files stay where they are.
+
+The desktop uses the playlist title from yt-dlp. The matching Chromium
+and Firefox extension source also supplies it when the YouTube page
+identifies both the current video and its playlist. The published 1.9.3
+extension ZIPs predate this addition.
+
+### Schedule one download
+
+Choose **Schedule** in **Download File Info**, enter a local date and
+24-hour time, then choose **Schedule download**. Video captures wait for
+your selection even when early start is enabled for regular files.
+Right-click a paused or queued file to set a start time, or use
+**Tasks > Scheduled downloads** to edit, clear or start it immediately.
+
+- A one-time start takes the file out of its queue. Moving it to a queue
+  clears the individual start. Download limits still apply.
+- Keep Klippo running, including in the tray. **Wake PC if possible**
+  uses the existing Windows wake timer when the computer supports it.
+  A missed start runs when Klippo reopens. Private schedules end when
+  Klippo exits. Live recordings must begin while the stream is playing.
+- Temporary links can expire before the scheduled time. Use **Refresh
+  download address** to replace an expired link.
+
+### Save several subtitle languages
+
+In **Download File Info > Subtitles**, check the tracks you want or
+choose **All**, **None** or **Use settings**. For playlist batches,
+enable **Save subtitles as SRT files next to the video** under **Settings >
+Downloads > Video streams** and enter languages such as `en, ta, hi`.
+An empty language list selects all available languages.
+
+Klippo also reads captions that yt-dlp lists for direct videos. Supported
+WebVTT, SRT and TTML tracks become separate files such as `Lesson.en.srt`
+and `Lesson.ta.srt`. An existing file is preserved by numbering the new
+one. An unavailable track leaves the video intact. Klippo uses available
+captions and skips generated translations, live recordings and chapter clips.
+
+### View download speed and statistics
+
+Click the small graph or choose **Tasks > Download statistics**. Hover
+over the last 60 seconds to read a speed. The window shows current,
+average and peak speed, bytes received this session and totals from the
+download list. The average includes idle time. **Reset session** clears
+the samples and counters. Open a download's **Speed graph** tab for its
+own chart. Samples stay in memory and exclude private and browser-managed
+downloads.
+
+### Back up and restore Klippo
+
+Use **Tasks > Backup and restore > Create backup** to save a protected
+`.klippobackup` file. Pick a location outside the Klippo profile if
+you plan to remove all app data. Restore under the same Windows account
+on this PC. The backup includes settings, saved logins and non-private
+download history. Media files, partial file data and private entries are
+excluded. Keep a separate copy of the actual files.
+
+To restore, pause downloads and stop running queues. Select **Choose
+backup**, review the date and counts, confirm replacement and choose
+**Restore backup**. Klippo first saves a recovery copy in
+`%APPDATA%\Klippo\Backups`. Active transfers in the snapshot return
+paused. Individual starts and automatic queue timers are disabled by
+default. Opt in to restore them if you want missed starts to run.
+Restoring leaves your Windows startup setting and existing files alone.
 
 ### Website presets and playback checks
 
@@ -61,6 +147,20 @@ closed and on disk. Use **Check file again** after correcting the issue.
 Checks apply to individual video files, excluding torrents, audio-only
 downloads and folders of chapter clips. A quick sample can miss damage
 between the samples.
+
+**Auto repair** defaults to **Remux, then re-encode**. When playback
+fails, Klippo asks FFmpeg to rebuild the container and timestamps. If
+that fails, it can re-encode video and audio. Re-encoding uses extra
+time and space, can affect quality and may omit embedded subtitles.
+Choose **Remux only** to avoid re-encoding, or **Off** to skip repair.
+
+A repair must pass a full playback and duration check and any configured
+antivirus scan. Klippo saves a separate `- Repaired.mkv`, keeps the
+original and shows its location in **Properties**. Files with expected
+checksums are excluded. Missing audio or an incomplete source may require
+a fresh download. To run this manually, right-click a finished video
+and choose **Check and repair video**. Choose **Stop repair** from the
+progress window or right-click menu to discard an unfinished repair.
 
 ## Video tools in Klippo 1.9.3
 

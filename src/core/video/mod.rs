@@ -23,6 +23,7 @@ pub(crate) mod resume;
 pub struct Preferences {
     pub quality: Quality,
     pub integrity: integrity::Mode,
+    pub repair: integrity::Repair,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sites: std::collections::BTreeMap<String, presets::SitePreset>,
     /// Copied from the download settings for an inspection, never saved twice.
@@ -76,24 +77,32 @@ pub enum Organize {
     Off,
     Site,
     Channel,
+    Playlist,
+    ChannelPlaylist,
     Date,
     Resolution,
 }
 
 impl Organize {
-    pub const ALL: [Self; 5] = [Self::Off, Self::Site, Self::Channel, Self::Date, Self::Resolution];
+    pub const ALL: [Self; 7] = [Self::Off, Self::Site, Self::Channel, Self::Playlist, Self::ChannelPlaylist, Self::Date, Self::Resolution];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Category folder only",
             Self::Site => "Website",
             Self::Channel => "Channel or website",
+            Self::Playlist => "Playlist",
+            Self::ChannelPlaylist => "Channel / Playlist",
             Self::Date => "Date added",
             Self::Resolution => "Resolution",
         }
     }
 
     pub fn directory(self, parent: &Path, url: &str, info: &Media) -> PathBuf {
+        fn child(parent: &Path, name: &str) -> PathBuf {
+            let clean = sanitize_filename(&name.replace(['/', '\\'], "_").chars().take(70).collect::<String>());
+            parent.join(if clean.is_empty() { "Other" } else { &clean })
+        }
         let site = || {
             web_url(&info.page)
                 .or_else(|| web_url(url))
@@ -105,13 +114,15 @@ impl Organize {
             Self::Site => site(),
             Self::Channel if !info.channel.trim().is_empty() => info.channel.clone(),
             Self::Channel => site(),
+            Self::ChannelPlaylist => return Self::Playlist.directory(&Self::Channel.directory(parent, url, info), url, info),
+            Self::Playlist if info.playlist.trim().is_empty() => return parent.to_owned(),
+            Self::Playlist => info.playlist.clone(),
             Self::Date => chrono::Local::now().format("%Y-%m-%d").to_string(),
             Self::Resolution if info.audio_only => "Audio".into(),
             Self::Resolution if info.height > 0 => format!("{}p", info.height),
             Self::Resolution => "Original".into(),
         };
-        let clean = sanitize_filename(&component.replace(['/', '\\'], "_").chars().take(70).collect::<String>());
-        parent.join(if clean.is_empty() { "Other" } else { &clean })
+        child(parent, &component)
     }
 }
 
@@ -120,6 +131,11 @@ impl Organize {
 pub struct Media {
     pub title: String,
     pub channel: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub playlist: String,
+    /// Only the chosen tracks belong in history.
+    #[serde(skip)]
+    pub captions: Vec<crate::core::tracks::Track>,
     pub page: String,
     pub poster: String,
     pub height: u32,
@@ -130,6 +146,8 @@ pub struct Media {
     pub chapters: Vec<chapters::Chapter>,
     pub estimate: Option<u64>,
     pub audio_only: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub audio_language: String,
     /// None when the source does not tell us whether sound was present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expects_audio: Option<bool>,
@@ -146,8 +164,10 @@ impl Media {
     pub fn normalize(&mut self) {
         self.title = clean_text(&self.title, 240);
         self.channel = clean_text(&self.channel, 120);
+        self.playlist = clean_text(&self.playlist, 160);
         self.source_id = clean_text(&self.source_id, 240);
         self.format_id = clean_text(&self.format_id, 120);
+        self.audio_language = clean_text(&self.audio_language, 48);
         self.height = self.height.min(32768);
         self.estimate = self.estimate.filter(|&n| n > 0);
         if self.live {
@@ -202,7 +222,7 @@ pub fn youtube_id(url: &Url) -> Option<String> {
     let host = url.host_str()?.trim_start_matches("www.");
     let id = if host == "youtu.be" {
         url.path_segments()?.next()?.to_string()
-    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com" {
         match url.path_segments()?.next()? {
             "watch" => url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned(),
             "shorts" | "embed" | "live" => url.path_segments()?.nth(1)?.to_string(),
@@ -214,12 +234,25 @@ pub fn youtube_id(url: &Url) -> Option<String> {
     (id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))).then_some(id)
 }
 
-pub fn identity(link: &str) -> Option<String> {
-    let mut parsed = web_url(link)?;
-    if let Some(id) = youtube_id(&parsed) {
+fn provider_id(url: &Url) -> Option<String> {
+    if let Some(id) = youtube_id(url) {
         return Some(format!("youtube:{id}"));
     }
-    let query: Vec<_> = parsed
+    let mut path = url.path_segments()?;
+    let id = match url.host_str()? {
+        "vimeo.com" | "www.vimeo.com" => path.next()?,
+        "player.vimeo.com" if path.next()? == "video" => path.next()?,
+        _ => return None,
+    };
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| format!("vimeo:{id}"))
+}
+
+pub fn identity(link: &str) -> Option<String> {
+    let mut parsed = web_url(link)?;
+    if let Some(id) = provider_id(&parsed) {
+        return Some(id);
+    }
+    let mut query: Vec<_> = parsed
         .query_pairs()
         .filter(|(key, _)| {
             let key = key.to_ascii_lowercase();
@@ -227,9 +260,12 @@ pub fn identity(link: &str) -> Option<String> {
                 && !key.starts_with("x-amz-")
                 && !key.starts_with("x-goog-")
                 && !key.starts_with("utm_")
+                && !matches!(key.as_str(), "fbclid" | "gclid" | "msclkid")
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
+    // Keep the order of repeated parameters (e.g. ordered track selections).
+    query.sort_by(|a, b| a.0.cmp(&b.0));
     parsed.set_query(None);
     if !query.is_empty() {
         parsed.query_pairs_mut().extend_pairs(query);
@@ -241,7 +277,7 @@ pub fn identity(link: &str) -> Option<String> {
     Some(parsed.into())
 }
 
-pub fn matches(a: &str, am: &Media, b: &str, bm: &Media) -> bool {
+fn compatible(am: &Media, bm: &Media) -> bool {
     // A new recording of the same channel captures a different time window.
     if am.live || bm.live || !am.same_chapter_selection(bm) {
         return false;
@@ -249,10 +285,38 @@ pub fn matches(a: &str, am: &Media, b: &str, bm: &Media) -> bool {
     if am.audio_only != bm.audio_only || (am.height != 0 && bm.height != 0 && am.height != bm.height) {
         return false;
     }
-    if !am.source_id.is_empty() && !bm.source_id.is_empty() {
-        return am.source_id == bm.source_id;
+    if !am.audio_language.is_empty() && !bm.audio_language.is_empty() && !am.audio_language.eq_ignore_ascii_case(&bm.audio_language) {
+        return false;
+    }
+    am.format_id.is_empty() || bm.format_id.is_empty() || am.format_id == bm.format_id
+}
+
+fn source_key(link: &str, info: &Media) -> Option<String> {
+    if !info.source_id.is_empty() {
+        return Some(info.source_id.clone());
+    }
+    [link, &info.page].into_iter().find_map(|s| provider_id(&web_url(s)?))
+}
+
+pub fn matches(a: &str, am: &Media, b: &str, bm: &Media) -> bool {
+    if !compatible(am, bm) {
+        return false;
+    }
+    if let (Some(left), Some(right)) = (source_key(a, am), source_key(b, bm)) {
+        return left == right;
     }
     a.trim() == b.trim() || identity(a).is_some_and(|key| identity(b).as_ref() == Some(&key))
+}
+
+/// A hint to the person choosing files. Never use this to skip a transfer.
+pub fn similar(am: &Media, bm: &Media) -> bool {
+    fn folded(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    }
+    compatible(am, bm)
+        && am.duration > 0 && bm.duration > 0 && am.duration.abs_diff(bm.duration) <= 1
+        && !am.channel.trim().is_empty() && !am.title.trim().is_empty()
+        && folded(&am.channel) == folded(&bm.channel) && folded(&am.title) == folded(&bm.title)
 }
 
 #[cfg(test)]
@@ -268,6 +332,33 @@ mod tests {
         assert!(matches("https://youtu.be/abcdefghijk", &m, "https://youtube.com/watch?v=abcdefghijk&t=45", &m));
         assert!(youtube_id(&web_url("https://notyoutube.com/watch?v=abcdefghijk").unwrap()).is_none());
         assert!(!matches("https://a/v", &m, "https://a/v", &Media { audio_only: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn connects_distinct_cdn_links_to_the_provider_and_keeps_variants() {
+        let mut a = Media { source_id: "youtube:abcdefghijk".into(), format_id: "137+140".into(), ..Default::default() };
+        let b = Media { page: "https://www.youtube-nocookie.com/embed/abcdefghijk".into(), ..Default::default() };
+        assert!(matches("https://a.test/123", &a, "https://b.test/456", &b));
+        assert!(!matches("https://a.test/123", &a, "https://b.test/456", &Media { format_id: "137+251".into(), ..b.clone() }));
+        let dubbed = Media { audio_language: "ta".into(), ..a.clone() };
+        let original = Media { audio_language: "en".into(), ..a.clone() };
+        assert!(!matches("https://a.test/123", &dubbed, "https://b.test/456", &original));
+        a.live = true;
+        assert!(!matches("https://a.test/123", &a, "https://b.test/456", &b));
+        assert_eq!(identity("https://vimeo.com/12345"), identity("https://player.vimeo.com/video/12345?h=a"));
+        assert_ne!(identity("https://vimeo.com/12345"), identity("https://other.test/12345"));
+        assert_eq!(identity("https://x.test/a?q=1&lang=ta"), identity("https://x.test/a?lang=ta&fbclid=2&q=1"));
+        assert_ne!(identity("https://x.test/a?q=1&q=2"), identity("https://x.test/a?q=2&q=1"));
+    }
+
+    #[test]
+    fn title_matches_only_warn_when_duration_and_author_agree() {
+        let a = Media { channel: "Music".into(), title: "One  more".into(), duration: 122, ..Default::default() };
+        let mut b = Media { title: "one MORE".into(), duration: 123, ..a.clone() };
+        assert!(similar(&a, &b));
+        assert!(!matches("https://a.test/x", &a, "https://b.test/y", &b));
+        b.channel.clear();
+        assert!(!similar(&a, &b));
     }
 
     #[test]
@@ -293,5 +384,11 @@ mod tests {
         assert_eq!(Organize::Resolution.directory(parent, "", &m), parent.join("1080p"));
         m.channel.clear();
         assert_eq!(Organize::Channel.directory(parent, "https://www.media.test/clip", &m), parent.join("media.test"));
+        assert_eq!(Organize::Playlist.directory(parent, "", &m), parent);
+        m.channel = "Studio".into();
+        m.playlist = "CON".into();
+        assert_eq!(Organize::ChannelPlaylist.directory(parent, "", &m), parent.join("Studio").join("_CON"));
+        m.playlist = r"..\../evil".into();
+        assert_eq!(Organize::Playlist.directory(parent, "", &m).parent(), Some(parent));
     }
 }

@@ -89,6 +89,18 @@ pub(super) fn read(path: &std::path::Path) -> io::Result<String> {
     decode(data).inspect_err(|_| LOCKED.store(true, Ordering::Relaxed))
 }
 
+/// A damaged external backup must never lock the running profile. Legacy
+/// plaintext is supported only for Klippo's own pre-1.9.3 profile files.
+pub(super) fn decode_backup(data: String) -> io::Result<String> {
+    #[cfg(windows)]
+    if data.starts_with(HEADER) {
+        return decode(data);
+    }
+    #[cfg(not(windows))]
+    let _ = data;
+    Err(io::Error::other("Select a protected Klippo backup created under this Windows account."))
+}
+
 /// Only the GUI, after obtaining its single-instance lock, migrates existing files.
 /// Preserve damaged snapshots byte-for-byte inside the protected wrapper.
 #[cfg(windows)]

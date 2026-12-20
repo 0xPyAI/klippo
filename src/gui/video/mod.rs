@@ -9,6 +9,7 @@ use crate::gui::views::dialog_ui::{name_combo, note};
 use eframe::egui;
 
 pub mod converter;
+pub mod duplicates;
 pub mod covers;
 pub mod inspector;
 pub(crate) mod job;
@@ -21,6 +22,9 @@ impl Media {
         self.estimate = yt.estimated_size().or(self.estimate);
         self.page = yt.watch_url();
         self.source_id = format!("youtube:{}", yt.video_id);
+        if let Some(track) = yt.audio_track_index().and_then(|i| yt.audio_tracks.get(i)) {
+            self.audio_language = video::clean_text(&track.lang, 48);
+        }
         self.format_id = format!("{}+{}", yt.video.as_ref().map_or(0, |v| v.itag), yt.audio.itag);
     }
 }
@@ -70,6 +74,10 @@ impl KlippoApp {
 
     pub(crate) fn media_duplicate(&self, url: &str, media: &Media, private: bool, started: Option<u64>) -> Option<&DownloadItem> {
         duplicate_in(&self.downloads, url, media, private, started)
+    }
+
+    pub(crate) fn similar_video(&self, media: &Media, private: bool, started: Option<u64>) -> Option<&DownloadItem> {
+        self.downloads.iter().find(|d| d.private == private && Some(d.id) != started && video::similar(&d.media, media))
     }
 }
 
@@ -144,7 +152,7 @@ fn show_automatic_helper(ui: &mut egui::Ui, name: &'static str, label: &str, ref
 }
 
 pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
-    use video::integrity::Mode;
+    use video::integrity::{Mode, Repair};
     let mut automatic = Vec::new();
     egui::Grid::new("video_preferences").spacing([15., 7.]).num_columns(2).show(ui, |ui| {
         ui.label("Preferred quality");
@@ -165,6 +173,17 @@ pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
             }
         });
         name_combo(&combo, "Check videos after download", prefs.integrity.label());
+        ui.end_row();
+        ui.label("Auto repair");
+        ui.add_enabled_ui(prefs.integrity != Mode::Off, |ui| {
+            let combo = egui::ComboBox::from_id_salt("video_repair").selected_text(prefs.repair.label()).width(176.).show_ui(ui, |ui| {
+                for mode in [Repair::Automatic, Repair::Remux, Repair::Off] {
+                    ui.selectable_value(&mut prefs.repair, mode, mode.label());
+                }
+            });
+            name_combo(&combo, "Repair failed playback checks", prefs.repair.label());
+            combo.response.on_hover_text("Keep the original and verify a separate MKV. Re-encoding may affect quality and requires extra space.");
+        });
         ui.end_row();
         for (name, label, path) in [("ffmpeg", "FFmpeg", &mut prefs.ffmpeg), ("yt-dlp", "yt-dlp", &mut prefs.extractor)] {
             let title = ui.label(label);

@@ -150,7 +150,7 @@ fn render_row(ui: &mut Ui, item: &DownloadItem, columns: &Columns, height: f32, 
         s if item.media.live && s.transferring() => (Icon::Stop, "Stop & save recording", TableAction::PauseOne),
         s if s.transferring() && item.media.selected_chapters() > 0 && !item.resumable_transfer() => (Icon::Stop, "Stop download", TableAction::PauseOne),
         DownloadStatus::Downloading | DownloadStatus::Connecting => (Icon::Pause, "Pause download", TableAction::PauseOne),
-        DownloadStatus::Queued => (Icon::Play, "Start download", TableAction::ResumeOne),
+        DownloadStatus::Queued if item.schedule.is_none() => (Icon::Play, "Start download", TableAction::ResumeOne),
         _ => (Icon::Play, item.resume_label(), TableAction::ResumeOne),
     };
     let color = if item.status == DownloadStatus::Completed { look.text_secondary } else { look.accent };
@@ -221,7 +221,12 @@ fn status_cell(ui: &Ui, rect: Rect, item: &DownloadItem, look: &Theme) {
     use DownloadStatus::*;
     let color = status_color(look, item.status);
     let p = ui.painter();
-    let label = item.status.display_text();
+    let label = if item.repairing { "Repairing video" } else { item.status.display_text() };
+    if let Some(when) = item.schedule {
+        text_line(p, top_line(rect), "Scheduled", theme::semibold(12.5), look.accent);
+        text_line(p, bottom_line(rect), &when.label(), FontId::proportional(12.), look.text_secondary);
+        return;
+    }
     if let Some(step) = item.chapter_progress() {
         text_line(p, top_line(rect), &step, theme::semibold(12.5), color);
         let track = Rect::from_min_size(rect.left_center() + vec2(0., 7.), vec2(rect.width(), 5.));

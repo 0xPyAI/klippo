@@ -349,7 +349,7 @@ fn downloads_tab(app: &mut KlippoApp, ui: &mut Ui) {
         note(ui, "Scheduled queues skip these dialogs.");
         ui.separator();
         ui.checkbox(&mut s.start_while_dialog, "Start downloading while Download File Info is open")
-            .on_hover_text("Files from the browser or the clipboard start at once; Cancel removes them");
+            .on_hover_text("Regular files from the browser or clipboard start at once. Videos wait for your selections.");
         ui.checkbox(&mut s.queue_panel_on_later, "Let me choose a queue when I select Download Later");
         ui.checkbox(&mut s.queue_panel_on_batch, "Let me choose a queue after adding a batch");
         ui.checkbox(&mut s.ignore_time_changes, "Ignore changes to the file date when resuming");
@@ -844,7 +844,7 @@ fn render_sub_dialog(app: &mut KlippoApp, ctx: &Context) {
                             .hint_text(RichText::new("All languages").color(muted)).desired_width(f32::INFINITY)).labelled_by(subtitles.id);
                     });
                     ui.add_space(4.0);
-                    note(ui, "Choose different audio or subtitles for an individual video in Download File Info.");
+                    note(ui, "Enter several languages, such as en, ta, hi. Leave blank for all available languages. Change the selection for one video in Download File Info.");
                 }
                 OptionsSub::Torrent => {
                     page_header(ui, PageIcon::Downloads, "BitTorrent");

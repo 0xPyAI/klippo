@@ -35,6 +35,9 @@ pub struct Track {
     /// Made by speech recognition (YouTube "auto-generated").
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// A separate caption URL discovered on the page, independent of the media request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
     /// Estimated video plus this audio rendition. Only used in the picker.
     #[serde(skip)]
     pub download_estimate: Option<u64>,
@@ -49,6 +52,9 @@ impl Track {
         }
         if self.forced && !label.to_lowercase().contains("forced") {
             label.push_str(" (forced)");
+        }
+        if self.auto && !label.to_lowercase().contains("auto") {
+            label.push_str(" (auto)");
         }
         label
     }
@@ -552,7 +558,7 @@ fn vtt_offset(map: Option<(u64, f64)>, start: f64) -> f64 {
     ticks as f64 / 90_000.0 - local
 }
 
-/// The cues of one subtitle file (WebVTT or TTML), on the video's time line.
+/// The cues of one subtitle file (WebVTT, SubRip or TTML), on the video's time line.
 pub fn cues_of(text: &str, start: f64) -> Result<Vec<Cue>, String> {
     let body = text.trim_start_matches('\u{feff}').trim_start();
     if body.starts_with("WEBVTT") {
@@ -567,7 +573,15 @@ pub fn cues_of(text: &str, start: f64) -> Result<Vec<Cue>, String> {
     } else if body.starts_with("<?xml") || body.starts_with("<tt") || body.contains("<tt ") || body.contains(":tt ") {
         Ok(parse_ttml(body))
     } else {
-        Err("the subtitles are not WebVTT or TTML".to_string())
+        let mut lines = body.lines();
+        if lines.next().is_some_and(|s| s.trim().parse::<u32>().is_ok()) && lines.next().is_some_and(|s| s.contains("-->")) {
+            let mut cues = Vec::new();
+            for block in body.replace("\r\n", "\n").split("\n\n") {
+                read_block(block, &mut cues);
+            }
+            return Ok(cues);
+        }
+        Err("the subtitles are not WebVTT, SRT or TTML".to_string())
     }
 }
 
@@ -583,16 +597,19 @@ async fn fetch_text(client: &Client, request: &RequestOptions, url: &str, range:
     if let Some((offset, len)) = range {
         req = req.header(RANGE, format!("bytes={}-{}", offset, offset + len.max(1) - 1));
     }
-    let resp = req.send().await.map_err(|e| http::describe_error(&e))?;
+    let mut resp = req.send().await.map_err(|e| http::describe_error(&e))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
     if resp.content_length().is_some_and(|l| l as usize > MAX_TEXT) {
         return Err("the subtitle file is too large".to_string());
     }
-    let bytes = resp.bytes().await.map_err(|e| http::describe_error(&e))?;
-    if bytes.len() > MAX_TEXT {
-        return Err("the subtitle file is too large".to_string());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| http::describe_error(&e))? {
+        if bytes.len() + chunk.len() > MAX_TEXT {
+            return Err("the subtitle file is too large".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -651,6 +668,20 @@ pub fn sidecar_path(video: &Path, track: &Track, used: &mut HashSet<PathBuf>) ->
     }
 }
 
+fn write_sidecar(video: &Path, track: &Track, used: &mut HashSet<PathBuf>, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(video.parent().unwrap_or_else(|| Path::new(".")))?;
+    tmp.write_all(text.as_bytes())?;
+    loop {
+        let path = sidecar_path(video, track, used);
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
+            Err(e) => return Err(e.error),
+        }
+    }
+}
+
 /// Saves each track as an SRT file next to `video`; `start` is the video's
 /// first time on the MPEG-TS clock (seconds). Returns the problems, if any:
 /// a missing subtitle file does not fail the video.
@@ -664,11 +695,12 @@ pub async fn save_subtitles(request: &RequestOptions, tracks: &[Track], video: &
     };
     let mut used = HashSet::new();
     let mut problems = Vec::new();
+    let external = RequestOptions { proxy: request.proxy.clone(), ..Default::default() };
     for track in tracks {
-        let path = sidecar_path(video, track, &mut used);
-        let result = match fetch_cues(&client, request, &track.url, start).await {
+        let (options, offset) = if track.external { (&external, 0.) } else { (request, start) };
+        let result = match fetch_cues(&client, options, &track.url, offset).await {
             Ok(cues) if cues.is_empty() => Err("no subtitle lines".to_string()),
-            Ok(cues) => std::fs::write(&path, to_srt(&cues)).map_err(|e| e.to_string()),
+            Ok(cues) => write_sidecar(video, track, &mut used, &to_srt(&cues)).map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
         if let Err(e) = result {
@@ -684,6 +716,23 @@ mod tests {
 
     fn track(name: &str, lang: &str, default: bool) -> Track {
         Track { name: name.into(), lang: lang.into(), url: format!("https://x/{}.m3u8", lang), default, ..Default::default() }
+    }
+
+    #[test]
+    fn multiline_subrip_and_multiple_languages_preserve_existing_files() {
+        let cues = cues_of("1\r\n00:00:01,000 --> 00:00:03,500\r\nOne\r\nTwo\r\n\r\n2\r\n00:00:04,000 --> 00:00:05,000\r\nThree", 0.).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "One\nTwo");
+        assert_eq!(cues[0].end, 3.5);
+        let dir = tempfile::tempdir().unwrap();
+        let mut used = HashSet::new();
+        std::fs::write(dir.path().join("Clip.en.srt"), "original").unwrap();
+        for lang in ["en", "ta"] {
+            write_sidecar(&dir.path().join("Clip.mp4"), &track("", lang, false), &mut used, &to_srt(&cues)).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("Clip.en.srt")).unwrap(), "original");
+        assert!(dir.path().join("Clip.en.2.srt").is_file());
+        assert!(dir.path().join("Clip.ta.srt").is_file());
     }
 
     #[test]

@@ -123,9 +123,12 @@ fn card(app: &KlippoApp, ui: &Ui, item: &DownloadItem, rect: Rect, events: &mut 
     if !details.is_empty() {
         parts.push(details);
     }
+    if !item.media.playlist.is_empty() {
+        parts.push(item.media.playlist.clone());
+    }
     parts.push(item.size_string());
     if status != DownloadStatus::Completed {
-        parts.insert(0, item.chapter_progress().unwrap_or_else(|| status.display_text().into()));
+        parts.insert(0, item.display_status());
     }
     text_line(
         p,
@@ -136,6 +139,15 @@ fn card(app: &KlippoApp, ui: &Ui, item: &DownloadItem, rect: Rect, events: &mut 
     );
     let resp = resp.on_hover_ui(|ui| {
         ui.strong(&item.filename);
+        if item.schedule.is_some() {
+            ui.label(item.display_status());
+        }
+        if !item.media.playlist.is_empty() {
+            ui.label(format!("Playlist · {}", item.media.playlist));
+        }
+        if !item.media.audio_language.is_empty() {
+            ui.label(format!("Audio · {}", crate::core::tracks::language_name(&item.media.audio_language)));
+        }
         ui.label(media_list::source(item));
         if let Some(e) = &item.error_message {
             ui.colored_label(look.warning, e);

@@ -14,8 +14,9 @@ const master = mediaHost + "live.m3u8";
 const variant = mediaHost + "720.m3u8";
 const live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6,\n42.ts\n";
 
-function player({ description, markers, otherVideo, isLive, isLiveNow, hls, drm } = {}) {
+function player({ description, markers, otherVideo, isLive, isLiveNow, hls, drm, list, playlist } = {}) {
   const location = new URL(tab.url);
+  if (list) location.searchParams.set("list", list);
   const events = {};
   let posted;
   const window = {
@@ -28,6 +29,7 @@ function player({ description, markers, otherVideo, isLive, isLiveNow, hls, drm 
     },
     ytInitialData: {
       currentVideoEndpoint: { watchEndpoint: { videoId: otherVideo || videoId } },
+      contents: { twoColumnWatchNextResults: { playlist: { playlist } } },
       playerOverlays: { playerOverlayRenderer: { decoratedPlayerBarRenderer: { decoratedPlayerBarRenderer: {
         playerBar: { multiMarkersPlayerBarRenderer: { markersMap: markers } },
       } } } },
@@ -73,6 +75,29 @@ test("YouTube chapter markers preserve millisecond boundaries and ignore other v
   assert.deepEqual(player({ markers, otherVideo: "zyxwvutsrqp" }).chapters, []);
   assert.deepEqual(player({ markers, drm: "protected" }).chapters, []);
   assert.deepEqual(player({ markers, isLive: true }).chapters, []);
+});
+
+test("playlist titles reach the desktop only for the active playlist and video", async () => {
+  const list = "PLexample";
+  const playlist = { playlistId: list, title: { runs: [{ text: "Travel" }, { text: " lessons" }] } };
+  const info = player({ list, playlist });
+  assert.equal(info.playlist, "Travel lessons");
+  assert.equal(player({ playlist }).playlist, "");
+  assert.equal(player({ list: "another", playlist }).playlist, "");
+  assert.equal(player({ list, playlist, otherVideo: "other" }).playlist, "");
+  const { bg, send, items } = session({});
+  info.formats = [
+    { itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', audioDefault: true, size: 1000 },
+    { itag: 137, mime: 'video/mp4; codecs="avc1.640028"', height: 1080, size: 7500 },
+  ];
+  await bg.context.handleMessage({ type: "youtube-info", info }, { tab: { ...tab, url: tab.url + "&list=" + list } });
+  bg.get("youtube").get(tab.id).templates = [{ url: mediaHost + "stream", body: "AA==" }];
+  assert.equal(items().length, 2);
+  for (const item of items()) {
+    const sent = await send(item.key);
+    assert.equal(sent.media.playlist, "Travel lessons");
+    assert.equal(sent.url, tab.url);
+  }
 });
 
 test("timestamped descriptions reach the native chapter picker for video and audio", async () => {

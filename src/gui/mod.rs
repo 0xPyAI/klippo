@@ -4,8 +4,11 @@ pub mod state;
 pub mod manager;
 pub mod clipboard;
 pub mod queues;
+pub mod schedule;
+mod statistics;
 pub mod ipc;
 mod browser;
+mod backup;
 pub mod system;
 #[cfg(windows)]
 pub mod tray;
@@ -100,6 +103,7 @@ impl eframe::App for KlippoApp {
 
         // Poll background events
         self.process_background_events();
+        self.statistics.sample(std::time::Instant::now(), &self.downloads);
         self.check_results();
         self.process_clipboard_events();
         self.process_dropped_urls();
@@ -220,6 +224,10 @@ impl eframe::App for KlippoApp {
         video::converter::render(self, ctx);
         render_options_modal(self, ctx);
         render_scheduler_modal(self, ctx);
+        schedule::render(self, ctx);
+        statistics::render(self, ctx);
+        video::duplicates::render(self, ctx);
+        backup::render(self, ctx);
         render_speed_limiter_modal(self, ctx);
         render_file_properties_modal(self, ctx);
         render_batch_download_modal(self, ctx);
