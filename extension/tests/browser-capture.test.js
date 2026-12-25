@@ -33,6 +33,118 @@ function setup({ session = {}, current = initial, firefox = false, enabled = tru
   return { bg, requests, state, downloads, changed };
 }
 
+const iconPage = "https://www.flaticon.com/free-animated-icon/clock_12345678";
+const iconRequest = "https://www.flaticon.com/download/icon/12345678";
+const icon = {
+  ...initial, url: iconRequest, finalUrl: iconRequest, referrer: iconPage + "?origin=search#private",
+  filename: "clock.png", mime: "image/png",
+};
+
+test("Flaticon keeps the original browser transfer and imports the finished icon once", async () => {
+  const session = {};
+  const first = setup({ session, current: icon, config: { extension_build: 2026122502 } });
+  assert.equal(await first.bg.context.offer(icon), false);
+  first.bg.get("clearTimeout(progressTimer)"); // Suspend the old worker before restoring its session.
+  assert.deepEqual(first.downloads(), []);
+  assert.deepEqual(first.requests.map(r => r.action), ["check-capture"]);
+  assert.equal(first.requests[0].url, iconPage);
+  assert.doesNotMatch(JSON.stringify(session), /flaticon\.com|clock|12345678|origin=search|#private/);
+  const complete = { ...icon, state: "complete", fileSize: 10240, filename: "C:\\Downloads\\clock (1).png" };
+  const next = setup({ session, current: complete });
+  await Promise.all([next.changed("complete"), next.changed("complete")]);
+  assert.deepEqual(next.requests, [{
+    action: "adopt", path: complete.filename, filename: "clock (1).png", mime: "image/png",
+    force: false, private: false, url: iconPage, referer: iconPage, file_size: 10240,
+  }]);
+  assert.deepEqual(next.downloads(), ["downloads.erase"]);
+  assert.deepEqual(session.browserImports, {});
+});
+
+test("Flaticon handles fast Firefox downloads, missing referrers and redirects without sharing temporary URLs", async () => {
+  const page = "https://www.flaticon.com/free-icon/camera_654321";
+  const link = "https://www.flaticon.com/download/icon/654321";
+  const cdn = "https://cdn.example.org/camera.png?session=hidden";
+  for (const [url, finalUrl, referrer, expected] of [
+    [link + "?token=hidden", cdn, page + "?term=camera", page],
+    [cdn, link + "/#fragment", iconPage, "https://www.flaticon.com/"],
+    [link, "", "", "https://www.flaticon.com/"],
+    [link, "", "https://example.org/free-icon/camera_654321", "https://www.flaticon.com/"],
+  ]) {
+    const current = { ...icon, url, finalUrl, referrer, filename: "camera.png", state: "complete", incognito: true };
+    const run = setup({ current, firefox: true });
+    await run.bg.listeners["downloads.onCreated"][0](current);
+    assert.equal(run.requests.length, 1);
+    assert.equal(run.requests[0].action, "adopt");
+    assert.equal(run.requests[0].url, expected);
+    assert.equal(run.requests[0].private, true);
+    assert.doesNotMatch(JSON.stringify(run.requests), /hidden|fragment|term=|cookies|post_data|download\/icon/);
+    assert.deepEqual(run.downloads(), ["downloads.erase"]);
+  }
+});
+
+test("Flaticon leaves excluded, cancelled or failed downloads in the browser", async () => {
+  const excluded = setup({ current: icon, config: { extension_build: 2026122502 }, result: "ignored" });
+  assert.equal(await excluded.bg.context.offer(icon), false);
+  assert.deepEqual(excluded.requests.map(m => m.action), ["check-capture"]);
+  assert.deepEqual(excluded.downloads(), []);
+  assert.equal(excluded.bg.get("adopting.size"), 0);
+  for (const change of [{ state: "interrupted" }, { state: "complete", mime: "text/html" }, { state: "complete", exists: false }]) {
+    const run = setup({ current: icon });
+    assert.equal(await run.bg.context.offer(icon), false);
+    run.state.current = { ...icon, ...change };
+    await run.changed(change.state);
+    assert.deepEqual(run.requests, []);
+    assert.deepEqual(run.downloads(), []);
+  }
+  const complete = { ...icon, state: "complete", filename: "C:\\Downloads\\clock.png" };
+  const offline = setup({ current: complete, result: "offline" });
+  assert.equal(await offline.bg.context.offer(complete), false);
+  assert.deepEqual(offline.requests.map(m => m.action), ["adopt"]);
+  assert.deepEqual(offline.downloads(), []);
+  assert.equal(offline.bg.get(`recoveries.get(${icon.id}).kind`), "import");
+});
+
+test("Flaticon does not offer an attachment or video again, even after a browser redirect", async () => {
+  const run = setup({ config: { capture_fetched: true } });
+  const details = {
+    url: iconRequest, type: "xmlhttprequest", method: "GET", statusCode: 200, requestId: "icon", tabId: 5,
+    responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="icon.mp4"' }, { name: "Content-Type", value: "video/mp4" }],
+  };
+  await run.bg.context.maybeCaptureAttachment(details);
+  assert.deepEqual(run.requests, []);
+  assert.equal(run.bg.context.classify(details), null);
+  const redirected = "https://cdn.example.org/temporary/icon.png";
+  run.bg.listeners["webRequest.onBeforeRedirect"][0]({ method: "GET", url: iconRequest, redirectUrl: redirected });
+  const after = { ...icon, url: redirected, finalUrl: redirected, referrer: "" };
+  run.state.current = after;
+  assert.equal(await run.bg.context.offer(after), false);
+  assert.deepEqual(run.requests, []);
+  assert.deepEqual(run.downloads(), []);
+});
+
+test("the Flaticon menu points to the matching public icon page instead of replaying a download", async () => {
+  for (const linkUrl of [iconRequest + "?token=hidden", iconPage + "?origin=search"]) {
+    const run = setup();
+    await run.bg.listeners["contextMenus.onClicked"][0]({ menuItemId: "klippo-download", linkUrl, pageUrl: icon.referrer }, { id: 2, windowId: 5 });
+    assert.deepEqual(plain(run.bg.calls.find(c => c.name === "tabs.create")?.args[0]), { url: iconPage, windowId: 5 });
+    assert.deepEqual(run.requests, []);
+  }
+});
+
+test("ordinary Flaticon files, unrelated URLs and lookalike hosts keep normal capture", async () => {
+  for (const url of [
+    iconRequest + ".png", "https://www.flaticon.com/download/icon/abc", "https://www.flaticon.com/other/file.zip",
+    "https://cdn-icons-png.flaticon.com/512/654/654321.png", "https://notflaticon.com/download/icon/12345678",
+    "https://flaticon.com.example.org/download/icon/12345678", "https://flaticon.com@external.example/download/icon/12345678",
+    "https://external.example/file?src=https://www.flaticon.com/download/icon/12345678",
+  ]) {
+    const current = { ...icon, url, finalUrl: url };
+    const run = setup({ current });
+    assert.equal(await run.bg.context.offer(current), true, url);
+    assert.equal(run.requests[0].action, "download");
+  }
+});
+
 test("Chromium keeps the original TorUpload transfer and imports the actual saved name once after a worker restart", async () => {
   const session = {};
   const first = setup({ session });

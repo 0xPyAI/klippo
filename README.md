@@ -455,6 +455,27 @@ the browser's Downloads page. **Retry import** uses the existing file.
 If you still use the 1.9.3 desktop app, check Klippo before trying again.
 That version can accept the file but cannot confirm the completed move.
 
+### Flaticon icons and HTTP 403
+
+Use **Download** on the original Flaticon icon page. A copied
+`/download/icon/<number>` address can return **403 Forbidden** or an
+error page when Klippo requests it again.
+
+- **Using the extension shipped with 1.9.4** — On Flaticon, enable
+  **Always finish in browser** in the Klippo popup. Start the download
+  again on the site and leave **Capture downloads** on.
+- **Using the [updated extension](extension/README.md#flaticon-icons)**
+  (build `2026122601` or later) — This works automatically for numbered
+  Flaticon icon downloads with the 1.9.4 desktop app. The browser saves
+  the file and Klippo imports it once. The old failed entry stays separate.
+
+The updated desktop source also recognizes pasted Flaticon icon links.
+For a public icon page, choose **Open in browser**. For an earlier failed
+download, choose **Refresh download address** and **Open source page**
+when Klippo knows the matching page. In private mode, copy the page
+link into a private window. If only the numbered address is available,
+return to the icon on Flaticon.
+
 ### TorUpload downloads
 
 Use the [1.9.4 browser extension](extension/README.md#torupload-downloads)

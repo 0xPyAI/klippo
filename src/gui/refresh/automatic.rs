@@ -84,7 +84,7 @@ pub(in crate::gui) fn auto_page(item: &DownloadItem) -> Option<String> {
     let source = video::web_url(&item.url)?;
     let page = super::page_for(item)?;
     let mut page = video::discover::related(&source, &page)?;
-    if page == source || http::torupload_page(page.as_str()) || http::torupload_page(&item.url) {
+    if page == source || http::browser_download_help(page.as_str()).is_some() || http::browser_download_help(&item.url).is_some() {
         return None;
     }
     page.set_fragment(None);

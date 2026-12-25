@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_head.js", "transfe
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122502;
+const EXTENSION_BUILD = 2026122601;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -509,6 +509,7 @@ function responseSize(status, range, length, encoding, partial) {
 function classify(details) {
   if (details.tabId < 0 || SKIP_TYPES.has(details.type)) return null;
   if (!/^https?:/i.test(details.url) || details.statusCode >= 300) return null;
+  if (flaticonRequest(details.url)) return null; // Even MP4 icons need the original browser request.
   // googlevideo.com (YouTube) stream addresses are never offered: they serve
   // only their first megabyte to other programs.
   if (/^https?:\/\/[^/]*\.googlevideo\.com\//i.test(details.url)) return null;
@@ -1446,7 +1447,7 @@ async function maybeCaptureAttachment(details) {
   const header = (name) => headers.find((h) => h.name.toLowerCase() === name);
   const cd = header("content-disposition");
   if (!cd || !/attachment/i.test(cd.value || "")) return; // only an explicit "save me" response
-  if (torUploadRequest(details) || temporaryLink(details.url) || formMatch(details.url)) return; // let the browser finish
+  if (torUploadRequest(details) || flaticonRequest(details.url) || temporaryLink(details.url) || formMatch(details.url)) return; // let the browser finish
   if (await wantsBrowser(details.documentUrl, details.initiator, details.originUrl, details.url)) return;
   const ct = header("content-type");
   const mime = ct ? (ct.value || "").split(";")[0].trim().toLowerCase() : "";
@@ -2270,6 +2271,12 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     if (media.get(tabId)?.some(m => m.instagram && m.key === key)) {
       return downloadMedia(tabId, key, info.frameUrl || info.pageUrl);
     }
+  }
+  const icon = flaticonIcon(url);
+  if (icon) {
+    const page = icon.page || flaticonSource(icon, info.frameUrl || info.pageUrl || tab?.url);
+    await api.tabs.create({ url: page, windowId: tab?.windowId });
+    return;
   }
   const site = torUploadUrl(url);
   if ((site && /^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname)) ||

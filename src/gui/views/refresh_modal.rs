@@ -24,9 +24,8 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
     let filename = item.filename.clone();
     let is_video = stream || youtube || !item.media.is_empty();
     let problem = item.error_message.as_deref() == Some(crate::core::video::resume::CHANGED);
-    let browser_file = item.error_message.as_deref().is_some_and(|message| {
-        message.contains(crate::core::http::TORUPLOAD_HELP) || message.contains(crate::core::http::WEBPAGE_HELP)
-    });
+    let flaticon = crate::core::http::flaticon_icon(&item.url).is_some();
+    let browser_file = item.error_message.as_deref().is_some_and(refresh::browser_error);
     let Some(r) = app.refresh.as_mut() else {
         return;
     };
@@ -62,7 +61,10 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
             }
         } else {
             let busy = r.busy();
-            if youtube {
+            if flaticon {
+                ui.label(crate::core::http::FLATICON_HELP);
+                note(ui, "Capture the file again with the updated Klippo extension. The import creates a separate entry.");
+            } else if youtube {
                 ui.label("Play this video again. Use the Klippo button and choose the original quality and audio.");
             } else if stream {
                 ui.label("Recheck the page, paste a new playlist link, or capture this video with the Klippo button.");
@@ -77,7 +79,7 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
             }
             if let Some(page) = &page {
                 ui.horizontal(|ui| {
-                    if !youtube && is_video && button(ui, !busy, "Check source again").clicked() {
+                    if !flaticon && !youtube && is_video && button(ui, !busy, "Check source again").clicked() {
                         lookup = Some(page.clone());
                     }
                     if private {
@@ -89,7 +91,7 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
                     }
                 });
             }
-            if !youtube {
+            if !flaticon && !youtube {
                 ui.horizontal(|ui| {
                     let hint = if stream { "New video page or playlist URL" } else { "New file link" };
                     let input = ui.add_enabled(
@@ -133,7 +135,7 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
                 if primary_button(ui, true, "Use selected format").clicked() {
                     address = r.choices.get(r.selected).cloned();
                 }
-            } else {
+            } else if !flaticon {
                 note(ui, "Waiting for a matching link from the browser…");
             }
             if problem {
@@ -142,7 +144,9 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
             if let Some(error) = &r.error {
                 ui.colored_label(look.danger, error);
             }
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut r.restart, "Start over with the new link (asks first)"));
+            if !flaticon {
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut r.restart, "Start over with the new link (asks first)"));
+            }
         }
         ui.separator();
         ui.horizontal(|ui| right_buttons(ui, |ui| cancel = button(ui, true, "Cancel").clicked()));

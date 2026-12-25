@@ -627,18 +627,21 @@ pub fn show(app: &mut KlippoApp, ctx: &Context) {
                 action = Action::Back;
             }
             if view.rows.is_empty() && view.work.is_none() && video::web_url(&view.url).is_some() {
-                if http::torupload_page(&view.url) {
+                let icon = http::flaticon_icon(&view.url);
+                let page = icon.as_ref().and_then(|i| i.page.as_deref())
+                    .or_else(|| http::torupload_page(&view.url).then(|| view.url.trim()));
+                if let Some(page) = page {
                     if view.private {
                         if button(ui, true, "Copy link for private window").clicked() {
-                            ctx.copy_text(view.url.trim().to_string());
+                            ctx.copy_text(page.to_owned());
                         }
                     } else if primary_button(ui, true, "Open in browser").clicked() {
-                        match open::that(view.url.trim()) {
+                        match open::that(page) {
                             Ok(()) => action = Action::Close,
                             Err(_) => view.error = Some("Could not open the browser. Copy the link into your browser.".into()),
                         }
                     }
-                } else if button(ui, true, "File info").clicked() {
+                } else if icon.is_none() && button(ui, true, "File info").clicked() {
                     action = Action::File;
                 }
             }

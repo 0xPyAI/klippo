@@ -115,6 +115,8 @@ async function loadMedia() {
     }
     if (/^https?:$/.test(url.protocol) && /(^|\.)torupload\.com\.?$/i.test(url.hostname)) {
       byId("captureHint").textContent = "TorUpload files appear in Klippo after your browser finishes saving them.";
+    } else if (/^https?:$/.test(url.protocol) && /^(?:www\.)?flaticon\.com\.?$/i.test(url.hostname)) {
+      byId("captureHint").textContent = "Use Download on the Flaticon icon page. Your browser saves the file before Klippo imports it.";
     }
   } catch {} // The browser can omit the address for a restricted tab.
   const media = await send({ type: "get-media", tabId });

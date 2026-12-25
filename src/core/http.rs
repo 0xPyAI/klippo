@@ -164,6 +164,46 @@ impl RequestOptions {
     }
 }
 
+pub(crate) const FLATICON_HELP: &str =
+    "Use Download on the original Flaticon icon page in your browser. Copying the numbered download link can cause HTTP 403.";
+
+/// A public icon page can be reopened, but the download it generates belongs to
+/// that browser transfer. Keep only the page for the same icon, without tracking.
+pub(crate) struct FlaticonIcon {
+    pub id: String,
+    pub page: Option<String>,
+}
+
+pub(crate) fn flaticon_icon(address: &str) -> Option<FlaticonIcon> {
+    let url = super::video::web_url(address)?;
+    let host = url.host_str()?;
+    if !matches!(host.strip_suffix('.').unwrap_or(host), "www.flaticon.com" | "flaticon.com") {
+        return None;
+    }
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let (prefix, name) = path.rsplit_once('/')?;
+    let (id, page) = match prefix {
+        "/download/icon" => (name, None),
+        "/free-icon" | "/free-animated-icon" => {
+            let (slug, id) = name.rsplit_once('_')?;
+            if slug.is_empty() || !slug.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+                return None;
+            }
+            (id, Some(format!("{}{}", url.origin().ascii_serialization(), url.path())))
+        }
+        _ => return None,
+    };
+    (!id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())).then(|| FlaticonIcon { id: id.into(), page })
+}
+
+pub(crate) fn browser_download_help(address: &str) -> Option<&'static str> {
+    if torupload_page(address) {
+        Some(TORUPLOAD_HELP)
+    } else {
+        flaticon_icon(address).map(|_| FLATICON_HELP)
+    }
+}
+
 pub(crate) const TORUPLOAD_HELP: &str =
     "Complete TorUpload’s download steps in your browser. With capture enabled, Klippo imports the file when the browser finishes.";
 
@@ -552,6 +592,30 @@ mod tests {
         assert!(!html_prefix(b"PK\x03\x04<html>"));
         assert!(!html_prefix(b"<html5-video>"));
         assert!(html_mime("APPLICATION/XHTML+XML; charset=utf-8"));
+    }
+
+    #[test]
+    fn flaticon_downloads_and_public_pages_are_distinct_from_files_and_lookalikes() {
+        let link = "https://www.flaticon.com/download/icon/12345678?token=private#fragment";
+        let icon = flaticon_icon(link).unwrap();
+        assert_eq!(icon.id, "12345678");
+        assert!(icon.page.is_none());
+        assert_eq!(browser_download_help(link), Some(FLATICON_HELP));
+        for page in ["https://www.flaticon.com/free-animated-icon/clock_12345678", "https://flaticon.com/free-icon/camera_654321"] {
+            assert_eq!(flaticon_icon(&format!("{page}?origin=search#private")).unwrap().page.as_deref(), Some(page));
+        }
+        for unrelated in [
+            "https://www.flaticon.com/download/icon/",
+            "https://www.flaticon.com/download/icon/12345678.png",
+            "https://flaticon.com/download/icon/123/preview",
+            "https://cdn-icons-png.flaticon.com/512/654/654321.png",
+            "https://flaticon.com.example.org/download/icon/12345678",
+            "https://flaticon.com@other.example/download/icon/12345678",
+            "https://user@www.flaticon.com/download/icon/12345678",
+            "ftp://flaticon.com/download/icon/12345678",
+        ] {
+            assert!(flaticon_icon(unrelated).is_none(), "{unrelated}");
+        }
     }
 
     #[test]

@@ -300,8 +300,8 @@ impl DownloadEngine {
 
     /// Probe remote HTTP server for size, range support, validators and file name.
     pub async fn probe_server(&mut self) -> Result<(), BoxError> {
-        if http::torupload_page(&self.url) {
-            return Err(http::TORUPLOAD_HELP.into());
+        if let Some(message) = http::browser_download_help(&self.url) {
+            return Err(message.into());
         }
         *self.status.write().await = EngineStatus::Connecting;
         self.request.scope_credentials(&self.url);
@@ -1079,6 +1079,16 @@ async fn segment_worker_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flaticon_links_require_the_browser_before_any_transfer() {
+        let folder = tempfile::tempdir().unwrap();
+        for link in ["https://www.flaticon.com/download/icon/12345678", "https://www.flaticon.com/free-icon/camera_654321"] {
+            let mut engine = DownloadEngine::new(link, Some(folder.path()), Some("icon.png"), 1, 0);
+            assert_eq!(engine.probe_server().await.unwrap_err().to_string(), http::FLATICON_HELP);
+            assert!(!engine.output_path.exists());
+        }
+    }
 
     #[tokio::test]
     async fn automatic_recovery_never_truncates_an_unconfirmed_partial_file() {

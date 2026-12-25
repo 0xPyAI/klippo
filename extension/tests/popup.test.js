@@ -58,6 +58,14 @@ async function popup({ url, incognito = false, site, visible = false, items = []
   return { el, window, update: (items, tabId = 42) => listener({ type: "klippo-popup-media", tabId, items }) };
 }
 
+test("Flaticon explains browser capture without exposing a private icon link", async () => {
+  const { el } = await popup({ url: "https://www.flaticon.com/free-icon/camera_654321?origin=search" });
+  assert.match(el("captureHint").textContent, /Flaticon.*browser/);
+  assert.doesNotMatch(el("captureHint").textContent, /camera|654321|search/);
+  const other = await popup({ url: "https://flaticon.com.example.org/free-icon/camera_654321" });
+  assert.equal(other.el("captureHint").textContent, undefined);
+});
+
 test("TorUpload explains the browser transfer without showing the file address", async () => {
   const { el } = await popup({ url: "https://www.torupload.com/filedl/sample#fragment" });
   assert.match(el("captureHint").textContent, /after your browser finishes/);

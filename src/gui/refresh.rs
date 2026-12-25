@@ -1,6 +1,7 @@
 //! Renew expired file and video sessions without renaming the output. A
 //! refreshed stream must also pass the on-disk revision check in the engine.
 use crate::core::{
+    http,
     video::{self, Media},
     ResumeManager, YoutubeSpec,
 };
@@ -154,6 +155,17 @@ pub fn recommend_refresh(item: &DownloadItem) -> bool {
 }
 
 pub fn page_for(item: &DownloadItem) -> Option<String> {
+    if let Some(icon) = http::flaticon_icon(&item.url) {
+        // Older captures can have a 403 and only the generated URL. Reopen
+        // the matching icon page when known, never a different icon or token.
+        return icon.page.or_else(|| {
+            [item.referer.as_deref(), Some(&item.media.page)]
+                .into_iter()
+                .flatten()
+                .filter_map(http::flaticon_icon)
+                .find_map(|source| source.page.filter(|_| source.id == icon.id))
+        });
+    }
     item.youtube
         .as_ref()
         .map(YoutubeSpec::watch_url)
@@ -163,7 +175,7 @@ pub fn page_for(item: &DownloadItem) -> Option<String> {
         .or_else(|| {
             // Old failed downloads may contain only the interactive file page.
             // Never open an arbitrary direct link again as a recovery page.
-            if !crate::core::http::torupload_page(&item.url) {
+            if !http::torupload_page(&item.url) {
                 return None;
             }
             let mut page = video::web_url(&item.url)?;
@@ -197,8 +209,12 @@ pub fn refresh_verdict(old_size: Option<u64>, new_size: Option<u64>) -> RefreshV
     }
 }
 
+pub(crate) fn browser_error(error: &str) -> bool {
+    [http::WEBPAGE_HELP, http::TORUPLOAD_HELP, http::FLATICON_HELP].into_iter().any(|help| error.contains(help))
+}
+
 pub fn looks_expired(error: &str) -> bool {
-    if error.contains(crate::core::http::WEBPAGE_HELP) || error.contains(crate::core::http::TORUPLOAD_HELP) {
+    if browser_error(error) {
         return true;
     }
     let e = error.to_lowercase();
@@ -626,6 +642,25 @@ mod tests {
             "eta_seconds":null,"date_added":"","resumable":true,"connections":4,"segments":[]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn flaticon_recovery_only_opens_a_matching_public_icon_page() {
+        let mut item = partial();
+        let page = "https://www.flaticon.com/free-animated-icon/clock_12345678";
+        item.url = "https://www.flaticon.com/download/icon/12345678?token=secret".into();
+        item.error_message = Some("Server returned HTTP 403 Forbidden".into());
+        assert!(recommend_refresh(&item));
+        assert_eq!(page_for(&item), None);
+        item.referer = Some("https://www.flaticon.com/free-icon/camera_654321".into());
+        assert_eq!(page_for(&item), None);
+        item.referer = Some(format!("{page}?origin=search#private"));
+        assert_eq!(page_for(&item).as_deref(), Some(page));
+        assert!(auto_page(&item).is_none());
+        item.url = format!("{page}?term=private");
+        item.error_message = Some(http::FLATICON_HELP.into());
+        assert!(recommend_refresh(&item));
+        assert_eq!(page_for(&item).as_deref(), Some(page));
     }
 
     #[test]

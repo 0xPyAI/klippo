@@ -513,8 +513,8 @@ async fn enrich(videos: &mut Vec<Video>, client: &reqwest::Client, options: &Req
 
 async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::Preferences, flat: bool) -> Result<Vec<Video>, String> {
     let url = web_url(address).ok_or("Enter an HTTP or HTTPS link without a password.")?;
-    if http::torupload_page(address) {
-        return Err(http::TORUPLOAD_HELP.into());
+    if let Some(message) = http::browser_download_help(address) {
+        return Err(message.into());
     }
     let client = client(options)?;
     // Only look up the helper when needed. Pass the resolved command through to
@@ -623,6 +623,15 @@ pub async fn inspect(address: &str, options: &RequestOptions, prefs: &super::Pre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flaticon_icon_pages_skip_video_discovery() {
+        let options = RequestOptions::default();
+        let prefs = super::super::Preferences::default();
+        for link in ["https://www.flaticon.com/download/icon/12345678", "https://www.flaticon.com/free-icon/camera_654321"] {
+            assert_eq!(inspect(link, &options, &prefs, true).await.unwrap_err(), http::FLATICON_HELP);
+        }
+    }
 
     #[test]
     fn plain_pages_keep_quality_choices_grouped_and_scripts_inert() {

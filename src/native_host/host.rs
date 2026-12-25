@@ -181,8 +181,14 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             ExtensionResponse::new("error", "Could not save. Close Klippo settings and check the desktop version.")
         };
     }
+    let action = req.action.as_deref().unwrap_or("download");
+    // Older extensions cancel the browser transfer on "ok". Leave it in the
+    // browser instead, while still accepting check-capture and adopt messages.
+    if action == "download" && crate::core::http::flaticon_icon(&req.url).is_some() {
+        return ExtensionResponse::new("ignored", crate::core::http::FLATICON_HELP);
+    }
     let settings = load_settings();
-    match req.action.as_deref().unwrap_or("download") {
+    match action {
         "config" => ExtensionResponse {
             extension_build: Some(extension_build()),
             file_types: Some(settings.file_types_extensions.clone()),
@@ -614,6 +620,17 @@ mod tests {
             });
             std::fs::write(&file, manifest.to_string()).unwrap();
             assert_eq!(status().ready == ["Firefox"], id == FIREFOX_EXTENSION_ID);
+        }
+    }
+
+    #[test]
+    fn old_extensions_must_not_cancel_flaticon_downloads() {
+        for action in [None, Some("download".into())] {
+            let response = handle_request(ExtensionRequest {
+                action, url: "https://www.flaticon.com/download/icon/12345678".into(), force: true, ..Default::default()
+            });
+            assert_eq!(response.status, "ignored");
+            assert_eq!(response.message, crate::core::http::FLATICON_HELP);
         }
     }
 

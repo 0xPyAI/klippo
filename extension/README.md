@@ -89,6 +89,8 @@ the download. The form fields stay in the browser.
   "Download File Info" dialog, in front of the browser (the main window
   stays in the notification area). Sites in the exception list and web
   pages that the browser saves stay in the browser.
+- **[Flaticon icons](#flaticon-icons)** finish in the browser automatically
+  with the updated extension. The ZIPs published with 1.9.4 need a site setting.
 - **TorUpload** files [finish in the browser](#torupload-downloads) before Klippo imports them.
 - **Forms and temporary links** can be single-use. Klippo recognizes
   navigation POSTs, their redirects and common signed or expiring links.
@@ -190,6 +192,26 @@ soundtrack for that video. Open the Reel in its own tab and play it with
 sound again. If the browser never loads a matching track or the identifying
 information is missing, choosing that row saves only the picture. The
 one-click video preset waits for a choice with sound.
+
+### Flaticon icons
+
+Flaticon can reject a second request for a numbered icon download with
+**HTTP 403 Forbidden**. Use the site's **Download** button on the icon
+page and choose the format there. Keep **Capture downloads** on until the
+file finishes.
+
+- **Original 1.9.4 ZIPs** (build `2026122502`) — Enable **Always finish
+  in browser** in the popup on Flaticon before trying again.
+- **Current [Chromium](chromium/) and [Firefox](firefox/) source** (build
+  `2026122601`) — Reload the updated extension and refresh the Flaticon
+  tab. Numbered icon downloads now finish in the browser automatically.
+  This works with Klippo 1.9.4 even when the popup says **Newer extension**.
+
+The extension sends Klippo the completed file for import. It keeps the
+matching public icon page without its search parameters when available.
+Site exceptions and file type filters still apply. Check the browser's
+Downloads list if the icon stays there. For a previous failure, start a
+fresh download from the site. Retrying the old numbered URL can fail again.
 
 ### TorUpload downloads
 
