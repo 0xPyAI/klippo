@@ -383,7 +383,7 @@
 
   function render() {
     const list = choices();
-    const hasMenu = list.length > 1 || !!list[0]?.disabled;
+    const hasMenu = list.length > 1 || !!list[0]?.disabled || !!list[0]?.videoOnly;
     arrow.style.display = hasMenu ? "" : "none";
     if (hasMenu) {
       main.setAttribute("aria-controls", menu.id);
@@ -466,6 +466,7 @@
     const resp = await send({
       type: "download-media",
       key: item.key,
+      videoOnly: item.videoOnly,
       url: item.fromElement ? item.url : undefined,
       poster: target?.poster || "",
       frameUrl: location.href,
@@ -476,7 +477,7 @@
 
   main.addEventListener("click", () => {
     const list = choices().filter((i) => !i.disabled);
-    if (list.length === 1 && choices().length === 1) download(list[0]);
+    if (list.length === 1 && !list[0].videoOnly && choices().length === 1) download(list[0]);
     else if (menuOpen) closeMenu();
     else openMenu();
   });

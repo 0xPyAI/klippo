@@ -45,7 +45,7 @@ function createRow(item) {
     row.sending = true;
     row.error = "";
     describeButton(row);
-    const response = await send({ type: "download-media", tabId, key: row.item.key });
+    const response = await send({ type: "download-media", tabId, key: row.item.key, videoOnly: row.item.videoOnly });
     if (response?.ok) {
       window.close();
       return;
@@ -62,7 +62,7 @@ function render(items) {
   const first = items[0];
   const preset = sitePreference?.preset;
   const audioOnly = first?.audioOnly || first?.text?.startsWith("Audio only");
-  quickKey = preset && first && !first.disabled && (preset.quality === "Audio") === !!audioOnly ? first.key : null;
+  quickKey = preset && first && !first.disabled && !first.videoOnly && (preset.quality === "Audio") === !!audioOnly ? first.key : null;
   byId("quick").hidden = !quickKey;
   if (quickKey) byId("quickLabel").textContent = "Download · " + first.text;
   const focused = document.activeElement;

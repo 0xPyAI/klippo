@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_head.js", "transfe
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122001;
+const EXTENSION_BUILD = 2026122501;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -414,23 +414,53 @@ function mediaKey(url) {
 
 const HEIGHTS = new Set([144, 180, 240, 270, 288, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320]);
 
+// Keep the original signed URL intact. Meta's efg metadata can include
+// unquoted 64-bit IDs that would collide if parsed as JavaScript Numbers.
+function encodingInfo(url) {
+  const encoded = url?.searchParams.get("efg");
+  if (!encoded || encoded.length > 4096) return null;
+  try {
+    const json = atob(encoded.replace(/[- ]/g, "+").replace(/_/g, "/"));
+    return JSON.parse(json.replace(/("(?:xpv_asset_id|video_id)"\s*:\s*)(\d+)(?=\s*[,}])/g, '$1"$2"'));
+  } catch {
+    return null;
+  }
+}
+
+// A Reel's MP4 tracks can use different CDN hosts and folders. Only use
+// Instagram media metadata for this association, never arbitrary sites.
+function instagramTrack(url, info, page, mime) {
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  if (!["video/mp4", "audio/mp4", "audio/x-m4a", "video/x-m4v"].includes(mime)) return null;
+  const tag = typeof info?.vencode_tag === "string" ? info.vencode_tag : "";
+  const igHost = /(^|\.)(?:cdninstagram|instagram)\.com$/i.test(url.hostname);
+  const fbHost = /(^|\.)fbcdn\.net$/i.test(url.hostname);
+  if (!igHost) {
+    if (!fbHost) return null;
+    const fromInstagram = info?.client_name === "ig" || /^ig[._-]/i.test(tag) ||
+      url.hostname.startsWith("instagram.") || /(^|\.)instagram\.com$/i.test(webAddress(page)?.hostname);
+    if (!fromInstagram) return null;
+  }
+  const id = value => typeof value === "string" && /^[1-9]\d{0,24}$/.test(value) ? value : "";
+  return {
+    instagram: true,
+    igAsset: id(info?.xpv_asset_id),
+    igVideo: id(info?.video_id),
+    igAudio: /(?:^|[._-])(?:audio|heaac|aac)(?:[._-]|$)/i.test(tag),
+    igDash: /(?:^|[._-])dash(?:[._-]|$)/i.test(tag) && !/progressive/i.test(tag),
+  };
+}
+
 /**
  * The picture height that an address names ("720p", "1280x720", "DASH_720", or
  * the "vencode_tag" in Facebook's "efg" parameter); 0 when it names none. The
  * file's own details (fileDetails) replace this guess.
  */
-function qualityFromUrl(url) {
+function qualityFromUrl(url, info = encodingInfo(webAddress(url))) {
   let text = "";
   try {
-    const u = new URL(url);
-    text = decodeURIComponent(u.pathname);
-    const efg = u.searchParams.get("efg");
-    if (efg) {
-      try {
-        const info = JSON.parse(atob(efg.replace(/-/g, "+").replace(/_/g, "/")));
-        if (info && typeof info.vencode_tag === "string") text += " " + info.vencode_tag;
-      } catch (e) {}
-    }
+    text = decodeURIComponent(new URL(url).pathname);
+    if (typeof info?.vencode_tag === "string") text += " " + info.vencode_tag;
   } catch (e) {
     return 0;
   }
@@ -513,10 +543,8 @@ function classify(details) {
   let type = "";
   if ((mime.startsWith("video/") || mime.startsWith("audio/")) && !HLS_MIMES.has(mime)) type = mime;
   else if (OCTET_MIMES.has(mime) && (MEDIA_EXTS[ext] || MEDIA_EXTS[nameExt])) type = MEDIA_EXTS[ext] || MEDIA_EXTS[nameExt];
-  let params = null;
-  try {
-    params = new URL(details.url).searchParams;
-  } catch (e) {}
+  const url = webAddress(details.url);
+  const params = url?.searchParams;
   // Some video hosts name the type and length in the address (mime=, clen=).
   const urlMime = params && params.get("mime");
   if (!type && urlMime && /^(video|audio)\//.test(urlMime)) type = urlMime;
@@ -525,11 +553,13 @@ function classify(details) {
   const size = responseSize(details.statusCode, h["content-range"], h["content-length"], h["content-encoding"], hasRangeParams(details.url));
   // A URL hint must never replace a measured length on later range requests.
   const sizeHint = !size && params ? validBytes(Number(params.get("clen"))) : null;
-  // Separate audio of a short video can be small.
+  // Even very short Instagram audio can arrive as video/mp4 with an opaque name.
+  const info = encodingInfo(url);
+  const ig = instagramTrack(url, info, details.documentUrl || details.initiator || details.originUrl, type);
   const minimum = type.startsWith("audio/") || AUDIO_NAME.test(fileName(details.url)) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE;
-  if (size !== null && size < minimum) return null;
-  const height = qualityFromUrl(details.url);
-  return { ...base, kind: "file", mime: type, size, sizeHint, qualityHint: height ? `${height}p` : "" };
+  if (size !== null && size < minimum && !ig) return null;
+  const height = qualityFromUrl(details.url, info);
+  return { ...base, ...ig, kind: "file", mime: type, size, sizeHint, qualityHint: height ? `${height}p` : "" };
 }
 
 function attr(attrs, key) {
@@ -939,7 +969,7 @@ async function addMedia(tabId, item) {
   media.set(tabId, list);
   if (fresh) changed(tabId);
   // The picture size, the codecs and the length of a new file.
-  if (!existing && item.kind === "file") learnDetails(tabId, item.key);
+  if (!existing && item.kind === "file") learnDetails(tabId, item);
   // Qualities from a master playlist are read only when the player loads them.
   if (item.kind === "hls" && (!item.parent || item.audioOnly)) inspectPlaylist(tabId, item.key);
   if (item.kind === "dash" && !item.parent) inspectManifest(tabId, item.key);
@@ -1015,18 +1045,32 @@ function detailsOf(url, incognito) {
   return fileDetails.get(id);
 }
 
-function learnDetails(tabId, key) {
-  detailsQueue.push({ tabId, key });
+// An early click can arrive before a short video/mp4 has been identified
+// as an audio track. Reuse the queued inspections for this Reel only.
+const instagramProbes = new WeakMap();
+
+function learnDetails(tabId, item) {
+  const job = { tabId, key: item.key };
+  if (item.instagram) {
+    instagramProbes.set(item, new Promise(resolve => {
+      job.done = () => {
+        instagramProbes.delete(item);
+        resolve();
+      };
+    }));
+  }
+  detailsQueue.push(job);
   pumpDetails();
 }
 
 function pumpDetails() {
   while (detailsRunning < DETAILS_PARALLEL && detailsQueue.length) {
-    const { tabId, key } = detailsQueue.shift();
+    const { tabId, key, done } = detailsQueue.shift();
     detailsRunning++;
     applyDetails(tabId, key)
       .catch(() => {})
       .finally(() => {
+        done?.();
         detailsRunning--;
         pumpDetails();
       });
@@ -1056,7 +1100,7 @@ async function applyDetails(tabId, key) {
   if (d.hasVideo === false && d.hasAudio) m.audioFile = true;
   if (d.encrypted) m.encrypted = true;
   // A short clip (a preview), now that the real size is known.
-  if (m.size && m.size < (isAudioFile(m) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE)) m.hidden = true;
+  if (!m.instagram && m.size && m.size < (isAudioFile(m) ? MIN_AUDIO_SIZE : MIN_FILE_SIZE)) m.hidden = true;
   changed(tabId);
 }
 
@@ -1110,17 +1154,50 @@ function fileName(url) {
 
 function isAudioFile(m) {
   if (m.kind !== "file" || m.hasVideo === true) return false;
-  return !!m.audioFile || (m.mime || "").startsWith("audio/") || AUDIO_NAME.test(fileName(m.url));
+  return !!m.audioFile || (m.mime || "").startsWith("audio/") || (m.instagram ? m.igAudio : AUDIO_NAME.test(fileName(m.url)));
 }
 
-/** An audio-only file from the same folder as a video file (DASH-style split streams). */
+function sameReel(a, b) {
+  if (!a.instagram || !b.instagram) return false;
+  if (a.igAsset && b.igAsset && a.igAsset !== b.igAsset) return false;
+  if (a.igVideo && b.igVideo && a.igVideo !== b.igVideo) return false;
+  return !!((a.igAsset && b.igAsset) || (a.igVideo && b.igVideo));
+}
+
+/** Instagram folders are shared by unrelated Reels. Other split files use the same folder. */
 function pairedAudio(tabId, item) {
   if (item.kind !== "file" || !(item.mime || "").startsWith("video/") || isAudioFile(item)) return null;
   if (item.hasAudio === true) return null; // the file has its own sound
+  if (item.instagram && item.hasAudio !== false && !item.igDash) return null;
   const folder = (u) => withoutQuery(u).replace(/[^/]*$/, "");
   const dir = folder(item.url);
-  const audios = (media.get(tabId) || []).filter((m) => !m.hidden && isAudioFile(m) && folder(m.url) === dir);
+  const audios = (media.get(tabId) || []).filter(m => {
+    if (m.hidden || m.encrypted || m.hasAudio === false || !isAudioFile(m)) return false;
+    if (!item.instagram && !m.instagram) return folder(m.url) === dir;
+    if (!sameReel(item, m)) return false;
+    // MP4 track padding can differ slightly. Duration alone never establishes a match.
+    return !item.duration || !m.duration || Math.abs(item.duration - m.duration) <= 1;
+  });
   return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+}
+
+function instagramVideoOnly(item, audioUrl) {
+  return item.instagram && !isAudioFile(item) && !audioUrl && !item.hasAudio && (item.hasAudio === false || item.igDash);
+}
+
+async function instagramReady(tabId, item) {
+  const pending = (media.get(tabId) || []).filter(m => m === item || sameReel(m, item))
+    .map(m => instagramProbes.get(m)).filter(Boolean);
+  if (!pending.length) return true;
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.all(pending).then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 2500); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function estimatedSizeText(bytes) {
@@ -1172,7 +1249,9 @@ function describe(item, tabId) {
   parts.push(formatName(item));
   if (!item.live && (bytes || item.kind !== "file" || audioUrl)) parts.push(estimated ? estimatedSizeText(bytes) : formatBytes(bytes));
   if (!item.live && item.duration) parts.push(formatDuration(item.duration));
-  if (audioUrl || item.withAudio) parts.push("with audio");
+  const videoOnly = instagramVideoOnly(item, audioUrl);
+  if (audioUrl || item.withAudio || (item.instagram && item.hasVideo && item.hasAudio)) parts.push("with audio");
+  else if (videoOnly) parts.push("video only · audio not matched");
   else if (item.noAudio || (item.hasVideo && item.hasAudio === false)) parts.push("no sound in this video");
 
   return {
@@ -1183,7 +1262,9 @@ function describe(item, tabId) {
     type: panelType(item),
     size: bytes,
     disabled: !!item.encrypted,
-    note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" : "",
+    ...(videoOnly && { videoOnly: true }),
+    note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" :
+      videoOnly ? "Play the Reel with sound and look for “with audio”. This option saves video only." : "",
   };
 }
 
@@ -1264,9 +1345,10 @@ function visibleItems(tabId) {
   // Files that are parts of an HLS stream are offered through the stream.
   const parts = segmentFiles.get(tabId);
   for (const m of (media.get(tabId) || []).filter((m) => !m.hidden && !(m.kind === "file" && parts && parts.has(withoutQuery(m.url))))) {
-    const group = m.parent || m.key;
+    // Keep a Reel's picture ahead of its separate sound even if audio arrived last.
+    const group = m.parent || (m.instagram && pairedAudio(tabId, m)?.key) || m.key;
     if (!groups.has(group)) groups.set(group, []);
-    groups.get(group).push(m);
+    groups.get(group).push(m.instagram && isAudioFile(m) ? { ...m, audioOnly: true } : m);
   }
   const found = [...groups.values()]
     .reverse()
@@ -1793,11 +1875,14 @@ async function addElementMedia(tabId, msg) {
     return;
   }
   const hls = ext === "m3u8";
+  const address = webAddress(url);
+  const mime = hls ? "application/vnd.apple.mpegurl" : MEDIA_EXTS[ext] || (msg.audio ? "audio/mpeg" : "video/mp4");
   await addMedia(tabId, {
+    ...instagramTrack(address, encodingInfo(address), msg.pageUrl, mime),
     key: url,
     url,
     kind: hls ? "hls" : "file",
-    mime: hls ? "application/vnd.apple.mpegurl" : MEDIA_EXTS[ext] || (msg.audio ? "audio/mpeg" : "video/mp4"),
+    mime,
     size: null,
     quality: hls ? "" : quality,
     referer: msg.pageUrl || "",
@@ -1836,14 +1921,14 @@ function mediaFileName(item, title) {
 const recentSends = new Map();
 const REPEAT_MS = 4000;
 
-async function downloadMedia(tabId, key, frameUrl, poster) {
+async function downloadMedia(tabId, key, frameUrl, poster, allowVideoOnly = false) {
   const id = `${tabId}|${key}`;
   const now = Date.now();
   for (const [name, sent] of recentSends) {
     if (sent.until <= now) recentSends.delete(name);
   }
   if (recentSends.has(id)) return recentSends.get(id).job;
-  const job = sendMedia(tabId, key, frameUrl, poster);
+  const job = sendMedia(tabId, key, frameUrl, poster, allowVideoOnly);
   const pending = { job, until: Infinity };
   recentSends.set(id, pending);
   try {
@@ -1855,20 +1940,28 @@ async function downloadMedia(tabId, key, frameUrl, poster) {
   }
 }
 
-async function sendMedia(tabId, key, frameUrl, poster) {
+async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
   // klippo:youtube-start
   if (typeof key === "string" && key.startsWith("yt:")) return downloadYoutube(tabId, key);
   // klippo:youtube-end
   await restored;
   const item = (media.get(tabId) || []).find((m) => m.key === key);
   if (!item) return { ok: false, error: "This video is no longer in the list. Play it again." };
-  if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
   let tab = null;
   try {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
+  if (item.instagram) {
+    if (!(await instagramReady(tabId, item))) return { ok: false, error: "Still checking Instagram audio. Try again in a moment." };
+    if (!media.get(tabId)?.includes(item) || item.hidden) return { ok: false, error: "This Reel is no longer in the list. Play it again." };
+  }
+  if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
+  // A stream shown with sound may have lost its companion since the last repaint.
+  if (!allowVideoOnly && instagramVideoOnly(item, audioUrl)) {
+    return { ok: false, error: "Play the Reel with sound, or choose the video-only option." };
+  }
   const privateTab = tab ? !!tab.incognito : await isIncognitoTab(tabId);
   let resp;
   try {
@@ -2001,7 +2094,7 @@ async function handleMessage(msg, sender) {
         await addElementMedia(tabId, { url: msg.url, pageUrl: msg.frameUrl });
         return downloadMedia(tabId, mediaKey(msg.url), msg.frameUrl);
       }
-      return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster);
+      return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster, msg.videoOnly === true);
     case "capture-diagnostics":
       if (sender.tab) return { ok: false };
       await restored;
@@ -2165,12 +2258,19 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     const n = info.menuItemId === "klippo-last-video" ? 0 : Number(String(info.menuItemId).slice("klippo-video-".length));
     const item = items[n];
     if (item) {
-      await downloadMedia(tabId, item.key, info.frameUrl || info.pageUrl);
+      await downloadMedia(tabId, item.key, info.frameUrl || info.pageUrl, undefined, !!item.videoOnly);
     }
     return;
   }
   const url = info.linkUrl || info.srcUrl;
   if (!url || !/^(https?:|magnet:\?)/i.test(url)) return;
+  if (info.srcUrl && !info.linkUrl && info.mediaType === "video") {
+    await restored;
+    const key = mediaKey(url);
+    if (media.get(tabId)?.some(m => m.instagram && m.key === key)) {
+      return downloadMedia(tabId, key, info.frameUrl || info.pageUrl);
+    }
+  }
   const site = torUploadUrl(url);
   if ((site && /^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname)) ||
       (/^https?:/i.test(url) && (temporaryLink(url) || await wantsBrowser(url, info.pageUrl)))) {

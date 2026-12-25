@@ -200,3 +200,19 @@ test("a failed preset write leaves the previous choice active", async () => {
   assert.equal(el("resetPreset").disabled, false);
   assert.equal(el("quick").hidden, false);
 });
+
+test("an Instagram preset offers one-click video only after sound is matched", async () => {
+  const site = { host: "instagram.com", preset: { quality: "Best", format: "Any", languages: "" } };
+  const sent = [];
+  const only = { ...movie, videoOnly: true, text: "720p · video only · audio not matched", note: "Play with sound." };
+  const { el, update } = await popup({ site, items: [only], send: msg => { sent.push(msg); return { ok: true }; } });
+  assert.equal(el("quick").hidden, true);
+  assert.equal(el("list").children[0].querySelector(".note").textContent, only.note);
+  update([{ ...movie, text: "720p · MP4 · with audio" }, sound]);
+  assert.equal(el("quick").hidden, false);
+  assert.match(el("quickLabel").textContent, /with audio/);
+  update([only]);
+  assert.equal(el("quick").hidden, true);
+  await el("list").children[0].querySelector("button").click();
+  assert.equal(sent[0].videoOnly, true);
+});

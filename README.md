@@ -862,6 +862,13 @@ older version, upgrade first to use this option.
   page and click **Download N links with Klippo** to review them together.
 - The toolbar popup shows connection status and the capture switch. Enable
   **Show media** to see the tab's video and audio choices. It is off by default.
+- **Instagram Reels with audio** are supported in the current extension
+  source (build `2026122501`). Play the Reel with sound, then choose the
+  video marked **with audio**. Klippo can match a separate soundtrack from
+  a different server and save both tracks in one MP4. If you see **video
+  only · audio not matched**, [check the Instagram steps](extension/README.md#instagram-reels).
+  The released 1.9.3 desktop app can join these tracks. Its original
+  extension ZIP predates this fix.
 - **Separate audio**: HLS qualities with their own audio playlist,
   DASH manifests (`.mpd`) and split DASH-style files are downloaded together
   with their audio and joined into one file (`core/hls.rs`, `core/dash.rs`,

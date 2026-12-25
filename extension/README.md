@@ -168,6 +168,29 @@ to pick another quality. Available formats and language tracks vary by
 source. **Reset** restores your desktop defaults. Preset editing and the
 per-site browser switch are hidden on private tabs.
 
+### Instagram Reels
+
+Use extension build `2026122501` or later with Klippo 1.9.3. The extension
+bundled with the original 1.9.3 installer is older. After updating the
+unpacked extension, reload it in your browser and refresh the Instagram tab.
+
+1. Play the Reel with sound for a few seconds.
+2. Open **Download this video** or turn on **Show media** in the popup.
+   Choose a video marked **with audio**. **Audio only** saves just the sound.
+3. Start the download in Klippo. For separate tracks, the estimate covers
+   both transfers. Klippo joins them into one MP4.
+
+Klippo checks the video for embedded sound and matches separate MP4 tracks
+by the Instagram asset or video ID in the same tab. Small soundtracks can
+arrive as video files on another server. A shared folder or similar length
+alone cannot identify the right Reel.
+
+**Video only · audio not matched** means Klippo could not identify a
+soundtrack for that video. Open the Reel in its own tab and play it with
+sound again. If the browser never loads a matching track or the identifying
+information is missing, choosing that row saves only the picture. The
+one-click video preset waits for a choice with sound.
+
 ### TorUpload downloads
 
 Use the updated [Chromium](chromium/) or [Firefox](firefox/) extension
@@ -249,8 +272,10 @@ saving the stream as MP4 can change the final size.
   Language changes update the transfer estimate before the next click.
   Klippo supports SegmentTemplate, SegmentTimeline, SegmentList and single
   files per stream.
-- Split files: a video-only MP4 and an audio-only file from the same folder
-  (DASH-style files such as `DASH_720.mp4` and `DASH_AUDIO_128.mp4`) are
+- [Instagram Reels](#instagram-reels) can pair video and sound from different
+  folders or servers when the tracks share a matching identifier.
+- For other split files, a video-only MP4 and an audio-only file from
+  the same folder (such as `DASH_720.mp4` and `DASH_AUDIO_128.mp4`) are
   offered together as "with audio" and joined into one MP4. A video that has
   its own sound track is not joined with other audio.
 - For YouTube videos, Shorts and YouTube Music, the bundled extension
@@ -299,9 +324,9 @@ other players seek and play the sound correctly).
 ## Tests
 
 From the repository root, run the tests with Node 20 or later. They use a
-simulated browser API to check media detection, size estimates, chapter
-markers, live streams, the popup, site preferences, progress reporting,
-confirmed imports, interrupted transfers and update warnings.
+simulated browser API to check media detection, Instagram audio matching,
+size estimates, chapter markers, live streams, the popup, site preferences,
+progress reporting, confirmed imports, interrupted transfers and update warnings.
 
 ```powershell
 node --test extension/tests/
