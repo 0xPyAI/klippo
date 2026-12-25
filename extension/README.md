@@ -3,10 +3,10 @@
 The extension sends downloads and videos from the browser to Klippo through
 the native messaging host `org.klippo.downloader`.
 
-The [Klippo 1.9.3 Windows installer](https://github.com/0xPyAI/klippo/releases/tag/v1.9.3)
+The [Klippo 1.9.4 Windows installer](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4)
 includes both extensions. For a separate download, choose the
-[Chromium ZIP for Brave, Chrome, Edge, Opera and Vivaldi](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-Chromium-1.9.3.zip)
-or the [Firefox ZIP](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-Firefox-1.9.3.zip).
+[Chromium ZIP for Brave, Chrome, Edge, Opera and Vivaldi](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-Chromium-1.9.4.zip)
+or the [Firefox ZIP](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-Firefox-1.9.4.zip).
 
 ![Klippo popup with sample media in light and dark themes and the offline state](../docs/images/klippo-browser.png)
 
@@ -31,7 +31,7 @@ saves a ZIP from this copy of Klippo, even offline. Click **Show in folder**
 to find it. If you already have the bundled files, **Open folder** and
 **Copy path** take you straight to the unpacked extension.
 
-With the 1.9.3 desktop app and extension, select **Test connection** in
+With the 1.9.4 desktop app and extension, select **Test connection** in
 Klippo and open the **Klippo Integration** popup in the browser you want
 to check. Each browser reports its extension version and capture status.
 **Connected** indicates a reply in the last minute. If the version differs
@@ -39,17 +39,17 @@ after a desktop update, replace the files in your unpacked folder with
 the new extension and reload it. Refresh open video tabs to load the new
 bar. **Repair** refreshes Windows registration.
 
-The source extension has a separate build number. The desktop connection
+The extension has a separate build number. The desktop connection
 check and the extension popup compare it with the bundled build, even if
 the version labels match. When Klippo says **Update extension**, extract
 the matching ZIP into the folder your browser uses and reload. When the
 popup says to update Klippo, keep your newer extension. Klippo leaves
 your installed browser files untouched.
 
-The released **1.9.3 installer** has an earlier extension and desktop
-host. The current extension still supports browser-managed transfers
-with that host. Live desktop progress, shared presets and confirmation
-of the actual file import require the updated desktop source.
+Use the **1.9.4 desktop app and extension** for live browser progress,
+shared presets and confirmation that imports finished. If you use the
+standalone EXE, keep it in the folder where you registered it. Both the
+EXE and MSI include the same extension ZIPs in **Browser integration**.
 
 ## Brave, Chrome, Edge, Opera and Vivaldi
 
@@ -98,7 +98,7 @@ the download. The form fields stay in the browser.
   When the browser has saved one, Klippo moves it to the folder of its
   category. The extension removes the browser entry only after Klippo
   confirms a successful import.
-- The updated extension marks downloads from private windows as
+- The extension marks downloads from private windows as
   **Private download**. Klippo keeps them out of saved history and exports.
   Resume information lasts until Klippo exits. Saved files and partial
   media can remain on disk.
@@ -112,7 +112,7 @@ the download. The form fields stay in the browser.
   pointer over the video to bring it back. Click the bar to send a single
   stream to Klippo. When several qualities are available, click the bar to
   open the list and press **Esc** to close it.
-- In 1.9.3 the bar is 26 pixels tall at normal zoom. **Full mode** shows
+- The bar is 26 pixels tall at normal zoom. **Full mode** shows
   the label and a close button (**×**) to hide the bar for that video.
   To save more space, open **Settings > General > Download panels > Web players**
   in Klippo and choose **Mini mode**. Click the icon to use the same controls.
@@ -138,7 +138,7 @@ the download. The form fields stay in the browser.
    its files. Enable **Always finish in browser** for that hostname.
    Leave it off to use automatic detection. Start the download from the
    site and keep the browser open with capture enabled.
-2. With the updated desktop app open, **Browser downloads** shows the
+2. With Klippo open, **Browser downloads** shows the
    filename, received bytes, speed and pause state. A known total enables
    a percentage and an estimated time remaining. Pause and resume in the
    browser. Private transfers display a generic name.
@@ -170,9 +170,9 @@ per-site browser switch are hidden on private tabs.
 
 ### Instagram Reels
 
-Use extension build `2026122501` or later with Klippo 1.9.3. The extension
-bundled with the original 1.9.3 installer is older. After updating the
-unpacked extension, reload it in your browser and refresh the Instagram tab.
+The 1.9.4 extension (build `2026122502`) includes Instagram audio matching.
+If your browser still uses a 1.9.3 ZIP, replace the unpacked files, reload
+the extension and refresh the Instagram tab.
 
 1. Play the Reel with sound for a few seconds.
 2. Open **Download this video** or turn on **Show media** in the popup.
@@ -193,16 +193,14 @@ one-click video preset waits for a choice with sound.
 
 ### TorUpload downloads
 
-Use the updated [Chromium](chromium/) or [Firefox](firefox/) extension
-with the 1.9.3 desktop app. The ZIP exported by that installer contains
-the older browser code. In Brave, load the updated Chromium folder from
-`brave://extensions/` or reload the extension if it already uses that folder.
+Use the 1.9.4 [Chromium](chromium/) or [Firefox](firefox/) extension.
+In Brave, load the Chromium folder from `brave://extensions/` or reload
+the extension if it already uses that folder.
 
 1. Check that the popup shows **Connected** and **Capture downloads** is on.
 2. Open the TorUpload file page and follow the site's prompts. Complete
    any CAPTCHA and wait for the final download button.
-3. Start the download normally and follow progress in the browser or the
-   updated desktop app.
+3. Start the download and follow progress in the browser or in Klippo.
    Klippo skips the initial **Download File Info** dialog for this transfer.
 4. Once the browser finishes saving the file, Klippo imports it under its
    final filename. If Klippo is offline or declines the file, check your
@@ -213,19 +211,18 @@ fetching a temporary link twice. The extension remembers pending imports
 in browser session memory so they survive a background worker restart.
 Keep the browser running and capture enabled until the file finishes.
 
-### Playlist folders in the current source
+### Playlist folders
 
-With the matching desktop source, open **Settings > Downloads > Video
+In Klippo, open **Settings > Downloads > Video
 streams > Group videos by** and choose **Playlist** or **Channel / Playlist**.
 When a YouTube page identifies the current playlist and video, the bundled
 extension passes the playlist title along with the channel. It keeps the
 download address specific to the selected video. If the playlist title
 is missing or belongs to a previous page, Klippo skips the playlist folder.
-The published 1.9.3 downloads predate this change.
 
-### Chapters and live recording in 1.9.3
+### Chapters and live recording
 
-Use the 1.9.3 desktop app and its matching extension. If a control is
+Use the 1.9.4 desktop app and its matching extension. If a control is
 missing after an update, [check the connection and extension version](#set-up-the-windows-connection).
 
 - **Save chapters.** When a YouTube video supplies chapter markers or a

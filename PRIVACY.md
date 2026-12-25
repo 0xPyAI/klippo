@@ -74,7 +74,7 @@ Use the same Windows account to read them. Earlier Klippo versions cannot
 read the protected format. Separate copies you made before upgrading and
 explicit EF2 exports can still contain unprotected logins and cookies.
 
-In the current desktop source, **Backup and restore** saves settings,
+In Klippo 1.9.4, **Backup and restore** saves settings,
 saved logins, download links and non-private history in a file protected
 for your Windows account. It excludes the downloaded media and temporary
 file data. Restoring creates a protected recovery copy in the Klippo
@@ -85,7 +85,7 @@ duplicate scan exclude private downloads. Duplicate detection compares
 local file sizes and SHA-256 checksums without uploading them.
 
 **Private download** keeps a download visible for this session and excludes
-it from saved history and list exports. The updated extension selects it
+it from saved history and list exports. The extension selects it
 for downloads from private windows. Klippo keeps private resume information
 and private torrent metadata in memory. Private downloads cannot resume
 after Klippo exits. Saved files, partial media and activity recorded by

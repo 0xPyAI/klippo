@@ -14,17 +14,21 @@ torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
-**[Download Klippo 1.9.3 for Windows x64](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-1.9.3-windows-x64.msi)** · [SHA-256 checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.3/Klippo-1.9.3-windows-x64.msi.sha256) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.3)
+**[Install or update Klippo 1.9.4 for Windows x64 (MSI)](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.msi)** · [MSI checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.msi.sha256)
+
+[Standalone EXE](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe) · [EXE checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe.sha256) · [Browser extensions](extension/README.md) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4)
 
 [Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream)
 
-## Browser recovery and video tools in the current source
+## What's new in Klippo 1.9.4
 
-The published **1.9.3 installer** predates these changes. Use the
-[current extension](extension/README.md) for browser-managed transfers and
-capture activity. Use the matching desktop source for live progress,
-confirmed imports, shared video presets, playback checks and the tools below.
+Update the desktop app and [reload the matching extension](#browser-integration).
+If Brave or another browser uses an unpacked copy in a separate folder,
+replace those files with the new ZIP contents and refresh any open video tabs.
 
+- **[Instagram Reels](extension/README.md#instagram-reels)** can now match
+  short audio tracks served from another folder or server. Play the Reel
+  with sound and choose the video marked **with audio**.
 - **Browser downloads** shows received bytes, speed and pause state while
   Klippo is open. A known total adds percentage and time remaining. The
   browser owns these transfers until it finishes saving the file.
@@ -96,10 +100,9 @@ channel falls back to the website, and a missing playlist adds no folder.
 You can search the library by playlist name. Manually chosen folders
 take priority. Existing files stay where they are.
 
-The desktop uses the playlist title from yt-dlp. The matching Chromium
-and Firefox extension source also supplies it when the YouTube page
-identifies both the current video and its playlist. The published 1.9.3
-extension ZIPs predate this addition.
+Klippo uses the playlist title from yt-dlp. The Chromium and Firefox
+extensions also supply it when the YouTube page identifies both the
+current video and its playlist.
 
 ### Schedule one download
 
@@ -199,18 +202,16 @@ a fresh download. To run this manually, right-click a finished video
 and choose **Check and repair video**. Choose **Stop repair** from the
 progress window or right-click menu to discard an unfinished repair.
 
-## Video tools in Klippo 1.9.3
+## Video tools in Klippo 1.9.4
 
-The 1.9.3 installer includes the desktop app and both
-[browser extensions](extension/README.md). If you use an unpacked copy,
-[update the extension](#browser-integration) to get the slimmer video bar,
-improved size estimates, chapter selection and live HLS recording.
+The installer includes the desktop app and both [browser extensions](extension/README.md).
+The standalone EXE can save the same extension ZIPs from **Browser integration**.
 
-**Before the first launch**, exit Klippo and back up `%APPDATA%\Klippo`
-if you might return to 1.9.2. On Windows the new desktop app protects the
-existing settings, download history and backups in place using the current
-Windows account. Older versions cannot read the protected files. Keep any
-backup you make secure because it may contain cookies or passwords.
+**Upgrading from 1.9.2 or earlier** and might need to go back? Before the
+first launch, exit Klippo and back up `%APPDATA%\Klippo`. Starting with
+1.9.3, Klippo protects settings, history and backups using the current
+Windows account. Older versions cannot read the protected files. Keep
+the backup private because it may contain cookies or passwords.
 
 ### Find a video or playlist
 
@@ -275,7 +276,7 @@ full source. The finished size counts only the clips you kept.
 
 ### Install or update video tools
 
-In the current Windows x64 source, choose **Tasks > Video tools** or
+On Windows x64, choose **Tasks > Video tools** or
 **Settings > Downloads > Video streams > Install or update video tools**.
 
 1. Choose **Find latest version** for yt-dlp or FFmpeg. Review the version
@@ -296,11 +297,8 @@ unchanged. Klippo's own installer updates are managed separately in **Help**.
 
 ### How Klippo finds FFmpeg and yt-dlp
 
-Open **Settings > Downloads > Video streams**. In the **1.9.3 installer**,
-an empty field uses Windows `PATH`. Choose **Browse…** to select
-`ffmpeg.exe` or `yt-dlp.exe` if it is installed elsewhere.
-
-**In the updated source**, each program has its own **Auto** button.
+Open **Settings > Downloads > Video streams**. FFmpeg and yt-dlp each
+have an **Auto** button and a **Browse…** button.
 Leave the field empty or choose **Auto** to clear that program's manual
 path and see which copy Klippo found. You can select and copy the path.
 If you have just installed a program, choose **Auto** to check again.
@@ -378,18 +376,24 @@ remain on disk.
 
 ## Install on Windows
 
-Download the **Windows x64 MSI** from [GitHub Releases](https://github.com/0xPyAI/klippo/releases/latest).
-The 1.9.3 installer is unsigned. To check the file, run the following in
-PowerShell from your download folder and compare the hash with the
-published checksum.
+Choose a [Windows x64 download](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4).
+
+- **MSI installer** installs Klippo for your Windows account, adds a Start
+  menu shortcut and supports upgrades in place. If you already installed
+  Klippo, follow the [upgrade steps](#update-an-existing-installation).
+- **Standalone EXE** runs directly. Keep it in a stable folder, especially
+  if you enable browser integration. It uses the same Windows profile and
+  download history as an installed copy. To update just the standalone
+  file, exit Klippo and replace it. The in-app installer uses the MSI.
+
+Both downloads are unsigned. Compare the SHA-256 result for your download
+with the matching `.sha256` file on the release page. Run the corresponding
+command in PowerShell from your download folder.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.3-windows-x64.msi
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.4-windows-x64.msi
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.4-windows-x64.exe
 ```
-
-For a new installation, run the MSI and open **Klippo** from Start.
-Setup installs Klippo for your Windows account. If Klippo is already
-installed, follow the [upgrade steps](#update-an-existing-installation).
 
 ### Update an existing installation
 
@@ -410,7 +414,7 @@ browser integration.
    takes over. Leave **Launch Klippo** selected and choose **Finish** to
    reopen the app.
 
-**Updating from 1.9.2 or earlier** requires the 1.9.3 MSI once. You can
+**Updating from 1.9.2 or earlier** requires the 1.9.4 MSI once. You can
 upgrade in place without uninstalling. Finish or pause active downloads.
 Choose **Tasks > Exit** or right-click the tray icon and choose **Exit**.
 Closing the window can leave Klippo running. Run the MSI over your existing
@@ -431,8 +435,8 @@ version differs after an update, reload the bundled extension or extract
 the new ZIP into the folder your browser uses. Reload the extension and
 refresh any video tabs that were already open.
 
-The current source also compares **extension build numbers** automatically.
-**Update extension** can appear even when both versions say 1.9.3.
+Klippo also compares **extension build numbers** automatically.
+**Update extension** can appear even when the version labels match.
 **Newer extension** means the browser already has a later build. Klippo
 leaves your unpacked extension folder alone.
 
@@ -447,24 +451,21 @@ download there. This switch applies to the selected hostname in that browser.
 Keep capture on until the browser finishes. Klippo checks the saved file,
 uses a free destination name and confirms the import before the extension
 clears the browser entry. If import fails, check **Capture activity** and
-the browser's Downloads page. The published 1.9.3 desktop app can accept
-the file but cannot confirm a completed move, so its browser entry stays
-visible. Check Klippo before downloading the file again.
+the browser's Downloads page. **Retry import** uses the existing file.
+If you still use the 1.9.3 desktop app, check Klippo before trying again.
+That version can accept the file but cannot confirm the completed move.
 
 ### TorUpload downloads
 
-Use the [updated browser extension](extension/README.md#torupload-downloads)
+Use the [1.9.4 browser extension](extension/README.md#torupload-downloads)
 with **Capture downloads** on. Open the file page in your browser, complete
 the site's checks and start the download there. Watch progress in the
-browser or in **Browser downloads** with the updated desktop app open.
-Klippo imports the completed file into its category folder. The browser
-handles the transfer, so Klippo's
-connection count, speed limit and queue controls do not apply to it.
+browser or in **Browser downloads** with Klippo open. Klippo imports the
+completed file into its category folder. The browser handles the transfer,
+so Klippo's connection count, speed limit and queue controls do not apply.
 
-The extension in this source tree works with the 1.9.3 desktop app. The
-extension bundled in the 1.9.3 installer predates this fix. The updated
-desktop source also recognizes pasted TorUpload file pages and offers
-**Open in browser**, or **Copy link for private window** in private mode.
+When you paste a TorUpload file page into Klippo, choose **Open in browser**,
+or **Copy link for private window** in private mode.
 
 ### Uninstall or start fresh
 
@@ -515,6 +516,9 @@ older version, upgrade first to use this option.
   codecs, durations and [download sizes](#how-klippo-reports-file-sizes).
   It also handles magnet links and uses the private window's cookies for
   private downloads.
+- **[Klippo 1.9.4](#whats-new-in-klippo-194)** adds Instagram audio matching,
+  browser transfer recovery, queue priorities, scheduled downloads,
+  playback checks, repair and protected backups.
 - **Klippo 1.9.3** adds [chapter export](#save-individual-chapters) and
   [live HLS recording](#record-a-live-stream).
 - **Engine**: no write stall in large files, progress records that a power
@@ -851,7 +855,7 @@ older version, upgrade first to use this option.
   is in the default file types). Download with Klippo works on a magnet
   link too. With an older Klippo, magnet links stay with the browser.
 - The **Download this video** bar sits near the player's top-right corner.
-  In 1.9.3 the bar is 26 pixels tall at normal zoom. Click it to send a
+  The bar is 26 pixels tall at normal zoom. Click it to send a
   single stream to **Download File Info** or choose from the available
   qualities. The [extension guide](extension/README.md#use) covers the controls.
 - Open **Settings > General > Download panels > Web players**. Choose
@@ -862,13 +866,9 @@ older version, upgrade first to use this option.
   page and click **Download N links with Klippo** to review them together.
 - The toolbar popup shows connection status and the capture switch. Enable
   **Show media** to see the tab's video and audio choices. It is off by default.
-- **Instagram Reels with audio** are supported in the current extension
-  source (build `2026122501`). Play the Reel with sound, then choose the
-  video marked **with audio**. Klippo can match a separate soundtrack from
-  a different server and save both tracks in one MP4. If you see **video
-  only · audio not matched**, [check the Instagram steps](extension/README.md#instagram-reels).
-  The released 1.9.3 desktop app can join these tracks. Its original
-  extension ZIP predates this fix.
+- **Instagram Reels with audio** work with the 1.9.4 extension. Play the
+  Reel with sound, then choose the video marked **with audio**. If you
+  see **video only · audio not matched**, [check the Instagram steps](extension/README.md#instagram-reels).
 - **Separate audio**: HLS qualities with their own audio playlist,
   DASH manifests (`.mpd`) and split DASH-style files are downloaded together
   with their audio and joined into one file (`core/hls.rs`, `core/dash.rs`,
@@ -943,7 +943,7 @@ klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls
 # Prefer Spanish audio, then English. Save all available subtitles as video.<language>.srt.
 klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls --audio-lang "es,en" --sub-lang all
 
-# Record live HLS in 1.9.3. Press Ctrl+C to save the complete segments.
+# Record live HLS. Press Ctrl+C to save the complete segments.
 klippo.exe --cli --record-live -d "https://example.com/live/master.m3u8" -f broadcast.ts
 
 # A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
