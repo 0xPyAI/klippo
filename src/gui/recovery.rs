@@ -120,7 +120,7 @@ fn network_error(message: &str) -> bool {
 
 fn can_reconnect(item: &DownloadItem, message: &str) -> bool {
     !item.media.live
-        && item.post_data.is_none()
+        && item.replayable_request()
         && matches!(item.kind, DownloadKind::Http | DownloadKind::Hls | DownloadKind::Youtube | DownloadKind::Ftp)
         && (item.downloaded_bytes == 0 || item.resumable_transfer())
         && !(item.kind == DownloadKind::Http && item.media.selected_chapters() > 0)
@@ -463,6 +463,10 @@ mod tests {
         item.post_data = Some("submit".into());
         assert!(!can_reconnect(&item, "Connection reset"));
         item.post_data = None;
+        item.url.push_str("?one-time-token=x");
+        assert!(!can_reconnect(&item, "Connection reset"));
+        item.url = "https://example.org/file?token=x".into();
+        assert!(can_reconnect(&item, "Connection reset"));
         item.media.live = true;
         assert!(!can_reconnect(&item, "Connection reset"));
     }

@@ -48,7 +48,7 @@ pub struct RequestOptions {
     pub proxy: Option<ProxyConfig>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
-    /// The download came from a form: `download` sends this POST again.
+    /// Submit the form once when the transfer starts.
     pub post: Option<PostBody>,
 }
 
@@ -135,8 +135,7 @@ impl RequestOptions {
         self.finish(client.get(url), self.same_site(url))
     }
 
-    /// The request for the file itself: a GET, or the form's POST again for a
-    /// download that a form started.
+    /// The initial file request can be a GET or an explicit form POST.
     pub fn download(&self, client: &Client, url: &str) -> RequestBuilder {
         match self.post {
             Some(ref post) if self.same_site(url) => self.finish(client.post(url), true).header(CONTENT_TYPE, &post.content_type).body(post.data.clone()),
@@ -233,6 +232,33 @@ pub(crate) fn torupload_address(address: &str) -> bool {
 pub(crate) const WEBPAGE_HELP: &str =
     "The server returned a web page instead of the file. Refresh the link or enable Always finish in browser in the Klippo extension.";
 
+/// A one-use ticket or an explicit export should go straight to the
+/// download worker. Other signed links can still support range requests.
+pub(crate) fn single_use_link(url: &url::Url) -> bool {
+    url.query_pairs().any(|(key, _)| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "one-time-token" | "one_time_token" | "onetimetoken"
+        )
+    })
+}
+
+/// Avoid a speculative request while a temporary file URL is in the dialog.
+/// Match complete decoded query names, never arbitrary text in the URL.
+pub(crate) fn temporary_link(url: &url::Url) -> bool {
+    single_use_link(url)
+        || url.query_pairs().any(|(key, _)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "token" | "download-token" | "download_token" | "downloadtoken"
+                    | "signature" | "sig" | "expire" | "expires" | "expiry" | "exp" | "policy" | "key-pair-id" | "hdnea" | "hdnts"
+                    | "auth_key" | "auth-key" | "authkey" | "access_token" | "access-token" | "accesstoken"
+                    | "x-amz-signature" | "x-amz-credential" | "x-amz-security-token" | "x-amz-expires"
+                    | "x-goog-signature" | "x-goog-credential" | "x-goog-security-token" | "x-goog-expires"
+            )
+        })
+}
+
 /// Keep intentional web page and plain text downloads working.
 pub(crate) fn expects_binary(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else { return false };
@@ -241,6 +267,9 @@ pub(crate) fn expects_binary(name: &str) -> bool {
         "zip" | "7z" | "rar" | "gz" | "xz" | "bz2" | "tar" | "iso" | "exe" | "msi" | "apk" | "bin" | "pdf" | "docx" | "xlsx" | "pptx"
             | "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "flv" | "wmv" | "ts" | "m2ts" | "mpg" | "3gp" | "m4a" | "mp3" | "wav"
             | "flac" | "ogg" | "aac" | "opus" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "torrent"
+            | "ico" | "icns" | "svg" | "svgz" | "avif" | "heic" | "heif" | "bmp" | "tif" | "tiff" | "psd" | "eps" | "ai"
+            | "tgz" | "tbz" | "tbz2" | "txz" | "zst" | "cab" | "dmg" | "deb" | "rpm" | "msix" | "epub"
+            | "doc" | "xls" | "ppt" | "docm" | "xlsm" | "pptm" | "odt" | "ods" | "odp"
     )
 }
 
@@ -251,10 +280,23 @@ pub(crate) fn html_mime(mime: &str) -> bool {
 
 /// Some hosts even label a sign-in page application/octet-stream.
 pub(crate) fn html_prefix(bytes: &[u8]) -> bool {
-    let prefix = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
-    [b"<!doctype html".as_slice(), b"<html", b"<head>", b"<body>"].iter().any(|tag| {
+    let mut prefix = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    // A login page may start with a comment or an XML declaration. Skip
+    // only complete preambles so a real SVG or XML document remains valid.
+    loop {
+        let end = if prefix.starts_with(b"<!--") {
+            b"-->".as_slice()
+        } else if prefix.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"<?xml")) {
+            b"?>".as_slice()
+        } else {
+            break;
+        };
+        let Some(pos) = prefix.windows(end.len()).position(|s| s == end) else { return false };
+        prefix = prefix[pos + end.len()..].trim_ascii_start();
+    }
+    [b"<!doctype html".as_slice(), b"<html", b"<head", b"<body"].iter().any(|tag| {
         prefix.get(..tag.len()).is_some_and(|first| first.eq_ignore_ascii_case(tag))
-            && (*tag != b"<html" || prefix.get(tag.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>'))
+            && prefix.get(tag.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
     })
 }
 
@@ -346,30 +388,43 @@ pub fn parse_content_range(value: &str) -> Option<ContentRange> {
     Some((Some((number(s)?, number(e)?)), total))
 }
 
+fn identity_encoding(headers: &HeaderMap) -> bool {
+    headers.get_all(reqwest::header::CONTENT_ENCODING).iter().all(|value| {
+        value.to_str().is_ok_and(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
+    })
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers.get(reqwest::header::CONTENT_LENGTH)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// The start, inclusive end and total length must all describe one file.
+pub(crate) fn response_range(response: &reqwest::Response) -> Option<(u64, u64, u64)> {
+    let headers = response.headers();
+    if !identity_encoding(headers) {
+        return None;
+    }
+    let mut ranges = headers.get_all(reqwest::header::CONTENT_RANGE).iter();
+    let (range, total) = parse_content_range(ranges.next()?.to_str().ok()?)?;
+    let (start, end) = range?;
+    let total = total.filter(|&size| start <= end && end < size)?;
+    if ranges.next().is_some() || content_length(headers).is_some_and(|length| length != end - start + 1) {
+        return None;
+    }
+    Some((start, end, total))
+}
+
 /// For both GET and HEAD, a 206 Content-Length is only the size of the slice.
 /// Never fall back to it when the full length is missing or inconsistent.
 pub(crate) fn response_file_size(response: &reqwest::Response) -> Option<u64> {
-    use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE};
-    use reqwest::StatusCode;
-
     let headers = response.headers();
-    if let Some(encoding) = headers.get(CONTENT_ENCODING) {
-        if !encoding.to_str().ok()?.trim().eq_ignore_ascii_case("identity") {
-            return None;
-        }
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT || headers.contains_key(reqwest::header::CONTENT_RANGE) {
+        return response_range(response).map(|(_, _, size)| size);
     }
-    let length = headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
-    if response.status() == StatusCode::PARTIAL_CONTENT || headers.contains_key(CONTENT_RANGE) {
-        let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
-        let (range, total) = parse_content_range(value)?;
-        let (start, end) = range?;
-        let total = total.filter(|&size| start <= end && end < size)?;
-        return length.is_none_or(|n| n == end - start + 1).then_some(total);
-    }
-    if response.status() != StatusCode::OK {
+    if response.status() != reqwest::StatusCode::OK || !identity_encoding(headers) {
         return None;
     }
-    length
+    content_length(headers)
 }
 
 /// Extracts the file name from a Content-Disposition header.
@@ -592,6 +647,26 @@ mod tests {
         assert!(!html_prefix(b"PK\x03\x04<html>"));
         assert!(!html_prefix(b"<html5-video>"));
         assert!(html_mime("APPLICATION/XHTML+XML; charset=utf-8"));
+    }
+
+    #[test]
+    fn ticket_detection_uses_whole_query_names_and_preserves_normal_links() {
+        let url = |query: &str| url::Url::parse(&format!("https://example.org/export?{query}")).unwrap();
+        for query in ["one-time-token=x", "oneTimeToken=x", "one_time_%74oken=x"] {
+            assert!(single_use_link(&url(query)));
+            assert!(temporary_link(&url(query)));
+        }
+        for query in ["token=x", "download_token=x", "%74oken=x", "sig=x", "Policy=x", "x-goog-expires=2", "expire=1", "access_token=x", "X-Amz-Credential=x"] {
+            assert!(temporary_link(&url(query)));
+            assert!(!single_use_link(&url(query)));
+        }
+        for query in ["design=1", "tokenize=2", "id=sig", "file=report.pdf#?token=x"] {
+            assert!(!temporary_link(&url(query)));
+        }
+        assert!(!html_prefix(b"<!-- an icon --> <svg xmlns='https://example.org'/>"));
+        assert!(!html_prefix(b"<header>"));
+        assert!(!html_prefix(b"<!-- <html> -->PKdata"));
+        assert!(html_prefix(b"<!-- banner -->\n<?xml version='1.0'?> <HEAD lang=en>"));
     }
 
     #[test]

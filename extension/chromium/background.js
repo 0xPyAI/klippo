@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_head.js", "transfe
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122601;
+const EXTENSION_BUILD = 2026122602;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -167,15 +167,19 @@ async function browserProxy() {
   return "";
 }
 
+function matchingClick(item) {
+  if (!lastClick || Date.now() - lastClick.time >= 10000 || !!lastClick.private !== !!item.incognito) return null;
+  return sameUrl(lastClick.url, item.url) || sameUrl(lastClick.url, item.finalUrl) ? lastClick : null;
+}
+
 /** "Using special keys": "prevent", "force" or "" for this download. */
-function keyDecision(item, url) {
+function keyDecision(item) {
   const cfg = hostConfig.keys;
   if (!cfg) return "";
   let held = null;
   if (cfg.check_click) {
-    const click = lastClick && Date.now() - lastClick.time < 10000 ? lastClick : null;
-    if (click && (sameUrl(click.url, url) || sameUrl(click.url, item.url))) held = click;
-  } else if (Date.now() - keysNow.time < 30000) {
+    held = matchingClick(item);
+  } else if (!!keysNow.private === !!item.incognito && Date.now() - keysNow.time < 30000) {
     held = keysNow;
   }
   if (!held) return "";
@@ -227,9 +231,11 @@ function isSavedPage(item) {
 
 registerTransfers();
 
-/** True when the browser should cancel its original transfer. */
+/** True only when the original browser transfer was cancelled. */
 async function offer(item) {
-  await restored;
+  const generation = captureGeneration;
+  await Promise.all([restored, sitesReady]);
+  if (routeLookups.size) await Promise.all(routeLookups.values());
   function skip(reason) {
     logCapture(reason, item.incognito);
     return false;
@@ -237,31 +243,44 @@ async function offer(item) {
   if (!(await isEnabled())) return skip("off");
   const url = item.finalUrl || item.url;
   if (!/^(https?|ftp|blob|data):/i.test(url)) return false;
-  const mode = transferMode(item) || (await wantsBrowser(item.referrer, item.url, item.finalUrl) ? "chosen" : "");
+  const mode = transferMode(item) ||
+    (wantsBrowser(item.referrer, item.url, item.finalUrl, matchingClick(item)?.origin) ? "chosen" : "");
   if (isSavedPage(item)) return skip("page");
   if (item.state && item.state !== "in_progress" && !(mode && item.state === "complete")) return false;
   await loadConfig(false);
-  const keys = keyDecision(item, url);
+  const keys = keyDecision(item);
   if (keys === "prevent") return skip("prevented");
   if (hostConfig.panel?.no_auto_capture && keys !== "force" && /^(video|audio)\//i.test(item.mime || "")) return skip("player");
+  if (generation !== captureGeneration) return skip("off");
   if (mode) {
-    await trackBrowserDownload(item, mode, keys === "force");
+    await trackBrowserDownload(item, mode, keys === "force", generation);
     return false;
   }
 
+  // A filename event may refer to an earlier download with a reused ID.
+  const intent = { start: item.startTime, private: !!item.incognito };
+  const current = async () => {
+    const [now] = await api.downloads.search({ id: item.id }).catch(() => []);
+    return matchesDownload(intent, now) ? now : null;
+  };
   let resp;
   try {
+    const proxy = await browserProxy();
+    const cookies = await cookieHeader(url, item.incognito);
+    const before = await current();
+    if (before?.state !== "in_progress") return skip(before?.state === "complete" ? "kept" : "missing");
+    if (generation !== captureGeneration) return skip("off");
     resp = await sendToHost({
       action: "download",
       force: keys === "force",
-      browser_proxy: (await browserProxy()) || null,
+      browser_proxy: proxy || null,
       url,
       referer: item.referrer || "",
       private: !!item.incognito,
-      cookies: await cookieHeader(url, item.incognito),
+      cookies,
       user_agent: navigator.userAgent,
       filename: baseName(item.filename),
-      file_size: item.fileSize > 0 ? item.fileSize : null,
+      file_size: validBytes(before.totalBytes) || validBytes(item.totalBytes),
       mime: item.mime || "",
     });
   } catch (e) {
@@ -269,19 +288,18 @@ async function offer(item) {
   }
 
   if (resp && resp.status === "ok") {
+    const beforeCancel = await current();
+    if (beforeCancel?.state === "complete") return skip("kept");
+    if (beforeCancel?.state !== "in_progress" || generation !== captureGeneration) return skip("uncanceled");
     try {
       await api.downloads.cancel(item.id);
-    } catch (e) {}
-    // Firefox can finish a short download during handoff. A queue
-    // acknowledgement is not permission to discard that completed file.
-    try {
-      const [now] = await api.downloads.search({ id: item.id });
-      if (now?.state === "complete") {
-        logCapture("kept", item.incognito);
-        return true;
-      }
-      if (now && (!item.startTime || now.startTime === item.startTime)) await api.downloads.erase({ id: item.id });
-    } catch (e) {}
+    } catch {
+      return skip("uncanceled"); // Release Chromium's filename prompt.
+    }
+    const now = await current();
+    if (now?.state === "complete") return skip("kept");
+    if (now?.state !== "interrupted" || (now.error && now.error !== "USER_CANCELED")) return skip("uncanceled");
+    try { await api.downloads.erase({ id: item.id }); } catch {}
     logCapture("handed", item.incognito);
     return true;
   }
@@ -514,6 +532,7 @@ function classify(details) {
   // only their first megabyte to other programs.
   if (/^https?:\/\/[^/]*\.googlevideo\.com\//i.test(details.url)) return null;
   const h = headerMap(details.responseHeaders);
+  if (attachmentDisposition(h["content-disposition"]) && attachmentMode(details)) return null;
   const mime = (h["content-type"] || "").split(";")[0].trim().toLowerCase();
   const ext = extOf(details.url);
   const base = {
@@ -1446,9 +1465,10 @@ async function maybeCaptureAttachment(details) {
   const headers = details.responseHeaders || [];
   const header = (name) => headers.find((h) => h.name.toLowerCase() === name);
   const cd = header("content-disposition");
-  if (!cd || !/attachment/i.test(cd.value || "")) return; // only an explicit "save me" response
-  if (torUploadRequest(details) || flaticonRequest(details.url) || temporaryLink(details.url) || formMatch(details.url)) return; // let the browser finish
-  if (await wantsBrowser(details.documentUrl, details.initiator, details.originUrl, details.url)) return;
+  if (!attachmentDisposition(cd?.value)) return;
+  const generation = captureGeneration;
+  await sitesReady;
+  if (attachmentMode(details) || attachmentOffered.has(details.requestId)) return;
   const ct = header("content-type");
   const mime = ct ? (ct.value || "").split(";")[0].trim().toLowerCase() : "";
   // Web apps (Google's search suggestions, many JSON APIs) answer an XHR with
@@ -1461,8 +1481,9 @@ async function maybeCaptureAttachment(details) {
   // Off by default: a web app such as webmail fetches files it does not mean to
   // save, so take page-fetched files only when the user turned this option on.
   await loadConfig(false);
-  if (!hostConfig.captureFetched) return;
-  const cl = header("content-length");
+  if (!hostConfig.captureFetched || generation !== captureGeneration) return;
+  const size = responseSize(details.statusCode, header("content-range")?.value, header("content-length")?.value,
+    header("content-encoding")?.value, false);
   let name = dispositionName(cd.value || "");
   if (!name) {
     try {
@@ -1471,17 +1492,20 @@ async function maybeCaptureAttachment(details) {
   }
   try {
     const privateTab = !!details.incognito || await isIncognitoTab(details.tabId);
+    const proxy = await browserProxy();
+    const cookies = await cookieHeader(details.url, privateTab);
+    if (generation !== captureGeneration) return;
     await sendToHost({
       action: "download",
       force: false,
-      browser_proxy: (await browserProxy()) || null,
+      browser_proxy: proxy || null,
       url: details.url,
       referer: details.documentUrl || details.originUrl || details.initiator || "",
       private: privateTab,
-      cookies: await cookieHeader(details.url, privateTab),
+      cookies,
       user_agent: navigator.userAgent,
       filename: baseName(name) || "download",
-      file_size: cl ? Number(cl.value) || null : null,
+      file_size: size,
       mime,
       post_data: null,
       post_type: null,
@@ -1492,7 +1516,16 @@ async function maybeCaptureAttachment(details) {
 }
 
 api.webRequest.onHeadersReceived.addListener(
-  (details) => {
+  function received(details) {
+    if ((details.statusCode === 200 || details.statusCode === 206) &&
+        details.responseHeaders?.some(h => /^content-disposition$/i.test(h.name) && attachmentDisposition(h.value))) {
+      if (!resolveRouteContext(details, received)) return;
+      const mode = attachmentMode(details);
+      if (mode) {
+        rememberRoute(details.url, details.incognito, mode);
+        return;
+      }
+    }
     const item = classify(details);
     if (item) addMedia(details.tabId, item);
     maybeCaptureAttachment(details);
@@ -2084,10 +2117,10 @@ async function handleMessage(msg, sender) {
       return { ok: true };
     // klippo:youtube-end
     case "link-click":
-      lastClick = { url: msg.url, alt: !!msg.alt, shift: !!msg.shift, ctrl: !!msg.ctrl, ins: !!msg.ins, time: Date.now() };
+      lastClick = { url: msg.url, private: !!sender.tab?.incognito, origin: webAddress(sender.tab?.url || sender.url)?.origin, alt: !!msg.alt, shift: !!msg.shift, ctrl: !!msg.ctrl, ins: !!msg.ins, time: Date.now() };
       return { ok: true };
     case "keys-state":
-      keysNow = { alt: !!msg.alt, shift: !!msg.shift, ctrl: !!msg.ctrl, ins: !!msg.ins, time: Date.now() };
+      keysNow = { private: !!sender.tab?.incognito, alt: !!msg.alt, shift: !!msg.shift, ctrl: !!msg.ctrl, ins: !!msg.ins, time: Date.now() };
       return { ok: true };
     case "download-media":
       // content.js offers a <video src> before any request for it was seen.
@@ -2115,6 +2148,7 @@ async function handleMessage(msg, sender) {
     }
     case "set-enabled":
       await api.storage.local.set({ enabled: !!msg.enabled });
+      if (!msg.enabled) await releaseTransfers();
       sendToHost({ action: "ping" }).catch(() => {});
       await refreshAllBadges();
       return { ok: true };
@@ -2143,6 +2177,8 @@ Promise.resolve(api.storage.local.get("showMedia"))
   })
   .catch(() => {});
 api.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.enabled?.newValue === false) releaseTransfers().catch(() => {});
+  if (area === "local" && changes.browserSites) updateBrowserSites(changes.browserSites.newValue);
   if (area === "local" && changes.showMedia) {
     showMediaBadge = changes.showMedia.newValue === true;
     refreshAllBadges();
@@ -2279,9 +2315,12 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   const site = torUploadUrl(url);
+  await sitesReady;
+  const chosen = wantsBrowser(url, info.frameUrl, info.pageUrl, tab?.url);
   if ((site && /^\/(?:filedl|file)\/[\w-]+\/?$/i.test(site.pathname)) ||
-      (/^https?:/i.test(url) && (temporaryLink(url) || await wantsBrowser(url, info.pageUrl)))) {
-    // The user must complete the host's own download steps in this window.
+      (/^https?:/i.test(url) && (temporaryLink(url) || routeMode(url, tab?.incognito) || chosen))) {
+    // Opening a new tab can strip the selecting page's referrer.
+    if (chosen && !routeMode(url, tab?.incognito)) rememberRoute(url, tab?.incognito, "chosen");
     await api.tabs.create({ url, windowId: tab?.windowId });
     return;
   }

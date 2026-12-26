@@ -471,6 +471,12 @@ impl DownloadItem {
         }
     }
 
+    /// Automatic retries must not resubmit an export or spend a one-time ticket.
+    pub(super) fn replayable_request(&self) -> bool {
+        self.post_data.is_none()
+            && !(self.kind == DownloadKind::Http && url::Url::parse(&self.url).is_ok_and(|u| http::single_use_link(&u)))
+    }
+
     pub fn resumable_transfer(&self) -> bool {
         if self.media.live || self.saving_chapters() {
             return false;
@@ -1678,6 +1684,8 @@ pub struct AddDialog {
     pub queue: u32,
     /// The browser sent the link (the dialog is "Download File Info" then).
     pub from_browser: bool,
+    /// Estimate for direct files only. Never use a playlist or track length as the final size.
+    pub browser_size: Option<u64>,
     /// Opened for another program (browser, clipboard, command line): the
     /// dialog comes in front of it.
     pub to_front: bool,
@@ -1703,12 +1711,23 @@ pub struct AddDialog {
 }
 
 impl AddDialog {
+    /// A preview can consume a signed URL or submit a form before Start.
+    /// The browser already inspected its own responses.
+    fn can_probe_file(&self) -> bool {
+        self.kind == DownloadKind::Http
+            && self.started_id.is_none()
+            && !self.from_browser
+            && self.post_data.is_none()
+            && url::Url::parse(self.url.trim()).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && !http::temporary_link(&url))
+    }
+
     fn clear_capture(&mut self) {
         self.cookies = None;
         self.referer = None;
         self.browser_proxy = None;
         self.user_agent = None;
         self.from_browser = false;
+        self.browser_size = None;
         self.youtube = None;
         self.audio_url = None;
         self.post_data = None;
@@ -2546,6 +2565,7 @@ impl KlippoApp {
         }
         self.add.master_url = msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://"));
         self.add.from_browser = msg.from_browser;
+        self.add.browser_size = msg.browser_size;
         self.add.private = msg.private;
         self.add.browser_proxy = msg.browser_proxy.clone();
         self.add.post_data = msg.post_data.clone();
@@ -2689,15 +2709,12 @@ impl KlippoApp {
 
     /// Sends a probe for the dialog URL once typing has paused.
     pub fn tick_add_probe(&mut self) {
-        if !self.add.open || self.inspector.is_some() || self.add.kind != DownloadKind::Http {
-            return;
-        }
-        let url = self.add.url.trim().to_string();
-        if url::Url::parse(&url).map(|u| !matches!(u.scheme(), "http" | "https")).unwrap_or(true) {
+        if !self.add.open || self.inspector.is_some() || !matches!(self.add.probe, ProbeState::Idle) {
             return;
         }
         let ready = self.add.url_changed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
-        if ready && matches!(self.add.probe, ProbeState::Idle) {
+        if ready && self.add.can_probe_file() {
+            let url = self.add.url.trim().to_string();
             self.probe_seq += 1;
             let probe_id = self.probe_seq;
             let options = self.request_options_for(&url, None);
@@ -3077,7 +3094,7 @@ impl KlippoApp {
         });
         let new = NewDownload {
             private: msg.private,
-            total_size: media.estimate,
+            total_size: media.estimate.or_else(|| msg.browser_size.filter(|_| kind == DownloadKind::Http && msg.from_browser)),
             media,
             explicit_dir: msg.dir.is_some(),
             resumable: youtube.is_some(),
@@ -3598,7 +3615,7 @@ impl KlippoApp {
         self.retry_not_before.insert(id, Instant::now() + Duration::from_secs(5));
         let fallback = self.settings.browser_proxy_fallback
             && self.item(id).is_some_and(|i| {
-                i.browser_proxy.is_some() && !i.via_browser_proxy && i.kind == DownloadKind::Http
+                i.browser_proxy.is_some() && !i.via_browser_proxy && i.kind == DownloadKind::Http && i.replayable_request()
                     && !i.error_message.as_deref().is_some_and(crate::gui::refresh::looks_expired)
             });
         if fallback {
@@ -4430,6 +4447,29 @@ mod tests {
         let saved = serde_json::to_string(&history(&list)).unwrap();
         assert!(saved.contains("y.zip"));
         assert!(!saved.contains("private-secret") && !saved.contains("x.zip"));
+    }
+
+    #[test]
+    fn file_info_does_not_spend_a_ticket_resubmit_a_form_or_probe_an_active_download() {
+        let mut add = AddDialog { kind: DownloadKind::Http, url: "https://site.example/file.zip".into(), ..Default::default() };
+        assert!(add.can_probe_file());
+        add.url.push_str("?access_token=private");
+        assert!(!add.can_probe_file());
+        add.url = "https://site.example/export".into();
+        add.post_data = Some("a=b".into());
+        assert!(!add.can_probe_file());
+        add.post_data = None;
+        add.started_id = Some(12);
+        assert!(!add.can_probe_file());
+        add.started_id = None;
+        add.from_browser = true;
+        add.browser_size = Some(1500);
+        assert!(!add.can_probe_file());
+        assert_eq!(add.download_size(), Some(1500));
+        add.kind = DownloadKind::Hls;
+        assert_eq!(add.download_size(), None);
+        add.clear_capture();
+        assert_eq!(add.browser_size, None);
     }
 
     #[test]

@@ -95,6 +95,24 @@ test("the popup identifies an older build in either direction and retries the se
   assert.equal(el("recover").children.length, 0);
   assert.match((await popup({ bundled: 0 })).el("update").textContent, /Update Klippo/);
   assert.equal((await popup()).el("update").hidden, true);
+  const newer = (await popup({ build: 3, bundled: 2 })).el("update");
+  assert.match(newer.textContent, /extension is newer/);
+  assert.doesNotMatch(newer.textContent, /Update Klippo for live progress/);
+});
+
+test("switching off capture clears the popup's stale recovery buttons", async () => {
+  const activity = { recent: [], actions: [{ id: 5, kind: "resume", filename: "report.zip" }] };
+  const { el } = await popup({ activity, send: msg => {
+    assert.equal(msg.type, "set-enabled");
+    assert.equal(msg.enabled, false);
+    activity.actions = [];
+    return { ok: true };
+  }});
+  assert.equal(el("recover").children.length, 1);
+  el("enabled").checked = false;
+  await el("enabled").change();
+  assert.equal(el("recover").children.length, 0);
+  assert.equal(el("enabled").disabled, false);
 });
 
 test("the media list starts hidden, follows the current tab and never renders signed links as labels", async () => {

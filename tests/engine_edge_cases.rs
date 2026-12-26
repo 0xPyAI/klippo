@@ -48,7 +48,7 @@ struct Behavior {
     last_start: Option<Arc<AtomicUsize>>,
 }
 
-/// Serves `data`; returns the address and a counter of body (non-probe) requests.
+/// Count every full response, including a server ignoring the range probe.
 async fn serve(data: Arc<Vec<u8>>, behavior: Behavior) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -92,7 +92,7 @@ async fn serve(data: Arc<Vec<u8>>, behavior: Behavior) -> (SocketAddr, Arc<Atomi
                 }
 
                 let mut truncate = false;
-                if !is_probe {
+                if !is_probe || !b.ranges {
                     if let Some(last) = &b.last_start {
                         last.store(range.map_or(0, |(start, _)| start), Ordering::SeqCst);
                     }
@@ -232,18 +232,19 @@ async fn torupload_pages_and_expired_redirects_never_complete_as_archives() {
 
     // Every request goes to a local fixture, including the redirected file server.
     const REDIRECT: &str = "302 Found\r\nLocation: http://files.example.org/sample.zip\r\nContent-Length: 0\r\n\r\n";
+    const PROBE: &str = "206 Partial Content\r\nContent-Type: application/zip\r\nContent-Range: bytes 0-0/6\r\nContent-Length: 1\r\n\r\nP";
     const FILE: &str = "200 OK\r\nContent-Type: application/zip\r\nContent-Length: 6\r\n\r\nPKdata";
     const HTML: &str = "200 OK\r\nContent-Type: Text/HTML; charset=UTF-8\r\nContent-Length: 6\r\n\r\n<html>";
     const FAKE: &str = "200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 6\r\n\r\n<html>";
     for (path, filename, replies, expected) in [
         ("torupload.com/filedl/sample#fragment", "sample.zip", vec![], "TorUpload"),
         ("torupload.com/d/file.zip", "sample.zip", vec![HTML], "TorUpload"),
-        ("torupload.com/d/file.zip", "sample.zip", vec![REDIRECT, FILE, HTML], "TorUpload"),
-        ("torupload.com/d/file.zip", "sample.zip", vec![REDIRECT, FILE, FILE], "PKdata"),
+        ("torupload.com/d/file.zip", "sample.zip", vec![REDIRECT, PROBE, HTML], "TorUpload"),
+        ("torupload.com/d/file.zip", "sample.zip", vec![REDIRECT, FILE], "PKdata"),
         ("files.example.org/get", "sample.zip", vec![HTML], "web page"),
-        ("files.example.org/get", "sample.zip", vec![FILE, HTML], "web page"),
-        ("files.example.org/get", "sample.zip", vec![FILE, FAKE], "web page"),
-        ("files.example.org/index.html", "index.html", vec![HTML, HTML], "<html>"),
+        ("files.example.org/get", "sample.zip", vec![PROBE, HTML], "web page"),
+        ("files.example.org/get", "sample.zip", vec![FAKE], "web page"),
+        ("files.example.org/index.html", "index.html", vec![HTML], "<html>"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,7 +278,7 @@ async fn torupload_pages_and_expired_redirects_never_complete_as_archives() {
 }
 
 #[tokio::test]
-async fn a_form_download_sends_the_post_again() {
+async fn a_form_download_sends_the_post_only_once() {
     let data = payload(700_000);
     let (addr, posts) = serve_form(data.clone(), "token=abc&kind=csv").await;
     let dir = tempfile::tempdir().unwrap();
@@ -291,7 +292,7 @@ async fn a_form_download_sends_the_post_again() {
     });
     engine.run().await.expect("form download");
     assert_eq!(sha(&fs::read(dir.path().join("export.csv")).unwrap()), sha(&data), "named by the server, byte for byte");
-    assert!(posts.load(Ordering::SeqCst) >= 1);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -333,10 +334,11 @@ async fn busy_server_at_the_first_request_is_tried_again() {
 async fn cut_stream_without_ranges_restarts_from_zero() {
     let data = payload(1024 * 1024);
     let behavior = Behavior { content_length: true, truncate_next: 1, ..Default::default() };
-    let (addr, _) = serve(data.clone(), behavior).await;
+    let (addr, requests) = serve(data.clone(), behavior).await;
     let dir = tempfile::tempdir().unwrap();
     let mut engine = DownloadEngine::new(&format!("http://{}/norange.bin", addr), Some(dir.path()), None, 4, 0);
     engine.run().await.expect("download restarts after the cut");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
     assert_eq!(sha(&fs::read(dir.path().join("norange.bin")).unwrap()), sha(&data));
 }
 

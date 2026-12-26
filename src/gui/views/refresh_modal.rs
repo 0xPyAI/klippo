@@ -25,7 +25,7 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
     let is_video = stream || youtube || !item.media.is_empty();
     let problem = item.error_message.as_deref() == Some(crate::core::video::resume::CHANGED);
     let flaticon = crate::core::http::flaticon_icon(&item.url).is_some();
-    let browser_file = item.error_message.as_deref().is_some_and(refresh::browser_error);
+    let browser_file = refresh::browser_file(item);
     let Some(r) = app.refresh.as_mut() else {
         return;
     };
@@ -135,7 +135,7 @@ pub fn render_refresh_modal(app: &mut KlippoApp, ctx: &Context) {
                 if primary_button(ui, true, "Use selected format").clicked() {
                     address = r.choices.get(r.selected).cloned();
                 }
-            } else if !flaticon {
+            } else if !flaticon && !browser_file {
                 note(ui, "Waiting for a matching link from the browser…");
             }
             if problem {

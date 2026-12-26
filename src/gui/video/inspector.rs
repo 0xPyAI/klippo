@@ -80,6 +80,13 @@ pub struct Inspector {
     automatic: bool,
 }
 
+// An extensionless signed URL may be a download ticket. Leave it intact
+// until Start. Explicit manifests and the Find videos button still work.
+fn automatic_page(address: &str) -> bool {
+    discover::page_or_manifest(address)
+        && (crate::gui::state::is_hls_url(address) || !video::web_url(address).is_some_and(|url| http::temporary_link(&url)))
+}
+
 /// Interactive link drops and clipboard events can be pages, just like pasted
 /// links. Keep explicit file requests and authenticated captures intact.
 pub(crate) fn inspect_incoming(msg: &IpcMessage) -> bool {
@@ -95,7 +102,7 @@ pub(crate) fn inspect_incoming(msg: &IpcMessage) -> bool {
         && msg.audio_url.is_none()
         && msg.master_url.is_none()
         && msg.media.is_empty()
-        && discover::page_or_manifest(&msg.url)
+        && automatic_page(&msg.url)
 }
 
 pub fn should_inspect(app: &KlippoApp) -> bool {
@@ -120,7 +127,7 @@ pub fn should_inspect(app: &KlippoApp) -> bool {
             }
         }
     }
-    discover::page_or_manifest(&add.url)
+    automatic_page(&add.url)
 }
 
 pub fn open(app: &mut KlippoApp, ctx: &Context, automatic: bool) {
@@ -701,6 +708,8 @@ mod tests {
     fn dropped_pages_and_clipboard_playlists_keep_file_and_browser_requests_intact() {
         let page = IpcMessage { url: "https://site.example/watch?id=2".into(), ..Default::default() };
         assert!(inspect_incoming(&page));
+        assert!(!inspect_incoming(&IpcMessage { url: "https://files.example/export?token=test".into(), ..page.clone() }));
+        assert!(inspect_incoming(&IpcMessage { url: "https://cdn.example/master.m3u8?token=test".into(), ..page.clone() }));
         assert!(inspect_incoming(&IpcMessage { from_clipboard: true, url: "https://cdn.example/master.m3u8".into(), ..page.clone() }));
         assert!(!inspect_incoming(&IpcMessage { from_browser: true, ..page.clone() }));
         assert!(!inspect_incoming(&IpcMessage { silent: true, ..page.clone() }));

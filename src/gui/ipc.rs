@@ -70,6 +70,9 @@ pub struct IpcMessage {
     pub from_browser: bool,
     /// A toolbar connection check, never a request to open the window.
     pub browser_ping: bool,
+    /// Expected download size reported by the browser before a direct handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_size: Option<u64>,
     pub browser_info: Option<BrowserInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_activity: Option<BrowserActivity>,

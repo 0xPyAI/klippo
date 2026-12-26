@@ -189,7 +189,8 @@ async function loadStatus() {
   if (!update.hidden) {
     update.textContent = status.build < desktop
       ? "A newer extension is bundled with Klippo. Download it from Browser integration, extract it and reload."
-      : "This extension is newer than your desktop app. Update Klippo for live progress and confirmed imports.";
+      : desktop ? "This extension is newer than the copy bundled with Klippo."
+        : "Update Klippo for live progress and confirmed imports.";
   }
   if (status?.build) hostLabel.title += " · Extension build " + status.build;
 }
@@ -256,6 +257,8 @@ enabledBox.addEventListener("change", async () => {
   if (!response?.ok) {
     enabledBox.checked = !enabledBox.checked;
     showError(response?.error || "Could not save the capture setting.");
+  } else {
+    await loadActivity();
   }
   enabledBox.disabled = false;
 });

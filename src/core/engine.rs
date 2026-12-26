@@ -8,7 +8,7 @@ use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     LAST_MODIFIED, RANGE,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 
@@ -300,8 +300,22 @@ impl DownloadEngine {
 
     /// Probe remote HTTP server for size, range support, validators and file name.
     pub async fn probe_server(&mut self) -> Result<(), BoxError> {
+        self.open_transfer(true).await.map(drop)
+    }
+
+    fn single_use(&self) -> bool {
+        self.request.post.is_some() || url::Url::parse(&self.url).is_ok_and(|url| http::single_use_link(&url))
+    }
+
+    /// Keep a full response for the first worker. A second request might
+    /// return 403, duplicate a form submission or produce a different file.
+    async fn open_transfer(&mut self, metadata_only: bool) -> Result<(Client, Option<Response>), BoxError> {
         if let Some(message) = http::browser_download_help(&self.url) {
             return Err(message.into());
+        }
+        let single_use = self.single_use();
+        if metadata_only && single_use {
+            return Err("This download may work only once. Start it directly or finish it in the browser.".into());
         }
         *self.status.write().await = EngineStatus::Connecting;
         self.request.scope_credentials(&self.url);
@@ -309,15 +323,26 @@ impl DownloadEngine {
         let client = self.request.build_client()?;
         let mut cancel_rx = self.cancel_rx.clone();
         let mut attempt = 0u32;
+        let mut ranged = !single_use;
         let resp = loop {
-            let sent = self.request.download(&client, &self.url).header(RANGE, "bytes=0-0").send().await;
+            let mut req = self.request.download(&client, &self.url);
+            if ranged {
+                req = req.header(RANGE, "bytes=0-0");
+            }
+            let sent = req.send().await;
+            // A server refusing or misreporting a byte probe has not
+            // established that the file is empty. Try one ordinary GET.
+            if ranged && sent.as_ref().is_ok_and(needs_plain_get) {
+                ranged = false;
+                continue;
+            }
             // As for the parts of a download: refused or cut connections, timeouts
             // and busy servers (5xx, 408, 429) are tried again with a growing pause.
             let (retry, asked) = match &sent {
                 Ok(r) => (matches!(classify_status(r.status()), WorkerOutcome::Retry(_)), http::retry_after(r.headers())),
                 Err(e) => (e.is_connect() || e.is_timeout() || e.is_request(), None),
             };
-            if !retry || attempt >= self.max_retries {
+            if single_use || !retry || attempt >= self.max_retries {
                 break sent.map_err(|e| http::describe_error(&e))?;
             }
             attempt += 1;
@@ -344,19 +369,27 @@ impl DownloadEngine {
         self.content_type = header_str(CONTENT_TYPE);
 
         let status_code = resp.status();
-        if status_code.is_success() {
+        let mut use_body = false;
+        self.resumable = false;
+        if status_code == StatusCode::OK && !headers.contains_key(CONTENT_RANGE) {
             self.total_size = http::response_file_size(&resp);
-            // Segmenting requires a valid partial response with a known total.
-            self.resumable = status_code == StatusCode::PARTIAL_CONTENT && self.total_size.is_some();
-        } else if status_code == StatusCode::RANGE_NOT_SATISFIABLE {
-            // `bytes=0-0` of an empty file.
-            self.resumable = false;
-            self.total_size = Some(
-                header_str(CONTENT_RANGE)
-                    .and_then(|cr| http::parse_content_range(&cr))
-                    .and_then(|(_, total)| total)
-                    .unwrap_or(0),
-            );
+            use_body = true;
+        } else if status_code == StatusCode::PARTIAL_CONTENT || status_code == StatusCode::OK {
+            let Some((0, end, total)) = http::response_range(&resp) else {
+                return Err("Server returned an invalid file range.".into());
+            };
+            if end + 1 == total {
+                use_body = true;
+            } else if ranged && status_code == StatusCode::PARTIAL_CONTENT {
+                self.resumable = true;
+            } else {
+                return Err("Server returned only part of the requested file.".into());
+            }
+            self.total_size = Some(total);
+        } else if ranged && empty_range(&resp) {
+            self.total_size = Some(0);
+        } else if status_code.is_success() {
+            return Err(format!("Server returned HTTP {} without a downloadable file.", status_code.as_u16()).into());
         } else {
             let mut msg = format!(
                 "Server returned HTTP {} {}",
@@ -376,7 +409,6 @@ impl DownloadEngine {
             }
             return Err(msg.into());
         }
-        drop(resp);
 
         if !self.filename_explicit {
             self.resolve_filename(header_str(CONTENT_DISPOSITION));
@@ -396,7 +428,7 @@ impl DownloadEngine {
             content_type: self.content_type.clone(),
         };
 
-        Ok(())
+        Ok((client, use_body.then_some(resp)))
     }
 
     /// Picks the server's name: Content-Disposition, then the redirected URL,
@@ -511,10 +543,10 @@ impl DownloadEngine {
             return Err(Box::new(DownloadStopped));
         }
 
-        tokio::select! {
-            res = self.probe_server() => res?,
+        let (client, mut first_response) = tokio::select! {
+            res = self.open_transfer(false) => res?,
             _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
-        }
+        };
 
         let truncate = self.init_segments().await?;
         let storage = self.storage.clone().expect("storage is set by probe_server");
@@ -535,16 +567,16 @@ impl DownloadEngine {
 
         *self.status.write().await = EngineStatus::Downloading;
 
-        let client = self.request.build_client()?;
+        let single_use = self.single_use();
         let (stop_tx, stop_rx) = watch::channel(false);
         let ctx = Arc::new(WorkerContext {
             // The probe may have redirected to a different file server.
             from_torupload: http::torupload_address(&self.url) || http::torupload_address(&self.effective_url),
             binary: http::expects_binary(&self.suggested_filename),
             non_html_probe: self.content_type.as_deref().is_some_and(|mime| !http::html_mime(mime)),
-            // A form download sends its POST to the form's address again and
-            // follows the redirects as the probe did (often to a GET address).
-            url: if self.request.post.is_some() { self.url.clone() } else { self.effective_url.clone() },
+            url: self.effective_url.clone(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
             client,
             request: self.request.clone(),
             storage: storage.clone(),
@@ -596,21 +628,26 @@ impl DownloadEngine {
                 seg.speed_bps = 0.0;
                 match exit.outcome {
                     WorkerOutcome::Finished => seg.status = SegmentStatus::Completed,
+                    WorkerOutcome::NextRange => {
+                        seg.retries = 0;
+                        seg.status = SegmentStatus::Pending;
+                    }
                     WorkerOutcome::Stopped => {
                         if seg.status != SegmentStatus::Completed {
                             seg.status = SegmentStatus::Pending;
                         }
                     }
                     WorkerOutcome::Retry(msg) => {
-                        seg.retries = if exit.progressed { 1 } else { seg.retries + 1 };
-                        if !ctx.ranged {
-                            // Without range support a retry restarts the stream.
-                            seg.current_offset = seg.start;
-                        }
-                        if seg.retries > self.max_retries {
+                        // Lost bytes never count as forward progress on a restart.
+                        seg.retries = if ctx.ranged && exit.progressed { 1 } else { seg.retries.saturating_add(1) };
+                        if single_use || seg.retries > self.max_retries {
                             seg.status = SegmentStatus::Failed;
                             fatal = Some(msg);
                         } else {
+                            if !ctx.ranged {
+                                // Only a real retry restarts a stream from zero.
+                                seg.current_offset = seg.start;
+                            }
                             seg.status = SegmentStatus::Pending;
                             retry_at.insert(seg.segment_id, Instant::now() + retry_pause(seg.retries, exit.retry_after));
                         }
@@ -660,7 +697,8 @@ impl DownloadEngine {
                     active.insert(seg.segment_id);
                     let id = seg.segment_id;
                     let ctx = ctx.clone();
-                    workers.spawn(async move { segment_worker(ctx, id).await });
+                    let response = first_response.take();
+                    workers.spawn(async move { segment_worker(ctx, id, response).await });
                 }
 
                 // 4. Dynamic resegmentation: an idle slot steals half of the largest remaining range.
@@ -682,7 +720,7 @@ impl DownloadEngine {
                             segs.push(new_seg);
                             active.insert(id);
                             let ctx = ctx.clone();
-                            workers.spawn(async move { segment_worker(ctx, id).await });
+                            workers.spawn(async move { segment_worker(ctx, id, None).await });
                         }
                     }
                 }
@@ -748,6 +786,11 @@ impl DownloadEngine {
             storage.clear_sparse();
             storage.close();
             self.resume_manager.cleanup();
+            // A small range cap or a resume can split an HTML prefix across
+            // responses. Check the assembled bytes before reporting success.
+            if ctx.ranged && ctx.binary && http::saved_webpage(&self.output_path)? {
+                return Err(http::WEBPAGE_HELP.into());
+            }
             if self.set_file_time {
                 self.apply_server_time();
             }
@@ -761,6 +804,14 @@ impl DownloadEngine {
         if ctx.ranged {
             let segs = self.segments.read().await.clone();
             let _ = tokio::task::spawn_blocking(move || checkpoint.save(&segs)).await;
+        } else {
+            // A non-resumable stream only contains a contiguous prefix. Its
+            // preallocated zero tail must not look like downloaded data.
+            let result = storage.truncate_to(downloaded);
+            if let Err(error) = result {
+                storage.close();
+                return Err(error.into());
+            }
         }
         storage.close();
 
@@ -862,8 +913,26 @@ impl Checkpoint {
     }
 }
 
+fn empty_range(response: &Response) -> bool {
+    response.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        && response.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range) == Some((None, Some(0)))
+}
+
+fn needs_plain_get(response: &Response) -> bool {
+    match response.status() {
+        StatusCode::RANGE_NOT_SATISFIABLE => !empty_range(response),
+        StatusCode::PARTIAL_CONTENT => !matches!(http::response_range(response), Some((0, _, _))),
+        StatusCode::OK if response.headers().contains_key(CONTENT_RANGE) => {
+            !matches!(http::response_range(response), Some((0, end, total)) if end + 1 == total)
+        }
+        _ => false,
+    }
+}
+
 struct WorkerContext {
     url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
     from_torupload: bool,
     binary: bool,
     non_html_probe: bool,
@@ -882,6 +951,8 @@ struct WorkerContext {
 
 enum WorkerOutcome {
     Finished,
+    /// A smaller, valid range was fully delivered. Continue at the next byte.
+    NextRange,
     Stopped,
     Retry(String),
     Fatal(String),
@@ -910,16 +981,17 @@ fn classify_status(status: StatusCode) -> WorkerOutcome {
     }
 }
 
-async fn segment_worker(ctx: Arc<WorkerContext>, segment_id: usize) -> WorkerExit {
+async fn segment_worker(ctx: Arc<WorkerContext>, segment_id: usize, response: Option<Response>) -> WorkerExit {
     let mut progressed = false;
     let mut retry_after = None;
-    let outcome = segment_worker_inner(&ctx, segment_id, &mut progressed, &mut retry_after).await;
+    let outcome = segment_worker_inner(&ctx, segment_id, response, &mut progressed, &mut retry_after).await;
     WorkerExit { segment_id, outcome, progressed, retry_after }
 }
 
 async fn segment_worker_inner(
     ctx: &WorkerContext,
     segment_id: usize,
+    response: Option<Response>,
     progressed: &mut bool,
     retry_after: &mut Option<Duration>,
 ) -> WorkerOutcome {
@@ -936,18 +1008,24 @@ async fn segment_worker_inner(
         return WorkerOutcome::Finished;
     }
 
-    let mut req = ctx.request.download(&ctx.client, &ctx.url);
-    if ctx.ranged {
-        req = req.header(RANGE, format!("bytes={}-{}", start, end));
-    }
-
-    let resp = tokio::select! {
-        r = req.send() => r,
-        _ = wait_for_true(&mut stop_rx) => return WorkerOutcome::Stopped,
-    };
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => return WorkerOutcome::Retry(http::describe_error(&e)),
+    let resp = if let Some(response) = response {
+        response
+    } else {
+        let mut req = ctx.request.get(&ctx.client, &ctx.url);
+        if ctx.ranged {
+            req = req.header(RANGE, format!("bytes={}-{}", start, end));
+            let tag = ctx.etag.as_deref().filter(|v| v.starts_with('"') && v.ends_with('"'));
+            if let Some(validator) = tag.or(ctx.last_modified.as_deref()) {
+                req = req.header(reqwest::header::IF_RANGE, validator);
+            }
+        }
+        tokio::select! {
+            r = req.send() => match r {
+                Ok(r) => r,
+                Err(e) => return WorkerOutcome::Retry(http::describe_error(&e)),
+            },
+            _ = wait_for_true(&mut stop_rx) => return WorkerOutcome::Stopped,
+        }
     };
 
     if let Some(message) = http::unexpected_page(ctx.from_torupload, ctx.binary || ctx.non_html_probe, &resp) {
@@ -956,33 +1034,41 @@ async fn segment_worker_inner(
     let status = resp.status();
     if !status.is_success() {
         *retry_after = http::retry_after(resp.headers());
-    }
-    if ctx.ranged {
-        if status == StatusCode::PARTIAL_CONTENT {
-            let (served, total) = resp
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(http::parse_content_range)
-                .unwrap_or((None, None));
-            // Another size than at the start: the file on the server was
-            // replaced. Parts of two different files must not be joined.
-            if total.is_some() && total != ctx.total_size {
-                return WorkerOutcome::Fatal("The file on the server changed during the download. Start the download again.".to_string());
-            }
-            if served.is_some_and(|(s, _)| s != start) {
-                return WorkerOutcome::Retry("Server returned a different byte range".to_string());
-            }
-        } else if status.is_success() {
-            // A full-body reply is only usable for the first segment.
-            if start != 0 {
-                return WorkerOutcome::Retry("Server ignored the range request".to_string());
-            }
-        } else {
-            return classify_status(status);
-        }
-    } else if !status.is_success() {
         return classify_status(status);
+    }
+    let changed = || WorkerOutcome::Fatal("The file on the server changed during the download. Start the download again.".to_string());
+    let differs = |name: HeaderName, expected: &Option<String>| {
+        expected.as_ref().is_some_and(|old| resp.headers().get(name).is_some_and(|new| &http::header_text(new) != old))
+    };
+    if differs(ETAG, &ctx.etag) || differs(LAST_MODIFIED, &ctx.last_modified) {
+        return changed();
+    }
+    // Validate offsets before writing even one byte. A 206 without a
+    // matching Content-Range can otherwise repeat the first part of a file.
+    let mut slice_left = None;
+    if status == StatusCode::PARTIAL_CONTENT || (status == StatusCode::OK && resp.headers().contains_key(CONTENT_RANGE)) {
+        let Some((served_start, served_end, total)) = http::response_range(&resp) else {
+            return WorkerOutcome::Fatal("Server returned an invalid byte range.".into());
+        };
+        if Some(total) != ctx.total_size {
+            return changed();
+        }
+        let whole = served_start == 0 && served_end + 1 == total;
+        if served_start != start || served_end > end || ((!ctx.ranged || status == StatusCode::OK) && !whole) {
+            return WorkerOutcome::Fatal("Server returned a different byte range.".into());
+        }
+        slice_left = Some(served_end - served_start + 1);
+    } else if status == StatusCode::OK {
+        if ctx.ranged && (start != 0 || Some(end + 1) != ctx.total_size) {
+            return changed();
+        }
+        if let Some(total) = ctx.total_size {
+            if http::response_file_size(&resp) != Some(total) {
+                return changed();
+            }
+        }
+    } else {
+        return WorkerOutcome::Fatal(format!("Server returned HTTP {} without a downloadable file.", status.as_u16()));
     }
 
     let mut stream = resp.bytes_stream();
@@ -1006,6 +1092,8 @@ async fn segment_worker_inner(
                 return if seg.is_unbounded() || seg.is_finished() {
                     seg.status = SegmentStatus::Completed;
                     WorkerOutcome::Finished
+                } else if ctx.ranged && slice_left == Some(0) && *progressed {
+                    WorkerOutcome::NextRange
                 } else {
                     WorkerOutcome::Retry("Connection closed before the part was complete".to_string())
                 };
@@ -1015,6 +1103,12 @@ async fn segment_worker_inner(
         };
         if chunk.is_empty() {
             continue;
+        }
+        if let Some(left) = &mut slice_left {
+            if chunk.len() as u64 > *left {
+                return WorkerOutcome::Fatal("Server sent more data than its declared range.".into());
+            }
+            *left -= chunk.len() as u64;
         }
         if start == 0 && (ctx.binary || ctx.from_torupload) && prefix.len() < 512 {
             prefix.extend_from_slice(&chunk[..chunk.len().min(512 - prefix.len())]);

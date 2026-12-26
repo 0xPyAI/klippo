@@ -24,6 +24,12 @@ function setup({ session = {}, current = initial, firefox = false, enabled = tru
       return { status: result, imported: result === "ok" };
     },
     "downloads.search": async ({ id }) => state.current?.id === id ? [state.current] : [],
+    "downloads.cancel": async id => {
+      bg.calls.push({ name: "downloads.cancel", args: [id] });
+      if (state.current?.id === id && state.current.state === "in_progress") {
+        state.current = { ...state.current, state: "interrupted", error: "USER_CANCELED" };
+      }
+    },
     "storage.local.get": async () => ({ enabled: state.enabled }),
     "storage.session.get": async () => plain(session),
     "storage.session.set": async (entries) => Object.assign(session, plain(entries)),
@@ -263,7 +269,7 @@ test("TorUpload forms and page fetches never trigger a second download, even wit
     url: initial.finalUrl, initiator: page, method: "POST", requestId: "cross-site", requestBody: { formData: { step: ["two"] } },
   });
   assert.equal(bg.get("typeof formBodies"), "undefined");
-  assert.doesNotMatch(bg.get("JSON.stringify([...formRoutes])"), /temporary=1|step|browser-only/);
+  assert.doesNotMatch(bg.get("JSON.stringify([...browserRoutes])"), /temporary=1|step|browser-only/);
   const response = {
     type: "xmlhttprequest", method: "GET", statusCode: 200, tabId: 12, requestId: "attachment",
     url: initial.finalUrl, documentUrl: page,

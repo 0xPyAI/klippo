@@ -1,6 +1,10 @@
 // Browser-owned downloads. This script is loaded before background.js and uses
 // its API bindings only after registerTransfers() is called.
-const formRoutes = new Map();
+const browserRoutes = new Map();
+const routeLookups = new Map();
+let browserSites;
+let sitesReady;
+let captureGeneration = 0;
 const adopting = new Map();
 const recoveries = new Map();
 const recentCaptures = [];
@@ -16,40 +20,65 @@ function webAddress(address) {
   try { return new URL(address); } catch { return null; }
 }
 
-// A form may redirect several times before the download starts. Remember
-// only the route briefly, never form fields, query strings or fragments.
-function route(address) {
+// Remember only a navigation's origin and path for two minutes. Do not
+// persist form data, signed query strings or the browsing history.
+function route(address, incognito) {
   const u = webAddress(address);
-  return u ? u.origin + u.pathname : "";
+  return u ? (incognito ? "private:" : "") + u.origin + u.pathname : "";
 }
 
-function rememberForm(address) {
-  const key = route(address);
-  if (!key) return;
+function rememberRoute(address, incognito, mode) {
+  const key = route(address, incognito);
+  if (!key || !mode) return;
   const now = Date.now();
-  for (const [path, time] of formRoutes) {
-    if (now - time >= 120000) formRoutes.delete(path);
+  for (const [path, entry] of browserRoutes) {
+    if (now - entry.time >= 120000) browserRoutes.delete(path);
     else break;
   }
-  formRoutes.delete(key);
-  formRoutes.set(key, now);
-  if (formRoutes.size > 64) formRoutes.delete(formRoutes.keys().next().value);
+  browserRoutes.delete(key);
+  browserRoutes.set(key, { time: now, mode });
+  if (browserRoutes.size > 64) browserRoutes.delete(browserRoutes.keys().next().value);
 }
 
-function formMatch(address) {
-  const key = route(address);
-  const time = formRoutes.get(key);
-  if (time && Date.now() - time < 120000) return true;
-  formRoutes.delete(key);
-  return false;
+function routeMode(address, incognito) {
+  if (!browserRoutes.size) return "";
+  const key = route(address, incognito);
+  const entry = browserRoutes.get(key);
+  if (entry && Date.now() - entry.time < 120000) return entry.mode;
+  browserRoutes.delete(key);
+  return "";
 }
 
+// Match whole parameter names, never their values or a substring of a path.
 function temporaryLink(address) {
   const u = webAddress(address);
   if (!u) return false;
-  return [...u.searchParams.keys()].some(key =>
-    /^(?:x-amz-signature|x-goog-signature|signature|sig|expires|expiry|exp|download[_-]?token|one[_-]?time[_-]?token)$/i.test(key)
+  for (const key of u.searchParams.keys()) {
+    if (/^(?:x-(?:amz|goog)-(?:signature|credential|security-token|expires)|signature|sig|expires?|expiry|exp|policy|key-pair-id|hdnea|hdnts|auth[_-]?key|(?:(?:access|download|one[_-]?time)[_-]?)?token)$/i.test(key)) return true;
+  }
+  return false;
+}
+
+function attachmentDisposition(value) {
+  return /^\s*attachment\s*(?:;|$)/i.test(value);
+}
+
+// Called only for explicit attachments. A normal-looking URL can still
+// depend on the current session. Inline video and page traffic stay separate.
+function attachmentMode(details) {
+  const { url, incognito } = details;
+  if (flaticonRequest(url)) return "flaticon";
+  if (torUploadRequest(details)) return "site";
+  if (details.method === "POST") return "form";
+  if (temporaryLink(url)) return "link";
+  const prior = routeMode(url, incognito);
+  if (prior) return prior;
+  if (wantsBrowser(details.documentUrl, details.initiator, details.originUrl, url)) return "chosen";
+  const sensitive = details.responseHeaders.some(h =>
+    (/^cache-control$/i.test(h.name) && /(?:^|,)\s*(?:private|no-store)\s*(?:=|,|$)/i.test(h.value)) ||
+    (/^vary$/i.test(h.name) && /(?:^|,)\s*(?:cookie|authorization)\s*(?:,|$)/i.test(h.value))
   );
+  return sensitive ? "session" : "";
 }
 
 // Flaticon generates the download from the icon page. A second request to
@@ -80,16 +109,57 @@ function transferMode(item) {
   if (flaticonRequest(item.url) || flaticonRequest(item.finalUrl)) return "flaticon";
   if (torUploadSource(item)) return "site";
   if (/^(blob|data):/i.test(item.finalUrl || item.url)) return "local";
-  if (formMatch(item.url) || formMatch(item.finalUrl)) return "form";
-  if (temporaryLink(item.url) || temporaryLink(item.finalUrl)) return "link";
-  return "";
+  return routeMode(item.url, item.incognito) || routeMode(item.finalUrl, item.incognito) ||
+    (temporaryLink(item.url) || temporaryLink(item.finalUrl) ? "link" : "");
 }
 
-// The switch is opt-in per host. No navigation history or complete URL is kept.
-async function wantsBrowser(...addresses) {
-  const { browserSites } = await api.storage.local.get("browserSites").catch(() => ({}));
-  if (!Array.isArray(browserSites) || !browserSites.length) return false;
-  return addresses.some(address => browserSites.includes(webAddress(address)?.hostname));
+function updateBrowserSites(sites) {
+  browserSites = new Set(Array.isArray(sites) ? sites : []);
+  for (const [key, entry] of browserRoutes) {
+    if (entry.mode === "chosen") browserRoutes.delete(key);
+  }
+}
+
+function wantsBrowser(...addresses) {
+  return !!browserSites?.size && addresses.some(address => browserSites.has(webAddress(address)?.hostname));
+}
+
+// Some webRequest events identify the tab but omit its privacy flag.
+// Share the lookup across a redirect chain so the callbacks stay in order.
+// Forget it immediately afterwards. No tab IDs go into session storage.
+function resolveRouteContext(details, ready) {
+  if (!browserSites) {
+    sitesReady.then(() => ready(details));
+    return false;
+  }
+  if (typeof details.incognito === "boolean" || !(details.tabId >= 0)) return true;
+  const tabId = details.tabId;
+  let lookup = routeLookups.get(tabId);
+  if (!lookup) {
+    lookup = api.tabs.get(tabId).then(tab => !!tab.incognito).catch(() => null);
+    routeLookups.set(tabId, lookup);
+    lookup.then(() => routeLookups.delete(tabId));
+  }
+  lookup.then(incognito => {
+    if (incognito !== null) ready({ ...details, incognito });
+  });
+  return false;
+}
+
+// A redirect can lose both the original URL and its referrer. Handle the
+// first events on worker startup in order, after the host list is available.
+function followNavigation(details) {
+  if (details.method !== "POST" && !details.redirectUrl && browserSites?.size === 0) return;
+  if (!resolveRouteContext(details, followNavigation)) return;
+  const { url, incognito, redirectUrl } = details;
+  let mode = details.method === "POST" ? "form" : routeMode(url, incognito);
+  if (!mode && redirectUrl) {
+    if (flaticonRequest(url)) mode = "flaticon";
+    else if (torUploadRequest(details)) mode = "site";
+    else if (temporaryLink(url)) mode = "link";
+  }
+  if (!mode && wantsBrowser(details.documentUrl, details.originUrl, details.initiator, url)) mode = "chosen";
+  if (mode) rememberRoute(redirectUrl || url, incognito, mode);
 }
 
 function importSource(item, intent) {
@@ -131,10 +201,12 @@ const reasons = {
   site: "This site needs the original browser download. Klippo will import the file when it finishes.",
   form: "The browser is completing a form download. Klippo will import the saved file.",
   link: "The browser is saving a temporary link. Klippo will import the saved file.",
+  session: "This attachment depends on the browser session. Klippo will import the saved file.",
   chosen: "Your setting for this site lets the browser finish before Klippo imports the file.",
   imported: "Klippo confirmed the saved file was imported.",
   unconfirmed: "The desktop app did not confirm the import. Check Klippo before trying again.",
   handed: "Sent a direct download to Klippo.",
+  uncanceled: "Klippo accepted the link but could not confirm browser cancellation. Check both downloads.",
   kept: "The browser finished during handoff. Its copy is still available in Downloads.",
   offline: "Klippo could not be reached. The browser kept the download.",
   failed: "Klippo could not import the file. Check the destination folder and available disk space.",
@@ -157,9 +229,9 @@ async function diagnostics() {
   for (const [id, e] of [...recoveries].reverse()) {
     const [item] = await api.downloads.search({ id }).catch(() => []);
     if (!matchesDownload(e.intent, item) || item.incognito) continue;
-    if (e.kind === "import" && (item.state !== "complete" || item.exists === false)) continue;
-    if (e.kind === "resume" && (item.state !== "interrupted" || !item.canResume)) continue;
-    actions.push({ id, kind: e.kind, filename: baseName(item.filename) || "Browser download", time: e.time });
+    const kind = recoveryAction(item);
+    if (!kind || recoveries.get(id) !== e) continue;
+    actions.push({ id, kind, filename: baseName(item.filename) || "Browser download", time: e.time });
   }
   return {
     recent: recentCaptures.map(e => ({ time: e.time, text: reasons[e.code] })),
@@ -175,34 +247,46 @@ function rememberFailure(id, intent, kind) {
   saveTransfers();
 }
 
+// Events are hints. The browser can have resumed or finished the download
+// between an interruption, a failed lookup and opening the popup.
+function recoveryAction(item) {
+  if (item.state === "complete" && item.exists !== false && item.filename) return "import";
+  if (item.state === "interrupted" && item.canResume) return "resume";
+  return "";
+}
+
 async function recoverDownload(id) {
   await restored;
   const entry = recoveries.get(id);
   if (!entry || !(await isEnabled())) return { ok: false, error: "Enable capture and check the browser download." };
   if (entry !== recoveries.get(id)) return { ok: false, error: "Already handled." };
   const intent = entry.intent;
-  const [item] = await api.downloads.search({ id });
+  let item;
+  try { [item] = await api.downloads.search({ id }); }
+  catch { return { ok: false, error: "Browser download lookup failed. Try again." }; }
   if (entry !== recoveries.get(id)) return { ok: false, error: "Already handled." };
   recoveries.delete(id);
   if (!matchesDownload(intent, item) || item.incognito) {
     logCapture("missing", false);
     return { ok: false, error: reasons.missing };
   }
-  if (entry.kind === "import" && item.state === "complete" && item.exists !== false) {
+  if (recoveryAction(item) === "import") {
     adopting.set(id, intent);
     return finishAdoption(id, "complete");
   }
-  if (entry.kind === "resume" && item.state === "interrupted" && item.canResume) {
+  if (recoveryAction(item) === "resume" || item.state === "in_progress") {
     adopting.set(id, intent);
     await saveTransfers();
+    if (adopting.get(id) !== intent) return { ok: false, error: "Already handled." };
     try {
-      await api.downloads.resume(id);
-      if (adopting.has(id)) {
+      if (item.state === "interrupted") await api.downloads.resume(id);
+      if (adopting.get(id) === intent) {
         logCapture("resumed", false);
         scheduleProgress();
       }
       return { ok: true };
     } catch {
+      if (adopting.get(id) !== intent) return { ok: false, error: "Already handled." };
       adopting.delete(id);
       rememberFailure(id, intent, "resume");
       return { ok: false, error: reasons.interrupted };
@@ -224,12 +308,33 @@ async function followResume(id) {
   recoveries.delete(id);
   adopting.set(id, entry.intent);
   logCapture("resumed", false);
+  await saveTransfers();
   if (item.state === "complete") return finishAdoption(id, "complete");
   scheduleProgress();
 }
 
+// Firefox supplies Date objects. Chromium and session storage use strings.
+function downloadStart(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
+}
+
 function matchesDownload(intent, item) {
-  return !!item && (!intent.start || intent.start === item.startTime);
+  return !!item && !!intent.private === !!item.incognito &&
+    (!intent.start || downloadStart(intent.start) === downloadStart(item.startTime));
+}
+
+async function releaseTransfers() {
+  ++captureGeneration;
+  await restored;
+  adopting.clear();
+  recoveries.clear();
+  speedSamples.clear();
+  clearTimeout(progressTimer);
+  progressTimer = null;
+  sendProgress([]);
+  await saveTransfers();
 }
 
 // Browser download events do not fire for each byte. Poll only while there is
@@ -287,14 +392,12 @@ async function reportProgress() {
   if (progressRunning) return;
   progressRunning = true;
   try {
-    if (!(await isEnabled())) {
-      adopting.clear();
-      speedSamples.clear();
-      await saveTransfers();
-    }
+    if (!(await isEnabled())) return await releaseTransfers();
     const files = [];
     for (const [id, intent] of [...adopting]) {
-      const [item] = await api.downloads.search({ id });
+      let item;
+      try { [item] = await api.downloads.search({ id }); }
+      catch { continue; } // A single busy browser job must not stall the batch.
       if (adopting.get(id) !== intent) continue;
       if (!matchesDownload(intent, item)) {
         await finishAdoption(id, "erased");
@@ -315,9 +418,8 @@ async function reportProgress() {
   }
 }
 
-async function trackBrowserDownload(item, mode, force) {
-  await restored;
-  const intent = { mode, private: !!item.incognito, force, start: item.startTime || "" };
+async function trackBrowserDownload(item, mode, force, generation) {
+  const intent = { mode, private: !!item.incognito, force, start: downloadStart(item.startTime) };
   // Some browsers have no suggested name at this point. Apply the file
   // type filter to the final name instead of prematurely excluding it.
   if (hostConfig.build && item.filename) {
@@ -333,13 +435,16 @@ async function trackBrowserDownload(item, mode, force) {
       }
     } catch {} // Try the native host again at completion.
   }
+  if (generation !== captureGeneration) return;
+  recoveries.delete(item.id);
   adopting.set(item.id, intent);
   logCapture(mode, intent.private);
   await saveTransfers();
   scheduleProgress();
-  const [now] = await api.downloads.search({ id: item.id });
-  if (now?.state === "complete" || now?.state === "interrupted") await finishAdoption(item.id, now.state);
-  else if (now && !matchesDownload(intent, now)) await finishAdoption(item.id, "erased");
+  const [now] = await api.downloads.search({ id: item.id }).catch(() => []);
+  if (adopting.get(item.id) !== intent) return;
+  if (now && !matchesDownload(intent, now)) await finishAdoption(item.id, "erased");
+  else if (now?.state === "complete" || now?.state === "interrupted") await finishAdoption(item.id, now.state);
 }
 
 async function finishAdoption(id, state) {
@@ -351,42 +456,50 @@ async function finishAdoption(id, state) {
   const intent = adopting.get(id);
   if (!intent && state === "complete") return followResume(id);
   if (!intent) return { ok: false, error: reasons.missing };
-  adopting.delete(id); // Claim it before the first await. Completion events can race.
+  // Leave the intent visible during lookups so an overlapping completion
+  // or erase can still win. Claim it exactly once before sending the file.
+  const generation = captureGeneration;
+  let item, enabled = false, lookupFailed = false;
+  if (state !== "erased") {
+    try {
+      enabled = await isEnabled();
+      if (enabled) [item] = await api.downloads.search({ id });
+    } catch {
+      lookupFailed = true;
+    }
+  }
+  if (adopting.get(id) !== intent || generation !== captureGeneration) return { ok: false, error: "Already handled." };
+  if (matchesDownload(intent, item) && item.state === "in_progress") {
+    scheduleProgress();
+    return { ok: true };
+  }
+  adopting.delete(id);
   speedSamples.delete(id);
   if (!adopting.size) {
     clearTimeout(progressTimer);
     progressTimer = null;
     sendProgress([]);
   }
-  await saveTransfers();
   const fail = (code, action) => {
-    if (action) rememberFailure(id, intent, action);
+    if (action && generation === captureGeneration && !adopting.has(id)) rememberFailure(id, intent, action);
     logCapture(code, intent.private);
     return { ok: false, error: reasons[code] };
   };
-  if (state === "erased") return { ok: false };
-  if (!(await isEnabled())) return fail("off");
-  let item;
-  try {
-    [item] = await api.downloads.search({ id });
-  } catch {
-    // A temporary downloads API error must not lose a completed file.
-    return fail("missing", state === "complete" ? "import" : "resume");
+  const saved = saveTransfers();
+  if (state === "erased") {
+    await saved;
+    return { ok: false };
   }
+  if (lookupFailed) return fail("missing", state === "complete" ? "import" : "resume");
+  if (!enabled) return fail("off");
   if (!matchesDownload(intent, item)) return fail("missing");
-  intent.private ||= !!item.incognito;
-  // A browser resume or completion can overtake the interruption event.
-  if (item.state === "in_progress") {
-    adopting.set(id, intent);
-    await saveTransfers();
-    scheduleProgress();
-    return { ok: true };
-  }
   if (item.state === "interrupted") return fail("interrupted", item.canResume ? "resume" : null);
   if (item.state !== "complete" || !item.filename || item.exists === false) return fail("missing");
   const source = importSource(item, intent);
   if (!source) return fail("missing");
   if (isSavedPage(item)) return fail("page");
+  await saved;
+  if (generation !== captureGeneration) return fail("off");
   let resp;
   try {
     resp = await sendToHost({
@@ -404,21 +517,22 @@ async function finishAdoption(id, state) {
   logCapture("imported", intent.private);
   try {
     const [original] = await api.downloads.search({ id });
-    if (matchesDownload(intent, original)) await api.downloads.erase({ id });
+    if (matchesDownload(intent, original) && original.state === "complete" && original.filename === item.filename) {
+      await api.downloads.erase({ id });
+    }
   } catch {} // Never repeat a successful move.
   return { ok: true };
 }
 
 function registerTransfers() {
+  sitesReady = api.storage.local.get("browserSites").catch(() => ({})).then(({ browserSites: sites }) => {
+    if (!browserSites) updateBrowserSites(sites);
+  });
   const pages = { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] };
-  api.webRequest.onBeforeRequest.addListener(details => {
-    if (details.method === "POST") rememberForm(details.url);
-  }, pages, api.downloads.onDeterminingFilename ? [] : ["blocking"]);
-  api.webRequest.onBeforeRedirect.addListener(details => {
-    if (details.method === "POST" || formMatch(details.url) || torUploadRequest(details) || flaticonRequest(details.url) || temporaryLink(details.url)) {
-      rememberForm(details.redirectUrl);
-    }
-  }, pages);
+  api.webRequest.onBeforeRequest.addListener(followNavigation, pages, api.downloads.onDeterminingFilename ? [] : ["blocking"]);
+  api.webRequest.onBeforeRedirect.addListener(followNavigation, {
+    ...pages, types: [...pages.types, "other", "xmlhttprequest"],
+  });
   api.downloads.onChanged.addListener(({ id, state }) => {
     if (state?.current === "in_progress") return followResume(id).catch(() => {});
     if (state?.current === "complete" || state?.current === "interrupted") {

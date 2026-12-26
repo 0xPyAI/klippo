@@ -13,8 +13,11 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   duration, quality, estimated size, poster address and live status.
 - the cookies of the site that serves the file, the browser's user agent and
   its proxy setting, so that Klippo can fetch the file like the browser;
-- the method, origin and path of form navigations and their redirects.
-  The extension matches these routes in memory for up to two minutes.
+- the method, origin and path of form navigations, browser-managed
+  attachments and redirects. In the updated extension, up to 64 recent
+  routes can match for two minutes in memory. These matches exclude
+  query strings, fragments and form fields. The extension checks response
+  headers for private caching and cookie or authorization dependencies.
   Form downloads stay in the browser without sending form fields to Klippo.
 - the responses of the pages you visit, to find video and audio streams and
   file downloads to offer;
@@ -44,9 +47,10 @@ The extension looks up filenames in the browser when showing up to eight
 recovery actions. Private downloads skip this log and recovery list.
 After saving, the extension sends the path, filename, known size, file type
 and source information to the local app for import. For temporary links
-and form downloads it sends a site origin. For TorUpload it can include
-the original file page path. It omits temporary web download links,
-queries and fragments.
+and form or session-bound downloads it sends a site origin. For TorUpload
+it can include the original file page path. For Flaticon it can include
+a matching public icon page. These browser-managed imports omit signed
+download URLs, cookies, form fields, search queries and fragments.
 
 **Always finish in browser** stores the chosen hostnames in local extension
 settings. **Site preset** saves the hostname, quality, format and preferred

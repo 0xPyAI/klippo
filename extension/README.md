@@ -136,6 +136,12 @@ the download. The form fields stay in the browser.
 
 ### Browser transfers and recovery
 
+The current [Chromium](chromium/) and [Firefox](firefox/) source is build
+`2026122602`. It works with Klippo 1.9.4. That release still bundles
+build `2026122502`. To use the new behavior, load the updated source
+folder or replace the files in your unpacked copy, reload the extension
+and refresh the site.
+
 1. Open **Klippo Integration** on a site that needs the browser to save
    its files. Enable **Always finish in browser** for that hostname.
    Leave it off to use automatic detection. Start the download from the
@@ -155,6 +161,27 @@ the download. The form fields stay in the browser.
    and the destination folder first. The browser entry can remain after
    the file has moved. For a web page or expired link, return to the
    original site and start a fresh download.
+
+**What changes in build `2026122602`**
+
+- The extension recognizes more temporary query names, including
+  `token`, `expire`, `access_token`, `auth_key` and `X-Amz-Credential`.
+  It also lets the browser save explicit attachments with private
+  or no-store caching, or with responses that vary by cookie or
+  authorization. Inline video playback keeps its normal media detection.
+- **Always finish in browser** follows the chosen site through observed
+  clicks, right-click downloads and redirects, even if the final file
+  comes from a different host. It does not add that host to your settings.
+  Some sites hide the source entirely. If a direct request fails, enable
+  the setting on the page where you click Download and try again.
+- The popup checks the current browser job before offering recovery.
+  A completed job can show **Retry import** even after a missed event.
+  Turning **Capture downloads** off clears pending imports and recovery
+  actions. The browser keeps saving its files. Already submitted imports
+  can finish.
+- If the browser finishes a direct download during handoff, or Klippo
+  cannot confirm cancellation, the browser entry stays visible.
+  Check both Downloads and Klippo before starting another copy.
 
 ### One-click video presets
 
@@ -203,9 +230,10 @@ file finishes.
 - **Original 1.9.4 ZIPs** (build `2026122502`) — Enable **Always finish
   in browser** in the popup on Flaticon before trying again.
 - **Current [Chromium](chromium/) and [Firefox](firefox/) source** (build
-  `2026122601`) — Reload the updated extension and refresh the Flaticon
+  `2026122602`) — Reload the updated extension and refresh the Flaticon
   tab. Numbered icon downloads now finish in the browser automatically.
-  This works with Klippo 1.9.4 even when the popup says **Newer extension**.
+  Automatic Flaticon handling began in build `2026122601`. Klippo 1.9.4
+  may show **Newer extension** when using this copy.
 
 The extension sends Klippo the completed file for import. It keeps the
 matching public icon page without its search parameters when available.
@@ -345,6 +373,7 @@ other players seek and play the sound correctly).
 From the repository root, run the tests with Node 20 or later. They use a
 simulated browser API to check media detection, Instagram audio matching,
 size estimates, chapter markers, live streams, the popup, site preferences,
+redirects, session-bound attachments, failed cancellation, reused download IDs,
 progress reporting, confirmed imports, interrupted transfers and update warnings.
 
 ```powershell

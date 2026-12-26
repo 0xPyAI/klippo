@@ -145,6 +145,15 @@ pub fn normalize_time(s: &str) -> Option<String> {
     (h < 24 && m < 60).then(|| format!("{:02}:{:02}", h, m))
 }
 
+// Use the same eligibility check when starting work and when deciding
+// whether the queue is done. Waiting for a forbidden retry stalls the queue.
+fn retry_pending(item: &DownloadItem, retries: u32) -> bool {
+    item.status == DownloadStatus::Failed
+        && item.retries_done < retries
+        && item.replayable_request()
+        && !crate::gui::refresh::browser_file(item)
+}
+
 impl KlippoApp {
     pub fn queue_name(&self, id: u32) -> String {
         self.settings
@@ -279,7 +288,7 @@ impl KlippoApp {
             .iter()
             .filter(|d| d.queue == Some(queue) && d.status.can_start() && !self.queue_skip.contains(&d.id))
             .filter(|d| self.refresh.as_ref().is_none_or(|r| r.id != d.id))
-            .filter(|d| d.status != DownloadStatus::Failed || d.retries_done < retries)
+            .filter(|d| d.status != DownloadStatus::Failed || retry_pending(d, retries))
             .filter(|d| self.retry_not_before.get(&d.id).is_none_or(|t| now >= *t)))
     }
 
@@ -315,10 +324,7 @@ impl KlippoApp {
 
             // Done when nothing runs and nothing can still be (re)tried.
             let pending_retry = self.downloads.iter().any(|d| {
-                d.queue == Some(queue)
-                    && d.status == DownloadStatus::Failed
-                    && d.retries_done < cfg.retries
-                    && !self.queue_skip.contains(&d.id)
+                d.queue == Some(queue) && retry_pending(d, cfg.retries) && !self.queue_skip.contains(&d.id)
             });
             let recovering = self.refresh.as_ref().and_then(|r| self.item(r.id)).is_some_and(|d| d.queue == Some(queue))
                 || self.downloads.iter().any(|d| d.queue == Some(queue) && d.recovery.waiting());
@@ -335,7 +341,7 @@ impl KlippoApp {
     }
 
     fn on_queue_complete(&mut self, cfg: &QueueConfig) {
-        if self.downloads.iter().any(|d| d.queue == Some(cfg.id) && d.status == DownloadStatus::Failed && d.recovery.automatic()) {
+        if self.downloads.iter().any(|d| d.queue == Some(cfg.id) && d.status == DownloadStatus::Failed) {
             self.set_status(format!("{} needs attention. Check the interrupted downloads before continuing.", cfg.name));
             return;
         }
@@ -429,6 +435,25 @@ mod tests {
         }).collect();
         assert_eq!(ordered_ids(items.iter()), [9, 3, 4, 1, 5]);
         assert_eq!(ordered_ids(items.iter().filter(|i| i.id != 9)), [3, 4, 1, 5]);
+    }
+
+    #[test]
+    fn queue_retries_stop_for_browser_denials_forms_and_single_use_tickets() {
+        let mut item: DownloadItem = serde_json::from_value(serde_json::json!({
+            "id":1, "url":"https://example.org/file", "filename":"file", "save_path":"file", "category":"General",
+            "downloaded_bytes":0, "status":"Failed", "speed_bps":0., "date_added":"", "resumable":false,"connections":4,"segments":[]
+        })).unwrap();
+        item.error_message = Some("Server returned HTTP 503 Service Unavailable".into());
+        assert!(retry_pending(&item, 1));
+        assert!(!retry_pending(&item, 0));
+        item.error_message = Some("Server returned HTTP 403 Forbidden".into());
+        assert!(!retry_pending(&item, 5));
+        item.error_message = Some("Connection was interrupted".into());
+        item.post_data = Some("submit".into());
+        assert!(!retry_pending(&item, 5));
+        item.post_data = None;
+        item.url.push_str("?one_time_token=x");
+        assert!(!retry_pending(&item, 5));
     }
 
     #[test]

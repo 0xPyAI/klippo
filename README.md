@@ -455,6 +455,46 @@ the browser's Downloads page. **Retry import** uses the existing file.
 If you still use the 1.9.3 desktop app, check Klippo before trying again.
 That version can accept the file but cannot confirm the completed move.
 
+### Download fixes after 1.9.4
+
+The [current extension source](extension/README.md#browser-transfers-and-recovery)
+uses build `2026122602`. It works with the 1.9.4 desktop app. The ZIPs
+on the 1.9.4 release page and in that installer contain an earlier build.
+
+- The browser now finishes more temporary links and attachments that a
+  site marks private, non-storable or dependent on cookies or authorization.
+  The extension follows the selected site through observed redirects.
+  Ordinary direct files can still use Klippo's download engine.
+- If a direct handoff races a completed download or cancellation fails,
+  check **Capture activity** and the browser's Downloads page. Klippo may
+  already have accepted the link. Check both copies before starting again.
+- Switching **Capture downloads** off releases pending browser transfers
+  and clears retry actions. Turning it back on applies to new downloads.
+  A file already handed to the desktop app can still finish importing.
+
+**Desktop source changes** will require a newer desktop build. The Add URL
+dialog avoids preview requests for recognized temporary links, browser
+captures, forms and files already downloading. The size may stay unknown
+until the transfer starts. Explicit **Find videos** still checks the link.
+
+The engine uses a full response immediately when the server ignores a
+range request. It validates partial responses and changes in file size
+or version, and recognizes more HTML sign-in pages saved with image or
+archive names. Only an explicit zero total makes an HTTP 416 response
+an empty file. Otherwise Klippo tries a plain GET once. Ordinary retries
+remain limited even when a non-resumable connection keeps dropping.
+The queue skips automatic retries for form submissions, explicit one-time
+tickets and direct files that need browser recovery. If a file is still
+marked **Failed**, Klippo asks for attention and skips the queue's
+completion actions, including disconnecting or exiting.
+
+For **HTTP 401, 403 or 410**, return to the original site, sign in there
+if required, enable **Always finish in browser** and use its download button.
+A browser import creates a new entry. To recover saved parts of a direct
+file, use **Refresh download address** with a fresh link that supports
+resuming. A one-time ticket cannot be checked safely in advance. Klippo
+asks before starting over with it. The site must allow the download.
+
 ### Flaticon icons and HTTP 403
 
 Use **Download** on the original Flaticon icon page. A copied
@@ -599,11 +639,13 @@ older version, upgrade first to use this option.
   every second and on stop (`<file>.klippo.state`). Workers are awaited
   before the file closes, so the saved state always matches the bytes on disk.
 - **Automatic retries** with back-off for timeouts, cut connections, HTTP 5xx,
-  408 and 429, also for the first request of a download (a busy server that
-  answers 503 at the start). HTTP 4xx errors (404, 403, ...) fail at once with
-  a clear message.
-- Response checks: a part is only written when the server answers with the
-  requested byte range.
+  408 and 429, including a busy server at the first request. The updated
+  source skips automatic retries for form submissions and explicit
+  one-time tickets. Failed browser-only requests need user action.
+- The updated source validates response offsets, lengths and totals.
+  A server that supplies a smaller valid range can continue from the
+  next byte without using a retry. An interrupted, non-resumable file
+  keeps only the written prefix. Resumable files retain their parts.
 - Works with servers **without range support** (one stream, restarts after a
   cut) and with **unknown sizes** (chunked / close-delimited responses).
 - The file name comes from `Content-Disposition` (including RFC 5987
@@ -1004,6 +1046,9 @@ instead of doing them.
    without a sidecar, HLS renewal after a rejected request and explicit
    opt-in before fetching any live segments. Local fixtures check HTML
    error pages, misleading media types and intentional web page downloads.
+- The local server in `tests/http_handoff.rs` checks single-use links,
+  form submissions, 403 and 416 responses, capped and inconsistent byte
+  ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
   retry and resume, popup controls, presets and build warnings.
 - `tests/manager_bridge.rs`: the window's download supervisor without a

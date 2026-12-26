@@ -72,7 +72,7 @@ pub(in crate::gui) fn auto_page(item: &DownloadItem) -> Option<String> {
         || item.media.live
         || item.youtube.is_some()
         || !matches!(item.kind, DownloadKind::Http | DownloadKind::Hls)
-        || item.post_data.is_some()
+        || !item.replayable_request()
         || item.cookies.is_some()
         || item.username.is_some()
         || item.password.is_some()

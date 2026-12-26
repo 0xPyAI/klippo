@@ -105,9 +105,12 @@ pub fn render_progress_windows(app: &mut KlippoApp, ctx: &Context) {
                 if let Some(error) = item.error_message.as_deref().filter(|_| matches!(item.status, DownloadStatus::Failed | DownloadStatus::Blocked)) {
                     ui.colored_label(look.danger, error);
                     if refresh_first && !crate::gui::refresh::browser_error(error) {
-                        let help = crate::core::http::browser_download_help(&item.url)
-                            .unwrap_or("Get a fresh link from the source. Klippo checks it before reusing saved parts.");
-                        note(ui, help);
+                        let help = if crate::gui::refresh::browser_file(item) {
+                            "On the original page, enable Always finish in browser in the Klippo extension and click Download again. The import creates a new entry."
+                        } else {
+                            "Get a fresh link from the source. Klippo checks it before reusing saved parts."
+                        };
+                        note(ui, crate::core::http::browser_download_help(&item.url).unwrap_or(help));
                     } else if !refresh_first && item.status == DownloadStatus::Failed && item.downloaded_bytes > 0 && item.resumable_transfer() {
                         note(ui, "Resume to continue from the saved parts when the connection is available.");
                     }

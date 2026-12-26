@@ -213,6 +213,15 @@ pub(crate) fn browser_error(error: &str) -> bool {
     [http::WEBPAGE_HELP, http::TORUPLOAD_HELP, http::FLATICON_HELP].into_iter().any(|help| error.contains(help))
 }
 
+/// Browser sessions can fix an expired direct link. Manifests and
+/// YouTube have separate, format-aware recovery flows.
+pub(crate) fn browser_file(item: &DownloadItem) -> bool {
+    item.kind == DownloadKind::Http && item.error_message.as_deref().is_some_and(|error| {
+        let lower = error.to_ascii_lowercase();
+        browser_error(error) || ["http 401", "http 403", "http 410", "forbidden"].iter().any(|s| lower.contains(s))
+    })
+}
+
 pub fn looks_expired(error: &str) -> bool {
     if browser_error(error) {
         return true;
@@ -388,6 +397,13 @@ impl KlippoApp {
             return;
         }
         apply_address(&mut item, &address);
+        if !item.replayable_request() {
+            // Probing would spend this replacement. Do not reuse partial
+            // bytes from another address without file identity checks.
+            let reason = "Klippo cannot check this link without using it. It may work only once.".to_owned();
+            self.offer_refresh(address, RefreshVerdict::AskFirst(reason));
+            return;
+        }
         self.probe_seq += 1;
         let probe_id = self.probe_seq;
         let options = self.request_options_for_copy(&address.url, &item);
@@ -500,8 +516,6 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
         item.username = None;
         item.password = None;
         item.referer = None;
-        item.post_type = None;
-        item.post_data = None;
         item.browser_proxy = None;
         item.user_agent = None;
     }
@@ -515,10 +529,9 @@ pub(crate) fn apply_address(item: &mut DownloadItem, address: &NewAddress) {
     if address.user_agent.is_some() {
         item.user_agent = address.user_agent.clone();
     }
-    if address.captured || address.post_data.is_some() || address.filename.is_some() {
-        item.post_data = address.post_data.clone();
-        item.post_type = address.post_type.clone();
-    }
+    // A typed replacement is a GET even if it points to the same site.
+    item.post_data = address.post_data.clone();
+    item.post_type = address.post_type.clone();
     if address.browser_proxy.is_some() {
         item.browser_proxy = address.browser_proxy.clone();
     }
@@ -642,6 +655,26 @@ mod tests {
             "eta_seconds":null,"date_added":"","resumable":true,"connections":4,"segments":[]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn browser_recovery_guides_direct_denials_and_discards_stale_forms() {
+        let mut item = partial();
+        for code in [401, 403, 410] {
+            item.error_message = Some(format!("Server returned HTTP {code}"));
+            assert!(browser_file(&item));
+        }
+        item.kind = DownloadKind::Hls;
+        assert!(!browser_file(&item));
+        item.kind = DownloadKind::Http;
+        item.error_message = Some("Server returned HTTP 503".into());
+        assert!(!browser_file(&item));
+        item.post_data = Some("b2xk".into());
+        item.post_type = Some("application/x-www-form-urlencoded".into());
+        assert!(!item.replayable_request());
+        apply_address(&mut item, &NewAddress::typed("https://cdn.example.com/fresh.mp4"));
+        assert!(item.replayable_request());
+        assert!(item.post_type.is_none());
     }
 
     #[test]

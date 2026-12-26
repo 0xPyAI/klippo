@@ -262,6 +262,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 private: req.private,
                 user_agent: req.user_agent,
                 from_browser: true,
+                browser_size: req.file_size.filter(|&n| n > 0),
                 hls: req.media_type.as_deref() == Some("hls"),
                 youtube,
                 audio_url: req.audio_url.filter(|a| a.starts_with("http://") || a.starts_with("https://")),

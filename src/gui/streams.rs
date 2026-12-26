@@ -174,7 +174,7 @@ impl AddDialog {
         }
         match &self.probe {
             ProbeState::Done(info) => info.total_size.or(self.media.estimate),
-            _ => self.media.estimate,
+            _ => self.media.estimate.or_else(|| self.browser_size.filter(|_| self.kind == DownloadKind::Http && self.from_browser)),
         }
     }
 
