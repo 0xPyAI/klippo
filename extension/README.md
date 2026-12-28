@@ -134,10 +134,31 @@ the download. The form fields stay in the browser.
   goes to Klippo like any other download.
 - When Klippo cannot be reached, the browser keeps the download.
 
+### Chart Academy and HLS video players
+
+Extension build `2026122801` adds support for players that put their video
+inside the open shadow root of an `<hls-video>` element. The bar follows
+the current lesson's playlist, even when the inner video uses a temporary
+`blob:` address. If the lesson changes while the menu is open, reopen the
+bar to choose a quality for the new lesson.
+
+1. In Brave, open `brave://extensions/` and reload **Klippo Integration**
+   after updating its files. Refresh the lesson tab.
+2. Sign in to the site if needed, play the lesson and hover over the video.
+   Choose **Download this video** near the top-right of the player.
+3. If the bar is missing, turn on **Show media** in the toolbar popup
+   to check all streams detected in that tab. In Klippo, check that
+   **Web players** allows M3U8 and that the site is not excluded.
+
+The site must make the playlist accessible. Refresh the lesson to renew
+an expired address. The extension skips sign-in pages and JSON errors
+returned in place of a playlist. It cannot attach a bar inside a closed
+shadow root or download DRM-protected video.
+
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122602`. It works with Klippo 1.9.4. That release still bundles
+`2026122801`. It works with Klippo 1.9.4. That release still bundles
 build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
@@ -230,7 +251,7 @@ file finishes.
 - **Original 1.9.4 ZIPs** (build `2026122502`) — Enable **Always finish
   in browser** in the popup on Flaticon before trying again.
 - **Current [Chromium](chromium/) and [Firefox](firefox/) source** (build
-  `2026122602`) — Reload the updated extension and refresh the Flaticon
+  `2026122801`) — Reload the updated extension and refresh the Flaticon
   tab. Numbered icon downloads now finish in the browser automatically.
   Automatic Flaticon handling began in build `2026122601`. Klippo 1.9.4
   may show **Newer extension** when using this copy.
@@ -371,7 +392,8 @@ other players seek and play the sound correctly).
 ## Tests
 
 From the repository root, run the tests with Node 20 or later. They use a
-simulated browser API to check media detection, Instagram audio matching,
+simulated browser API to check media detection, HLS players in open shadow
+roots, lesson changes, quality selection, Instagram audio matching,
 size estimates, chapter markers, live streams, the popup, site preferences,
 redirects, session-bound attachments, failed cancellation, reused download IDs,
 progress reporting, confirmed imports, interrupted transfers and update warnings.

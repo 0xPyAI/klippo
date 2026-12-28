@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_head.js", "transfe
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122602;
+const EXTENSION_BUILD = 2026122801;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -534,6 +534,8 @@ function classify(details) {
   const h = headerMap(details.responseHeaders);
   if (attachmentDisposition(h["content-disposition"]) && attachmentMode(details)) return null;
   const mime = (h["content-type"] || "").split(";")[0].trim().toLowerCase();
+  // Even .m3u8 and .mpd addresses can return a sign-in page or an API error.
+  if (["text/html", "application/xhtml+xml", "application/json"].includes(mime) || mime.endsWith("+json")) return null;
   const ext = extOf(details.url);
   const base = {
     key: mediaKey(details.url),
@@ -544,15 +546,13 @@ function classify(details) {
   };
   // Some players (TeraBox and other file hosts) fetch the HLS playlist from an
   // API address with a generic type, e.g. ".../share/streaming?...&type=M3U8_AUTO_720".
-  // Treat an address that says "m3u8" as HLS too, unless the answer is clearly
-  // not a playlist (a JSON or HTML API reply).
-  const urlHls = /m3u8/i.test(details.url) && !/^(application\/json|text\/html|application\/xml)$/.test(mime);
-  if (HLS_MIMES.has(mime) || ext === "m3u8" || urlHls) {
+  const urlHls = /m3u8/i.test(details.url) && mime !== "application/xml" && mime !== "text/xml";
+  if (HLS_MIMES.has(mime) || urlHls) {
     return { ...base, kind: "hls", mime: "application/vnd.apple.mpegurl", size: null };
   }
   // DASH too: an API address may answer with a generic type and no ".mpd".
-  const urlDash = (/\.mpd(?:[?&#]|$)/i.test(details.url) || /[?&](?:type|format|mime)=[^&]*(?:dash|mpd)/i.test(details.url)) && !/^(application\/json|text\/html)$/.test(mime);
-  if (mime === "application/dash+xml" || mime === "video/vnd.mpeg.dash.mpd" || ext === "mpd" || urlDash) {
+  const urlDash = /\.mpd(?:[?&#]|$)/i.test(details.url) || /[?&](?:type|format|mime)=[^&]*(?:dash|mpd)/i.test(details.url);
+  if (mime === "application/dash+xml" || mime === "video/vnd.mpeg.dash.mpd" || urlDash) {
     return { ...base, kind: "dash", mime: "application/dash+xml", size: null };
   }
   if (SEGMENT_MIMES.has(mime) || SEGMENT_EXTS.has(ext)) return null;
@@ -1278,6 +1278,7 @@ function describe(item, tabId) {
     key: item.key,
     kind: item.kind,
     url: item.url,
+    ...(item.kind === "hls" && item.parent && { masterUrl: item.parent }),
     text: parts.join(" · "),
     type: panelType(item),
     size: bytes,

@@ -20,7 +20,12 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   headers for private caching and cookie or authorization dependencies.
   Form downloads stay in the browser without sending form fields to Klippo.
 - the responses of the pages you visit, to find video and audio streams and
-  file downloads to offer;
+  file downloads to offer.
+- the playlist address declared by an `<hls-video>` player and its open
+  shadow root. For a missed playlist the extension checks the page's
+  resource timing entries for that exact address before reporting it
+  to the extension's background script. It does not send timing data
+  to the desktop app.
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >

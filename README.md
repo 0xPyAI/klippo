@@ -458,9 +458,13 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122602`. It works with the 1.9.4 desktop app. The ZIPs
+uses build `2026122801`. It works with the 1.9.4 desktop app. The ZIPs
 on the 1.9.4 release page and in that installer contain an earlier build.
 
+- The **Download this video** bar now finds [Chart Academy lessons](extension/README.md#chart-academy-and-hls-video-players)
+  and other players that wrap a video in `<hls-video>`. Reload the updated
+  extension, refresh the lesson and move the pointer over the player.
+  The bar lists the current lesson's HLS streams.
 - The browser now finishes more temporary links and attachments that a
   site marks private, non-storable or dependent on cookies or authorization.
   The extension follows the selected site through observed redirects.

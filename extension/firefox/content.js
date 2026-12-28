@@ -10,6 +10,7 @@
   const LINGER_MS = 1500; // after the pointer leaves the video
 
   let items = [];
+  let receivedUpdate = false;
   let magnetCapture = false; // Klippo takes clicked magnet links
   let target = null; // the <video> the button belongs to
   let shownUntil = 0;
@@ -18,9 +19,11 @@
   let menuOpen = false;
   let statusUntil = 0;
   let frame = 0;
-  const dismissed = new WeakSet();
+  const dismissed = new WeakMap(); // video -> playlist, which can change between lessons
   const reported = new WeakMap();
   const videos = document.getElementsByTagName("video");
+  const hlsPlayers = document.getElementsByTagName("hls-video");
+  const watchedRoots = new WeakSet();
 
   function alive() {
     try {
@@ -205,6 +208,52 @@
     return src && /^https?:/i.test(src) ? src : "";
   }
 
+  // <hls-video> keeps the native video in an open shadow root. Listen
+  // there too since play and metadata events need not cross that boundary.
+  function hlsVideo(player) {
+    const root = player.shadowRoot;
+    if (!root) return null;
+    if (!watchedRoots.has(root)) {
+      watchMedia(root);
+      watchedRoots.add(root);
+    }
+    return root.querySelector("video");
+  }
+
+  // Both collections are live, including players added after document_start.
+  // Avoid a document-wide scan or mutation observer on ordinary pages.
+  function playerVideos() {
+    if (!hlsPlayers.length) return videos;
+    const all = [...videos];
+    for (const player of hlsPlayers) {
+      const video = hlsVideo(player);
+      if (video) all.push(video);
+    }
+    return all;
+  }
+
+  // The internal video usually plays a blob. Associate the player with its
+  // declared playlist and only the renditions belonging to that playlist.
+  function hlsPlaylist(video) {
+    const player = video?.getRootNode().host;
+    if (player?.localName !== "hls-video") return null;
+    const src = player.getAttribute("src") || video.querySelector("source[src]")?.src;
+    if (!src) return "";
+    if (reported.get(video) === src) return src; // already normalized on a previous frame
+    try {
+      const url = new URL(src, video.baseURI);
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password) return "";
+      url.hash = "";
+      return url.href;
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function matchesPlaylist(item, playlist) {
+    return item.kind === "hls" && (item.url === playlist || item.masterUrl === playlist);
+  }
+
   function bigEnough(rect) {
     return rect.width >= MIN_WIDTH && rect.height >= MIN_HEIGHT && rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
   }
@@ -212,7 +261,7 @@
   function videoAt(x, y) {
     let best = null;
     let bestArea = 0;
-    for (const v of videos) {
+    for (const v of playerVideos()) {
       const r = v.getBoundingClientRect();
       if (!bigEnough(r) || x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
       if (r.width * r.height > bestArea) {
@@ -227,7 +276,7 @@
   function largestVideo(test) {
     let best = null;
     let bestArea = 0;
-    for (const v of videos) {
+    for (const v of playerVideos()) {
       if (!test(v)) continue;
       const r = v.getBoundingClientRect();
       if (bigEnough(r) && r.width * r.height > bestArea) {
@@ -305,6 +354,11 @@
   }
 
   function choices() {
+    const playlist = hlsPlaylist(target);
+    if (playlist !== null) {
+      if (!playlist) return [];
+      return items.filter(i => matchesPlaylist(i, playlist) && allowed(i) && (!target.mediaKeys || i.disabled));
+    }
     const found = items.filter(allowed);
     if (found.length) {
       // A page with many videos (an X timeline): offer the streams of this one.
@@ -320,7 +374,8 @@
 
   function wanted(now) {
     if (panelCfg && siteMatches(panelCfg.exceptions)) return false;
-    if (!target || !target.isConnected || dismissed.has(target) || !choices().length) return false;
+    if (!target || !target.isConnected || !choices().length) return false;
+    if (dismissed.has(target) && dismissed.get(target) === hlsPlaylist(target)) return false;
     if (!bigEnough(target.getBoundingClientRect())) return false;
     const usingKeyboard = root.activeElement?.matches(":focus-visible");
     return overPanel || menuOpen || usingKeyboard || now < shownUntil || now < statusUntil || now - lastHover < LINGER_MS;
@@ -373,6 +428,7 @@
   function hide() {
     host.style.setProperty("display", "none", "important");
     closeMenu();
+    if (target && !target.isConnected) target = null;
   }
 
   function setTarget(video) {
@@ -460,6 +516,12 @@
   let lastSend = { key: "", time: 0 };
 
   async function download(item) {
+    // The player can switch lessons between opening the menu and clicking a row.
+    if (item.kind === "hls" && (!target?.isConnected || !choices().some(i => i.key === item.key && !i.disabled))) {
+      render();
+      schedule();
+      return;
+    }
     if (lastSend.key === item.key && Date.now() - lastSend.time < 4000) return;
     lastSend = { key: item.key, time: Date.now() };
     showStatus("Sending to Klippo…", "", 15000);
@@ -482,15 +544,36 @@
     else openMenu();
   });
   close.addEventListener("click", () => {
-    if (target) dismissed.add(target);
+    if (target) dismissed.set(target, hlsPlaylist(target));
     hide();
   });
 
   // ---- page events ----
 
+  function observedPlaylist(src) {
+    if (typeOfUrl(src) !== "m3u8") return false;
+    const entry = performance.getEntriesByName(src, "resource").at(-1);
+    if (!entry || !["fetch", "xmlhttprequest", "video"].includes(entry.initiatorType)) return false;
+    // Cross-origin timing entries may omit the status. Reject known errors
+    // and login pages even if an older request to the same URL succeeded.
+    if (entry.responseStatus >= 300) return false;
+    const mime = (entry.contentType || "").split(";")[0].trim().toLowerCase();
+    return !["text/html", "text/xml", "application/xml", "application/xhtml+xml", "application/json"].includes(mime) && !mime.endsWith("+json");
+  }
+
   function report(video) {
-    const src = httpSrc(video);
+    const playlist = hlsPlaylist(video);
+    const src = playlist ?? httpSrc(video);
     if (!src || reported.get(video) === src) return;
+    if (playlist) {
+      if (items.some(i => matchesPlaylist(i, playlist))) {
+        reported.set(video, src);
+        return;
+      }
+      // A restored tab may have loaded its playlist before Klippo started.
+      // Never probe arbitrary component attributes or offer a blob as a file.
+      if (video.mediaKeys || !observedPlaylist(src)) return;
+    }
     reported.set(video, src);
     send({
       type: "element-media",
@@ -505,7 +588,7 @@
   document.addEventListener(
     "pointermove",
     (e) => {
-      if (!videos.length && !target) return;
+      if (!videos.length && !hlsPlayers.length && !target) return;
       pointer = { x: e.clientX, y: e.clientY };
       schedule();
     },
@@ -514,33 +597,28 @@
   // The script starts at document_start: <html> is there, the body is not.
   if (document.documentElement) document.documentElement.addEventListener("mouseleave", () => (pointer = null));
 
-  for (const type of ["play", "loadedmetadata"]) {
-    document.addEventListener(
-      type,
-      (e) => {
-        const media = e.target;
-        if (!(media instanceof HTMLMediaElement)) return;
-        if (media.tagName === "AUDIO") {
-          report(media);
-          return;
-        }
-        if (type === "loadedmetadata") reported.delete(media); // new source or new size
-        report(media);
-        if (type === "play" && bigEnough(media.getBoundingClientRect())) {
-          if (!menuOpen) setTarget(media);
-          shownUntil = Date.now() + SHOW_MS;
-          schedule();
-        } else if (type === "loadedmetadata" && items.length && !(target && target.isConnected) && bigEnough(media.getBoundingClientRect())) {
-          // The streams are known and the video is ready: show the button now,
-          // not only after a click on play.
-          if (!menuOpen) setTarget(media);
-          shownUntil = Date.now() + SHOW_MS;
-          schedule();
-        }
-      },
-      true
-    );
+  function onMedia(e) {
+    // Some components also forward the native events from the host.
+    const media = e.target?.localName === "hls-video" ? hlsVideo(e.target) : e.target;
+    if (!(media instanceof HTMLMediaElement)) return;
+    if (media.tagName === "AUDIO") {
+      report(media);
+      return;
+    }
+    if (e.type === "loadedmetadata" && hlsPlaylist(media) === null) reported.delete(media);
+    report(media);
+    // Show on play, or as soon as a paused player with known streams is ready.
+    if (e.type !== "play" && (!items.length || (target?.isConnected && target !== media))) return;
+    if (!bigEnough(media.getBoundingClientRect())) return;
+    if (!menuOpen) setTarget(media);
+    shownUntil = Date.now() + SHOW_MS;
+    schedule();
   }
+
+  function watchMedia(root) {
+    for (const type of ["play", "loadedmetadata"]) root.addEventListener(type, onMedia, true);
+  }
+  watchMedia(document);
   document.addEventListener("fullscreenchange", schedule);
   document.addEventListener(
     "keydown",
@@ -706,7 +784,10 @@
   });
 
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg && msg.type === "klippo-media" && Array.isArray(msg.items)) setItems(msg.items);
+    if (msg && msg.type === "klippo-media" && Array.isArray(msg.items)) {
+      receivedUpdate = true;
+      setItems(msg.items);
+    }
     if (msg && msg.type === "klippo-collect-links" && window === window.top) {
       // "Download all links": the selected links, or every link of the page.
       const sel = window.getSelection && window.getSelection();
@@ -761,6 +842,10 @@
   for (const media of document.querySelectorAll("video, audio")) {
     if (media.readyState >= 1) report(media);
   }
+  for (const player of hlsPlayers) {
+    const video = hlsVideo(player);
+    if (video?.readyState >= 1) report(video);
+  }
 
   // klippo:youtube-start (left out of the Chrome Web Store package)
   // ---- YouTube: youtube_main.js reads the player's stream list in the page ----
@@ -812,6 +897,7 @@
   }
   // klippo:youtube-end
   send({ type: "get-media" }).then((resp) => {
-    if (resp && Array.isArray(resp.items)) setItems(resp.items);
+    // A stream update can arrive while this initial snapshot is in flight.
+    if (!receivedUpdate && resp && Array.isArray(resp.items)) setItems(resp.items);
   });
 })();
