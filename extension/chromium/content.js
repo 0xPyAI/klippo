@@ -22,8 +22,6 @@
   const dismissed = new WeakMap(); // video -> playlist, which can change between lessons
   const reported = new WeakMap();
   const videos = document.getElementsByTagName("video");
-  const hlsPlayers = document.getElementsByTagName("hls-video");
-  const watchedRoots = new WeakSet();
 
   function alive() {
     try {
@@ -203,55 +201,200 @@
 
   // ---- what to show ----
 
-  function httpSrc(video) {
-    const src = video && (video.currentSrc || video.src);
-    return src && /^https?:/i.test(src) ? src : "";
-  }
+  // Web components can place the video several open roots deep. Discover them
+  // on page restoration, a new stream or pointer entry, never in the frame loop.
+  const watchedRoots = new WeakSet();
+  const shadowVideos = new Set();
+  const remembered = new WeakSet();
+  const sources = new WeakMap();
+  const encrypted = new WeakMap();
+  let frameId = window === window.top ? 0 : null;
 
-  // <hls-video> keeps the native video in an open shadow root. Listen
-  // there too since play and metadata events need not cross that boundary.
-  function hlsVideo(player) {
-    const root = player.shadowRoot;
-    if (!root) return null;
-    if (!watchedRoots.has(root)) {
-      watchMedia(root);
-      watchedRoots.add(root);
+  function discover(scope = document) {
+    const found = [];
+    const roots = new Set([scope]);
+    function visit(el) {
+      if (el.shadowRoot && el !== host && el !== linksHost) roots.add(el.shadowRoot);
+      if (!(el instanceof HTMLMediaElement)) return;
+      found.push(el);
+      if (el.tagName === "VIDEO" && el.getRootNode().host && !remembered.has(el)) {
+        shadowVideos.add(new WeakRef(el));
+        remembered.add(el);
+      }
     }
-    return root.querySelector("video");
+    for (const tree of roots) {
+      if (tree.host?.shadowRoot === tree && !watchedRoots.has(tree)) {
+        watchMedia(tree);
+        watchInsertions(tree);
+        watchedRoots.add(tree);
+      }
+      visit(tree);
+      for (const el of tree.querySelectorAll("*")) visit(el);
+    }
+    return found;
   }
 
-  // Both collections are live, including players added after document_start.
-  // Avoid a document-wide scan or mutation observer on ordinary pages.
+  // Observe insertions only, never attributes, text or playback progress.
+  // Each root owns its observer so removing the component releases it too.
+  function watchInsertions(tree) {
+    new MutationObserver(records => {
+      const added = new Set();
+      for (const record of records) {
+        for (const el of record.addedNodes) {
+          if (!el.isConnected || el === host || el === linksHost) continue;
+          if (el.shadowRoot || el.childElementCount || el instanceof HTMLMediaElement) added.add(el);
+        }
+      }
+      for (const el of added) {
+        if (added.has(el.parentElement)) continue;
+        for (const media of discover(el)) {
+          if (media.readyState >= 1) onMedia({ type: "mounted", target: media });
+        }
+      }
+    }).observe(tree, { childList: true, subtree: true });
+  }
+
   function playerVideos() {
-    if (!hlsPlayers.length) return videos;
+    if (!shadowVideos.size) return videos;
     const all = [...videos];
-    for (const player of hlsPlayers) {
-      const video = hlsVideo(player);
-      if (video) all.push(video);
+    for (const ref of shadowVideos) {
+      const v = ref.deref();
+      if (v?.isConnected && v.getRootNode().host) all.push(v);
+      else {
+        shadowVideos.delete(ref);
+        if (v) remembered.delete(v);
+      }
     }
     return all;
   }
 
-  // The internal video usually plays a blob. Associate the player with its
-  // declared playlist and only the renditions belonging to that playlist.
-  function hlsPlaylist(video) {
-    const player = video?.getRootNode().host;
-    if (player?.localName !== "hls-video") return null;
-    const src = player.getAttribute("src") || video.querySelector("source[src]")?.src;
-    if (!src) return "";
-    if (reported.get(video) === src) return src; // already normalized on a previous frame
-    try {
-      const url = new URL(src, video.baseURI);
-      if (!/^https?:$/.test(url.protocol) || url.username || url.password) return "";
-      url.hash = "";
-      return url.href;
-    } catch (e) {
-      return "";
-    }
+  function pageAddress() {
+    // Never send a data: document or an opaque blob: ID as the page referrer.
+    return /^https?:/i.test(location.href) ? location.href :
+      mediaAddress(document.referrer) || mediaAddress(location.origin);
   }
 
-  function matchesPlaylist(item, playlist) {
-    return item.kind === "hls" && (item.url === playlist || item.masterUrl === playlist);
+  function inFrame(item) {
+    return !item.frames || (frameId !== null && item.frames.includes(frameId));
+  }
+
+  function blocked(video) {
+    return video.mediaKeys || video.srcObject || (encrypted.has(video) && encrypted.get(video) === video.currentSrc);
+  }
+
+  function usableEntry(entry) {
+    if (!entry || !["fetch", "xmlhttprequest", "video", "audio"].includes(entry.initiatorType)) return false;
+    // Cross-origin entries can omit status. Reject explicit errors and login pages.
+    return !(entry.responseStatus >= 300) && !notMedia(mediaMime(entry.contentType));
+  }
+
+  // Only consider a resource without a declared source when a single blob
+  // player and one unambiguous manifest are present in this frame.
+  function soleManifest(video) {
+    if (!/^blob:/i.test(video.currentSrc) || video.readyState < 1 || blocked(video) ||
+        playerVideos().length !== 1 || items.some(inFrame)) return null;
+    const entries = performance.getEntriesByType("resource");
+    const seen = new Set();
+    let found = null;
+    for (let i = entries.length - 1; i >= Math.max(0, entries.length - 256); i--) {
+      const entry = entries[i];
+      if (seen.has(entry.name)) continue;
+      seen.add(entry.name);
+      if (!usableEntry(entry)) continue;
+      const url = playerAddress(entry.name);
+      if (!url) continue;
+      const kind = manifestKind(url, mediaMime(entry.contentType));
+      if (!kind) continue;
+      if (found) return null;
+      found = { key: mediaKey(url), mime: manifestMime(kind), observed: true };
+    }
+    return found;
+  }
+
+  function sourceInfo(video, value, type, native = false) {
+    const url = playerAddress(value, video.baseURI);
+    if (!url) return null;
+    const key = mediaKey(url);
+    const entry = performance.getEntriesByName(url, "resource").at(-1);
+    const mime = mediaMime(entry?.contentType);
+    if (mediaPart(url, mime) || notMedia(mime)) return null;
+    if (entry?.responseStatus >= 300) return null;
+    const observed = usableEntry(entry) || (native && video.currentSrc === value);
+    const kind = manifestKind(url, mime) || manifestKind(url, mediaMime(type));
+    const known = items.some(i => inFrame(i) && (i.url === key || i.masterUrl === key));
+    // A source tag can describe an unused alternative. Only the native
+    // currentSrc or evidence of actual playback can activate a fallback.
+    if (!native && !known && !(observed && kind)) return null;
+    if (!native && (mime === "application/xml" || mime === "text/xml") && kind !== "dash") return null;
+    return { key, mime: kind ? manifestMime(kind) : mediaMime(type) || mime, observed, direct: native && !kind };
+  }
+
+  // A player may keep its playlist in data-src after assigning a temporary
+  // blob to the native element. sourceInfo still requires playback evidence.
+  function declaredAddress(el, current) {
+    const src = el.getAttribute?.("src") || el.src;
+    if (src && !(src === current && /^blob:/i.test(src))) return src;
+    return el.getAttribute?.("data-src") || "";
+  }
+
+  // null means a player without a declared address (use this frame's streams).
+  // An unresolved declaration must not inherit an unrelated player’s results.
+  function playerSource(video, refresh = false) {
+    if (!video) return null;
+    const current = video.currentSrc || video.src || "";
+    const cached = sources.get(video);
+    if (!refresh && cached?.current === current && (!cached.owner || cached.raw === declaredAddress(cached.owner, current))) {
+      return cached.source;
+    }
+    let tags = [...video.querySelectorAll("source[src], source[data-src]")].filter(t => declaredAddress(t, current));
+    let owner, raw, source;
+    if (/^https?:/i.test(current)) {
+      source = sourceInfo(video, current, tags.find(t => t.src === current)?.type, true);
+      // Dedicated handlers such as the YouTube player supply their own list.
+      if (!source && (!mediaAddress(current) || playerAddress(current))) source = { key: "" };
+    } else if (current && !/^blob:/i.test(current)) {
+      source = { key: "" }; // A data URL or device stream has no downloadable address.
+    } else {
+      const wrapper = video.closest?.("hls-video, dash-video, media-player, video-player, video-js") || video.getRootNode().host;
+      for (let el = video; el; el = el === video ? wrapper : el.getRootNode?.().host) {
+        const src = declaredAddress(el, current);
+        if (src) {
+          owner = el;
+          raw = src;
+          break;
+        }
+        if (el === video) continue;
+        // A wrapper can feed its own <source> children to an inner player.
+        // Never scan siblings or descendants belonging to a different video.
+        if (!tags.length) {
+          tags = [...el.children].filter(t => t.localName === "source" && declaredAddress(t, current));
+        }
+        if (tags.length) break;
+        if (!owner && (el.localName === "hls-video" || el.localName === "dash-video")) {
+          owner = el;
+          raw = src;
+        }
+      }
+      if (raw) {
+        const hint = owner.localName === "hls-video" ? manifestMime("hls") :
+          owner.localName === "dash-video" ? manifestMime("dash") : owner.getAttribute("type");
+        source = sourceInfo(video, raw, hint);
+      }
+      if (!source && tags.length) {
+        const candidates = tags.map(t => sourceInfo(video, declaredAddress(t, current), t.type)).filter(Boolean);
+        const played = candidates.filter(c => c.observed);
+        if (played.length === 1) source = played[0];
+        else if (candidates.length === 1) source = candidates[0];
+      }
+      if (!source && (owner || tags.length)) source = { key: "" };
+      if (!source && refresh) source = soleManifest(video);
+    }
+    sources.set(video, { current, source, owner, raw });
+    return source;
+  }
+
+  function playerKey(video) {
+    return playerSource(video)?.key || video?.currentSrc || "";
   }
 
   function bigEnough(rect) {
@@ -324,58 +467,57 @@
 
   /** Site names: separated by spaces, * is a wildcard; "site.com" also covers its subdomains. */
   function siteMatches(patterns) {
-    const host = location.hostname.toLowerCase();
+    if (!patterns?.length) return false;
+    const address = pageAddress().toLowerCase();
+    const host = address ? new URL(address).hostname : "";
     return (patterns || []).some((p) => {
       p = String(p).trim().toLowerCase();
       if (!p) return false;
-      if (!p.includes("*")) return host === p || host.endsWith("." + p) || location.href.toLowerCase().startsWith(p);
+      if (!p.includes("*")) return host === p || host.endsWith("." + p) || address.startsWith(p);
       const re = new RegExp("^" + p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$");
-      return re.test(host) || re.test(location.href.toLowerCase());
+      return re.test(host) || re.test(address);
     });
-  }
-
-  function typeOfUrl(url) {
-    try {
-      const m = /\.([a-z0-9]{1,5})$/i.exec(new URL(url).pathname);
-      return m ? m[1].toLowerCase() : "";
-    } catch (e) {
-      return "";
-    }
   }
 
   /** The checked file types, the minimum size and protected content. */
   function allowed(item) {
     const cfg = panelCfg;
     if (!cfg) return true;
-    if (item.disabled && !cfg.protected) return false;
+    if (item.disabled && !item.unsupported && !cfg.protected) return false;
     if (item.type && Array.isArray(cfg.types) && !cfg.types.includes(item.type)) return false;
     if (item.size && cfg.min_size && item.size < cfg.min_size) return false;
     return true;
   }
 
   function choices() {
-    const playlist = hlsPlaylist(target);
-    if (playlist !== null) {
-      if (!playlist) return [];
-      return items.filter(i => matchesPlaylist(i, playlist) && allowed(i) && (!target.mediaKeys || i.disabled));
+    if (!target || target.srcObject) return [];
+    const local = items.filter(inFrame);
+    const found = local.filter(i => allowed(i) && (!blocked(target) || i.disabled));
+    const source = playerSource(target);
+    if (source) {
+      if (!source.key) return [];
+      const matches = i => i.url === source.key || i.masterUrl === source.key;
+      if (local.some(matches)) return found.filter(matches);
+      if (!source.direct || blocked(target)) return [];
+      const own = { key: source.key, url: source.key, text: "This video", fromElement: true,
+        type: extOf(source.key), mime: source.mime };
+      return allowed(own) ? [own] : [];
     }
-    const found = items.filter(allowed);
-    if (found.length) {
-      // A page with many videos (an X timeline): offer the streams of this one.
-      const ids = posterIds(target);
-      const mine = ids.length ? found.filter((i) => ids.some((id) => (i.url || "").includes(id))) : [];
-      return mine.length ? mine : found;
+    // Blob players in a feed can still provide a matching poster ID.
+    const ids = posterIds(target);
+    const mine = ids.length ? found.filter(i => ids.some(id => (i.url || "").includes(id))) : [];
+    if (mine.length) return mine;
+    if (found.length === 1 && playerVideos().length > 1 && !found[0].disabled) {
+      // A lone stream in a feed can belong to a different video.
+      return [{ ...found[0], confirm: true, note: found[0].note || "Several players share this frame. Check this stream before downloading." }];
     }
-    if (items.length) return [];
-    const src = httpSrc(target);
-    const own = src ? [{ key: src, url: src, text: "This video", fromElement: true, type: typeOfUrl(src) }] : [];
-    return own.filter(allowed);
+    return found;
   }
 
   function wanted(now) {
     if (panelCfg && siteMatches(panelCfg.exceptions)) return false;
     if (!target || !target.isConnected || !choices().length) return false;
-    if (dismissed.has(target) && dismissed.get(target) === hlsPlaylist(target)) return false;
+    if (dismissed.has(target) && dismissed.get(target) === playerKey(target)) return false;
     if (!bigEnough(target.getBoundingClientRect())) return false;
     const usingKeyboard = root.activeElement?.matches(":focus-visible");
     return overPanel || menuOpen || usingKeyboard || now < shownUntil || now < statusUntil || now - lastHover < LINGER_MS;
@@ -433,13 +575,13 @@
 
   function setTarget(video) {
     target = video;
-    report(video);
+    report(video, true);
     render();
   }
 
   function render() {
     const list = choices();
-    const hasMenu = list.length > 1 || !!list[0]?.disabled || !!list[0]?.videoOnly;
+    const hasMenu = list.length > 0 && !singleDownload(list);
     arrow.style.display = hasMenu ? "" : "none";
     if (hasMenu) {
       main.setAttribute("aria-controls", menu.id);
@@ -517,7 +659,8 @@
 
   async function download(item) {
     // The player can switch lessons between opening the menu and clicking a row.
-    if (item.kind === "hls" && (!target?.isConnected || !choices().some(i => i.key === item.key && !i.disabled))) {
+    if (target) playerSource(target, true);
+    if (!target?.isConnected || !choices().some(i => i.key === item.key && !i.disabled)) {
       render();
       schedule();
       return;
@@ -530,65 +673,68 @@
       key: item.key,
       videoOnly: item.videoOnly,
       url: item.fromElement ? item.url : undefined,
+      mime: item.fromElement ? item.mime : undefined,
       poster: target?.poster || "",
-      frameUrl: location.href,
+      frameUrl: pageAddress(),
     });
     if (resp && resp.ok) showStatus("Sent to Klippo", "ok", 2500);
     else showStatus((resp && resp.error) || "Klippo is not reachable", "err", 5000);
   }
 
+  function singleDownload(list) {
+    return list.length === 1 && !list[0].disabled && !list[0].videoOnly && !list[0].confirm;
+  }
+
   main.addEventListener("click", () => {
-    const list = choices().filter((i) => !i.disabled);
-    if (list.length === 1 && !list[0].videoOnly && choices().length === 1) download(list[0]);
+    const list = choices();
+    if (singleDownload(list)) download(list[0]);
     else if (menuOpen) closeMenu();
-    else openMenu();
+    else if (list.length) openMenu();
   });
   close.addEventListener("click", () => {
-    if (target) dismissed.set(target, hlsPlaylist(target));
+    if (target) dismissed.set(target, playerKey(target));
     hide();
   });
 
   // ---- page events ----
 
-  function observedPlaylist(src) {
-    if (typeOfUrl(src) !== "m3u8") return false;
-    const entry = performance.getEntriesByName(src, "resource").at(-1);
-    if (!entry || !["fetch", "xmlhttprequest", "video"].includes(entry.initiatorType)) return false;
-    // Cross-origin timing entries may omit the status. Reject known errors
-    // and login pages even if an older request to the same URL succeeded.
-    if (entry.responseStatus >= 300) return false;
-    const mime = (entry.contentType || "").split(";")[0].trim().toLowerCase();
-    return !["text/html", "text/xml", "application/xml", "application/xhtml+xml", "application/json"].includes(mime) && !mime.endsWith("+json");
-  }
-
-  function report(video) {
-    const playlist = hlsPlaylist(video);
-    const src = playlist ?? httpSrc(video);
-    if (!src || reported.get(video) === src) return;
-    if (playlist) {
-      if (items.some(i => matchesPlaylist(i, playlist))) {
-        reported.set(video, src);
-        return;
-      }
-      // A restored tab may have loaded its playlist before Klippo started.
-      // Never probe arbitrary component attributes or offer a blob as a file.
-      if (video.mediaKeys || !observedPlaylist(src)) return;
-    }
-    reported.set(video, src);
+  function report(video, refresh = false) {
+    if (blocked(video)) return;
+    const source = playerSource(video, refresh);
+    if (!source?.key || reported.get(video) === source.key) return;
+    const alreadyListed = items.some(i => inFrame(i) && (i.url === source.key || i.masterUrl === source.key));
+    if (!source.direct && !source.observed && !alreadyListed) return;
+    reported.set(video, source.key);
+    if (!source.direct && alreadyListed) return;
     send({
       type: "element-media",
-      url: src,
+      url: source.key,
+      mime: source.mime,
       width: video.videoWidth || 0,
       height: video.videoHeight || 0,
       audio: video.tagName === "AUDIO",
-      pageUrl: location.href,
+      pageUrl: pageAddress(),
     });
   }
+
+  // A player can be mounted after the stream list arrived. A control or
+  // overlay can receive the pointer instead of the player underneath.
+  document.addEventListener("pointerover", e => {
+    const path = e.composedPath();
+    if (path.includes(host) || path.includes(linksHost)) return;
+    const elements = new Set(path);
+    if (items.length) {
+      for (const el of document.elementsFromPoint?.(e.clientX, e.clientY) || []) elements.add(el);
+    }
+    for (const el of elements) {
+      if (el.shadowRoot) discover(el.shadowRoot);
+    }
+  }, { capture: true, passive: true });
 
   document.addEventListener(
     "pointermove",
     (e) => {
-      if (!videos.length && !hlsPlayers.length && !target) return;
+      if (!videos.length && !shadowVideos.size && !target) return;
       pointer = { x: e.clientX, y: e.clientY };
       schedule();
     },
@@ -598,16 +744,25 @@
   if (document.documentElement) document.documentElement.addEventListener("mouseleave", () => (pointer = null));
 
   function onMedia(e) {
-    // Some components also forward the native events from the host.
-    const media = e.target?.localName === "hls-video" ? hlsVideo(e.target) : e.target;
-    if (!(media instanceof HTMLMediaElement)) return;
-    if (media.tagName === "AUDIO") {
-      report(media);
+    const media = e.target instanceof HTMLMediaElement ? e.target :
+      e.target?.shadowRoot && discover(e.target.shadowRoot).find(m => m.tagName === "VIDEO");
+    if (!media) return;
+    if (e.type === "encrypted") {
+      encrypted.set(media, media.currentSrc);
+      render();
+      schedule();
       return;
     }
-    if (e.type === "loadedmetadata" && hlsPlaylist(media) === null) reported.delete(media);
-    report(media);
-    // Show on play, or as soon as a paused player with known streams is ready.
+    if (e.type === "emptied") {
+      sources.delete(media);
+      reported.delete(media);
+      encrypted.delete(media);
+      if (target === media) hide();
+      return;
+    }
+    if (e.type === "loadedmetadata" && sources.get(media)?.source?.direct) reported.delete(media);
+    report(media, true);
+    if (media.tagName === "AUDIO") return;
     if (e.type !== "play" && (!items.length || (target?.isConnected && target !== media))) return;
     if (!bigEnough(media.getBoundingClientRect())) return;
     if (!menuOpen) setTarget(media);
@@ -616,9 +771,30 @@
   }
 
   function watchMedia(root) {
-    for (const type of ["play", "loadedmetadata"]) root.addEventListener(type, onMedia, true);
+    for (const type of ["play", "loadedmetadata", "encrypted", "emptied"]) root.addEventListener(type, onMedia, true);
   }
   watchMedia(document);
+  let clickedVideo;
+  document.addEventListener("contextmenu", e => {
+    const video = e.composedPath().find(el => el instanceof HTMLMediaElement && el.tagName === "VIDEO");
+    clickedVideo = video && { ref: new WeakRef(video), key: playerKey(video), time: Date.now() };
+  }, true);
+
+  function downloadClickedVideo() {
+    const video = clickedVideo?.ref.deref();
+    if (video?.isConnected) playerSource(video, true);
+    if (!video?.isConnected || Date.now() - clickedVideo.time > 60000 || blocked(video) ||
+        clickedVideo.key !== playerKey(video) || (panelCfg && siteMatches(panelCfg.exceptions))) return;
+    clickedVideo = null;
+    closeMenu();
+    setTarget(video);
+    shownUntil = Date.now() + SHOW_MS;
+    schedule();
+    const list = choices();
+    if (singleDownload(list)) download(list[0]);
+    else if (list.length) openMenu();
+  }
+
   document.addEventListener("fullscreenchange", schedule);
   document.addEventListener(
     "keydown",
@@ -638,9 +814,10 @@
   }, true);
 
   function setItems(next) {
-    const grew = next.length > items.length;
+    const fresh = next.some(i => inFrame(i) && !items.some(prev => prev.key === i.key && inFrame(prev)));
     items = next;
-    if (grew) {
+    if (fresh) {
+      if (!playerVideos().length) discover();
       // A new stream was found: show the button on the playing video for a
       // moment, or on a video that waits for a click on play.
       const v = (target && !target.paused && target.isConnected && target) || playingVideo() || readyVideo();
@@ -788,6 +965,10 @@
       receivedUpdate = true;
       setItems(msg.items);
     }
+    if (msg?.type === "klippo-player-download") {
+      downloadClickedVideo();
+      sendResponse({ ok: true });
+    }
     if (msg && msg.type === "klippo-collect-links" && window === window.top) {
       // "Download all links": the selected links, or every link of the page.
       const sel = window.getSelection && window.getSelection();
@@ -838,14 +1019,26 @@
     },
     true
   );
-  // Media that loaded before this script ran (a restored tab, or a script added to an open page).
-  for (const media of document.querySelectorAll("video, audio")) {
-    if (media.readyState >= 1) report(media);
+  // A page restored from the back-forward cache doesn't rerun this script.
+  function scanReadyMedia() {
+    watchInsertions(document);
+    for (const media of discover()) {
+      if (media.readyState >= 1) report(media, true);
+    }
   }
-  for (const player of hlsPlayers) {
-    const video = hlsVideo(player);
-    if (video?.readyState >= 1) report(video);
-  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", scanReadyMedia, { once: true });
+  else scanReadyMedia();
+  window.addEventListener("pageshow", e => {
+    if (!e.persisted) return;
+    items = [];
+    receivedUpdate = false;
+    for (const media of discover()) {
+      reported.delete(media);
+      if (media.readyState >= 1) report(media, true);
+    }
+    loadPanelConfig();
+    loadMedia();
+  });
 
   // klippo:youtube-start (left out of the Chrome Web Store package)
   // ---- YouTube: youtube_main.js reads the player's stream list in the page ----
@@ -896,8 +1089,19 @@
     askInfo(0);
   }
   // klippo:youtube-end
-  send({ type: "get-media" }).then((resp) => {
-    // A stream update can arrive while this initial snapshot is in flight.
-    if (!receivedUpdate && resp && Array.isArray(resp.items)) setItems(resp.items);
-  });
+  function loadMedia() {
+    send({ type: "get-media" }).then(resp => {
+      const identified = frameId === null && Number.isInteger(resp?.frameId);
+      if (Number.isInteger(resp?.frameId)) frameId = resp.frameId;
+      // A stream update can arrive before an iframe learns its own ID.
+      // Apply that newer list as soon as its frame can be matched.
+      if (receivedUpdate && identified) {
+        const latest = items;
+        items = [];
+        setItems(latest);
+      } else if (!receivedUpdate && Array.isArray(resp?.items)) setItems(resp.items);
+      else schedule();
+    });
+  }
+  loadMedia();
 })();

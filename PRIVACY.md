@@ -21,11 +21,18 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   Form downloads stay in the browser without sending form fields to Klippo.
 - the responses of the pages you visit, to find video and audio streams and
   file downloads to offer.
-- the playlist address declared by an `<hls-video>` player and its open
-  shadow root. For a missed playlist the extension checks the page's
-  resource timing entries for that exact address before reporting it
-  to the extension's background script. It does not send timing data
-  to the desktop app.
+- video and audio elements, their source addresses and playback events,
+  including elements in open shadow roots and frames created by a web
+  page. The extension watches for new elements and uses browser frame IDs
+  to match streams to players. It uses a web page address as the referrer
+  when a frame has a temporary or inline address.
+- browser resource timing entries for a player's declared address. For
+  a single video with a temporary address and no declared source, the
+  extension checks up to 256 recent entries in that frame for one
+  identifiable playlist. It checks addresses, request types, content
+  types and available response status codes locally. A matching media
+  address goes to the extension's background script for inspection.
+  The desktop app does not receive the list of resource entries.
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >

@@ -458,13 +458,23 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122801`. It works with the 1.9.4 desktop app. The ZIPs
+uses build `2026122802`. It works with the 1.9.4 desktop app. The ZIPs
 on the 1.9.4 release page and in that installer contain an earlier build.
 
-- The **Download this video** bar now finds [Chart Academy lessons](extension/README.md#chart-academy-and-hls-video-players)
-  and other players that wrap a video in `<hls-video>`. Reload the updated
-  extension, refresh the lesson and move the pointer over the player.
-  The bar lists the current lesson's HLS streams.
+- **Download this video** follows [Chart Academy lessons](extension/README.md#chart-academy-and-hls-video-players)
+  and [other embedded players](extension/README.md#embedded-video-detection),
+  including videos inside nested web components, players added after page
+  load and frames created by a website. It can match a playlist declared
+  on a player, its wrapper or a source tag once the browser has loaded it.
+  Reload the updated extension and refresh open video tabs.
+- On pages with several videos, hover over the one you want. The bar
+  matches files, HLS qualities and static DASH streams to that player
+  when possible. If several players could own the stream, review the
+  choice before sending it. **Show media** lists the whole tab.
+- Confirmed short clips use the minimum size set in **Web players**.
+  The extension also recognizes playlists without a filename extension,
+  resolves HLS quality and audio links after redirects and rechecks the
+  stream when you return to a saved page with Back or Forward.
 - The browser now finishes more temporary links and attachments that a
   site marks private, non-storable or dependent on cookies or authorization.
   The extension follows the selected site through observed redirects.

@@ -50,10 +50,24 @@ test("the content scripts start with the page, and both browsers get the same fi
   for (const manifest of [chromium, firefox]) {
     for (const script of manifest.content_scripts) assert.equal(script.run_at, "document_start", script.js.join());
   }
-  assert.deepEqual(firefox.background.scripts, ["media_head.js", "transfers.js", "background.js"]);
-  for (const name of ["background.js", "transfers.js", "media_head.js", "content.js", "popup.js", "popup.html", "youtube_main.js"]) {
+  assert.deepEqual(firefox.background.scripts, ["media_urls.js", "media_head.js", "transfers.js", "background.js"]);
+  for (const name of ["background.js", "transfers.js", "media_urls.js", "media_head.js", "content.js", "popup.js", "popup.html", "youtube_main.js"]) {
     const a = fs.readFileSync(path.join(EXTENSION, "chromium", name));
     const b = fs.readFileSync(path.join(EXTENSION, "firefox", name));
     assert.ok(a.equals(b), `${name} differs between chromium/ and firefox/`);
+  }
+});
+
+test("the Windows installer and the bundled ZIP include every extension script and page", () => {
+  const installer = fs.readFileSync(path.join(EXTENSION, "..", "installer", "Klippo.wxs"), "utf8");
+  const build = fs.readFileSync(path.join(EXTENSION, "..", "build.rs"), "utf8");
+  const installed = installer.match(/<\?foreach file in ([^?]*manifest\.json[^?]*)\?>/)[1].split(";").sort();
+  const archive = build.match(/fn package_extension\b[\s\S]*?for name in \[([\s\S]*?)\]/)[1];
+  const bundled = [...archive.matchAll(/"([^"]+)"/g)].map(match => match[1]).filter(name => !name.includes("/")).sort();
+  for (const browser of ["chromium", "firefox"]) {
+    const files = fs.readdirSync(path.join(EXTENSION, browser), { withFileTypes: true })
+      .filter(entry => entry.isFile() && /\.(js|html|json)$/.test(entry.name)).map(entry => entry.name).sort();
+    assert.deepEqual(installed, files, browser + " installer files");
+    assert.deepEqual(bundled, files, browser + " ZIP files");
   }
 });

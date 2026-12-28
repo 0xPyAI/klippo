@@ -155,10 +155,54 @@ an expired address. The extension skips sign-in pages and JSON errors
 returned in place of a playlist. It cannot attach a bar inside a closed
 shadow root or download DRM-protected video.
 
+### Embedded video detection
+
+Build `2026122802` works with the 1.9.4 desktop app. Update the entire
+extension folder, including `manifest.json` and `media_urls.js`. Reload
+the extension, then refresh any tabs you had open.
+
+- **Choose a video.** Start playback and hover over the player. The bar
+  follows direct files, HLS playlists and static DASH manifests, including
+  players in nested open shadow roots. It also checks players inserted
+  later, restored tabs and pages revisited with Back or Forward.
+- **Several players.** The bar uses the frame and the selected source
+  to match the right file or quality. If several players could own one
+  stream, check the choice before sending it. For the whole tab, turn on
+  **Show media** in the toolbar popup.
+- **Temporary addresses.** If the browser offers a video context menu,
+  right-click the actual video and select **Download with Klippo**.
+  For a `blob:` video the command asks that player for the detected stream.
+  The temporary address itself only works inside the page.
+- **Short clips.** Check the file types and minimum size under **Settings >
+  General > Download panels > Web players**. Small background requests and
+  individual stream segments are filtered separately.
+
+Klippo can identify a playlist by its response type, filename or a
+matching player source. It checks the video, its wrapper and their
+`<source>` tags. A lazy-loaded `data-src` address needs a matching
+request before Klippo can use it. Captions and stream segments do not
+become extra videos just because their links mention a playlist.
+
+After a redirect Klippo resolves HLS audio and quality links relative
+to the final playlist address. Playlist inspection stops at 8 MiB or
+15 seconds. If inspection fails, the original stream can still appear
+without individual qualities.
+
+If a player has no declared source, the fallback looks for a single
+unambiguous HLS or DASH playlist in recent requests for that frame.
+It cannot reconstruct media available only as in-memory data or a
+camera or WebRTC stream. DRM-protected downloads and live DASH recording
+remain unsupported. Access also depends on the site and your session.
+
+The panel can run in blank, inline and blob frames created by matching
+web pages when the browser permits it. For the browser rules, see
+[Chromium content scripts](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#inject-into-related-frames)
+and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts#match_origin_as_fallback).
+
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122801`. It works with Klippo 1.9.4. That release still bundles
+`2026122802`. It works with Klippo 1.9.4. That release still bundles
 build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
@@ -251,7 +295,7 @@ file finishes.
 - **Original 1.9.4 ZIPs** (build `2026122502`) — Enable **Always finish
   in browser** in the popup on Flaticon before trying again.
 - **Current [Chromium](chromium/) and [Firefox](firefox/) source** (build
-  `2026122801`) — Reload the updated extension and refresh the Flaticon
+  `2026122802`) — Reload the updated extension and refresh the Flaticon
   tab. Numbered icon downloads now finish in the browser automatically.
   Automatic Flaticon handling began in build `2026122601`. Klippo 1.9.4
   may show **Newer extension** when using this copy.
@@ -401,6 +445,10 @@ progress reporting, confirmed imports, interrupted transfers and update warnings
 ```powershell
 node --test extension/tests/
 ```
+
+The [player tests](tests/player-coverage.test.js) use sample media and a
+simulated desktop connection. They check the selected stream, referrer,
+quality and separate audio, including when the player or tab changes.
 
 The default is Chromium. To exercise the Firefox background script, set
 `KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running
