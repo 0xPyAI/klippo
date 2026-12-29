@@ -42,6 +42,7 @@ function attach(ui, get) {
   }
   let next = 0;
   const { window, document } = ui;
+  window.Response = LocalResponse;
   window.fetch = async src => {
     const { body, type = octet, status = 200, headers, final } = get(src);
     const response = new LocalResponse(body, { status, headers: {
@@ -52,7 +53,7 @@ function attach(ui, get) {
   };
   vm.runInNewContext(main, { window, document, location: new URL(page), URL: LocalURL, TextDecoder, setTimeout,
     clearTimeout, CustomEvent, Blob, Response: LocalResponse, XMLHttpRequest: LocalXHR, MediaSource, SourceBuffer, HTMLVideoElement: Video });
-  return { fetch: window.fetch, object: LocalURL.createObjectURL, xhr: new LocalXHR(), MediaSource };
+  return { fetch: window.fetch, object: LocalURL.createObjectURL, xhr: new LocalXHR(), MediaSource, Response: window.Response };
 }
 
 function hints(ui) {
@@ -362,7 +363,7 @@ async function twoPlayers({ first = master, second = other, parts, manifest, rev
   const buffer = stream.addSourceBuffer("video/mp4");
   for (const part of parts) {
     const response = await api.fetch(part);
-    const bytes = consume ? await consume(response) : new Uint8Array(await response.arrayBuffer());
+    const bytes = consume ? await consume(response, api) : new Uint8Array(await response.arrayBuffer());
     buffer.appendBuffer(bytes);
   }
   ui.document.fire("playing", b, { composedPath: () => [b] });
@@ -582,13 +583,19 @@ test("separate players retain the correct playlist through Fetch clones and stre
     async r => (await r.body.tee()[1].getReader().read()).value,
     async r => (await r.body[Symbol.asyncIterator]().next()).value,
     async r => { r.clone(); return (await r.body.getReader().read()).value.buffer; },
+    async r => (await r.blob()).arrayBuffer(),
+    async r => (await (await r.blob()).slice().stream().getReader().read()).value,
+    async r => (await r.body.getReader().read()).value.slice(),
+    async r => (await r.body.pipeThrough(new TransformStream()).getReader().read()).value,
+    async (r, api) => new api.Response(r.body).arrayBuffer(),
+    async (r, api) => new api.Response(await r.blob()).clone().arrayBuffer(),
   ];
   if (Response.prototype.bytes) modes.push(r => r.bytes());
   for (const consume of modes) {
     const ui = await twoPlayers({ parts: [own], manifest, consume });
     assert.deepEqual(ui.downloads(), [other], String(consume));
   }
-  const copy = await twoPlayers({ parts: [own], manifest, consume: async r => (await r.body.getReader().read()).value.slice() });
+  const copy = await twoPlayers({ parts: [own], manifest, consume: async r => new Uint8Array((await r.body.getReader().read()).value) });
   assert.deepEqual(copy.downloads(), [], "independent data without identity must still ask");
 });
 
@@ -635,4 +642,88 @@ test("known GraphQL operation wrappers expose sources without broadening unrelat
     assert.deepEqual(hints(ui).map(v => v.url).sort(), [master, other, url + ".mp4"].sort());
     assert.deepEqual(ui.downloads(), []);
   }
+});
+
+test("DASH backup URLs identify the same player without nesting unrelated mirrors", async () => {
+  const first = "https://cdn.example.org/a/manifest.mpd", second = "https://cdn.example.org/b/manifest.mpd";
+  const manifest = () => '<MPD><BaseURL>primary/</BaseURL><BaseURL>backup/</BaseURL><Period>' +
+    '<AdaptationSet mimeType="video/mp4"><SegmentTemplate media="movie-$Number$.m4s"/>' +
+    '<Representation id="7" bandwidth="46000"/></AdaptationSet></Period></MPD>';
+  for (const folder of ["primary", "backup", "primary/backup"]) {
+    const ui = await twoPlayers({ first, second, dash: true, parts: [new URL(folder + "/movie-4.m4s", second).href], manifest });
+    assert.deepEqual(ui.downloads(), folder.includes("/") ? [] : [second]);
+  }
+});
+
+test("unnamed MP4 padding and classic MOV need both an unprotected video index and payload", async () => {
+  const index = m.box("moov", m.videoTrack());
+  const data = m.box("mdat", Buffer.alloc(700000));
+  const padding = m.box("free", Buffer.alloc(163000));
+  const image = m.box("ftyp", "avif", Buffer.alloc(4));
+  for (const [parts, accept] of [
+    [[padding, m.ftyp(), index, data], true], [[m.box("wide"), index, data], true],
+    [[index, data], true], [[data, index], true], [[padding, image, index, data], false],
+    [[padding, index], false], [[padding, m.box("moov", m.audioTrack()), data], false],
+    [[padding, m.box("moov", m.videoTrack({ codec: "encv" })), data], false],
+    [[m.box("moof"), index, data], false], [[padding, data], false],
+  ]) {
+    const player = await binaryPlayer();
+    await player.read(url + ".bin", Buffer.concat(parts));
+    assert.equal(player.items().length, Number(accept), parts.map(b => b.subarray(4, 8).toString()).join(","));
+  }
+});
+
+test("streamed GraphQL uses only supported video paths and bounded parts without replaying the operation", async () => {
+  const media = "/stream.php?id=12";
+  const first = { pending: [{ id: "s", path: ["getLesson", "videoPlayer", "sources"] }], hasNext: true };
+  const update = { incremental: [
+    { id: "s", items: [{ src: media, type: "video/mp4" }, { src: "/locked.mp4", drm: true }] },
+    { path: ["course", "lesson", "video"], data: { player: { file: master } } },
+    { path: ["getProfile", "video"], data: { file: "/account.mp4" } },
+    { path: ["getLesson"], data: { url: "/poster.mp4" } },
+    { id: "missing", data: { file: "/wrong.mp4" } },
+  ], completed: [{ id: "s" }], hasNext: false };
+  const part = o => "--stage\r\nContent-Type: application/json; charset=utf-8\r\n\r\n" + JSON.stringify(o) + "\r\n";
+  const mixed = part(first) + part(update) + '--stage--\r\n';
+  const type = 'multipart/mixed; boundary="stage"';
+  const endpoint = "https://cdn.example.org/graphql";
+  for (const [method, body, mime, expected] of [
+    ["POST", mixed, type, [master, url.replace("/movie", media)]],
+    ["GET", JSON.stringify(update), "application/graphql-response+json", [master]],
+    ["XHR", mixed, type, [master, url.replace("/movie", media)]],
+    ["POST", mixed, 'multipart/mixed; boundary="wrong"', []],
+    ["POST", mixed, "multipart/mixed", []],
+    ["GET", mixed.padEnd(262145), type, []],
+    ["OTHER", mixed, type, []],
+  ]) {
+    const ui = await panel({ globals });
+    let reads = 0;
+    const bridge = attach(ui, () => { reads++; return { type: mime, body }; });
+    if (method === "XHR") {
+      bridge.xhr.open("POST", endpoint);
+      bridge.xhr.responseType = "text";
+      bridge.xhr.finish(body, mime);
+    } else {
+      const address = method === "OTHER" ? "https://cdn.example.org/profile" : endpoint;
+      const resp = await bridge.fetch(address, { method: method === "OTHER" ? "POST" : method });
+      assert.equal(await resp.text(), body);
+    }
+    await sleep(20);
+    assert.equal(reads, method === "XHR" ? 0 : 1);
+    assert.deepEqual(hints(ui).map(h => h.url).sort(), expected.sort());
+    assert.deepEqual(ui.downloads(), []);
+    assert.deepEqual(ui.reports(), []);
+  }
+});
+
+test("a video player in a resolver response needs an explicit media type for an opaque endpoint", async () => {
+  const ui = await panel({ globals });
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ data: { getLesson: {
+    videoPlayer: { sources: [{ src: "/watch.php?id=7", type: "video/mp4" }, { src: "/unknown.php" },
+      { src: "/login.php", type: "text/html" }, { src: "/bad.zip", type: "video/mp4" }] },
+  } } }) }));
+  await (await api.fetch("https://cdn.example.org/v1/resolve", { method: "POST" })).json();
+  await sleep(20);
+  assert.deepEqual(hints(ui), [{ url: "https://cdn.example.org/watch.php?id=7", kind: "file", mime: "video/mp4" }]);
+  assert.deepEqual(ui.downloads(), []);
 });

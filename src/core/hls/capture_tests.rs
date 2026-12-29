@@ -13,6 +13,10 @@ async fn serve(mut files: HashMap<&'static str, Vec<Vec<u8>>>) -> (String, tokio
             let n = socket.read(&mut buf).await.unwrap();
             let request = String::from_utf8_lossy(&buf[..n]);
             let Some(path) = request.split_whitespace().nth(1) else { continue };
+            if path.starts_with("/expired/") {
+                let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                continue;
+            }
             let Some(queue) = files.get_mut(path) else {
                 let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
                 continue;
@@ -577,4 +581,149 @@ async fn copied_blocking_reload_requests_full_windows_without_rewriting_the_sign
     assert_eq!(playlist_url("https://cdn.test/list?_HLS_skip=YES#x"), "https://cdn.test/list#x");
     let unrelated = "https://cdn.test/media?id=1&_HLS_part=custom&sig=a%2Bb+z";
     assert_eq!(playlist_url(unrelated), unrelated);
+}
+
+#[tokio::test]
+async fn live_hls_renews_only_the_selected_track_including_browser_choices() {
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300\ncam?view=left&sig=old\n";
+    let newer = format!("{}#EXT-X-STREAM-INF:BANDWIDTH=900\ncam?view=right&sig=new\n", master.replace("old", "new"));
+    let start = format!("{LL}#EXTINF:1,\na\n");
+    let end = format!("{start}#EXTINF:1,\nb\n#EXT-X-ENDLIST");
+    for browser in [true, false] {
+        let (root, server) = serve(HashMap::from([
+            ("/master", if browser { vec![newer.as_bytes().to_vec()] } else { vec![master.as_bytes().to_vec(), newer.as_bytes().to_vec()] }),
+            ("/cam?view=left&sig=old", vec![start.as_bytes().to_vec(), b"<html>Expired</html>".to_vec()]),
+            ("/cam?view=left&sig=new", vec![end.as_bytes().to_vec()]),
+            ("/a", vec![b"A".to_vec()]),
+            ("/b", vec![b"B".to_vec()]),
+        ])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let link = if browser { "cam?view=left&sig=old" } else { "master" };
+        let mut job = HLSGrabber::new(&format!("{root}/{link}"), dir.path().join("renew.ts"), 1);
+        if browser {
+            job.set_master_url(Some(format!("{root}/master")));
+        }
+        job.set_ts_to_mp4(false);
+        job.set_record_live(true);
+        let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+        server.abort();
+        assert_eq!(fs::read(saved).unwrap(), b"AB");
+        assert_eq!(job.progress.recorded_ms.load(Ordering::Relaxed), 2000);
+        assert!(job.take_notes().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn hls_declared_gaps_skip_only_absent_bytes_and_keep_the_sequence() {
+    let first = format!("{LL}#EXTINF:1,\na\n");
+    let next = format!("{first}#EXTINF:1,\n#EXT-X-GAP\nmissing\n");
+    let end = format!("{next}#EXTINF:1,\nc\n#EXT-X-ENDLIST");
+    let (root, server) = serve(HashMap::from([
+        ("/vod", vec![end.as_bytes().to_vec()]),
+        ("/live", vec![first.into_bytes(), next.clone().into_bytes(), next.into_bytes(), end.into_bytes()]),
+        ("/a", vec![b"A".to_vec()]),
+        ("/missing", vec![b"never use me".to_vec()]),
+        ("/c", vec![b"C".to_vec()]),
+    ])).await;
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["live", "vod"] {
+        let mut job = HLSGrabber::new(&format!("{root}/{kind}"), dir.path().join(format!("{kind}.ts")), 1);
+        job.set_record_live(kind == "live");
+        job.set_ts_to_mp4(false);
+        let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+        assert_eq!(fs::read(saved).unwrap(), b"AC");
+        assert_eq!(job.take_notes().iter().filter(|s| s.contains("Skipped 1")).count(), 1);
+        if kind == "live" {
+            assert_eq!(job.progress.recorded_ms.load(Ordering::Relaxed), 2000);
+        }
+    }
+    server.abort();
+}
+
+#[test]
+fn vod_gaps_preserve_inherited_offsets_and_remap_only_the_last_header() {
+    let text = "#EXTM3U\n#EXT-X-MAP:URI=\"old\"\n#EXT-X-GAP\n#EXT-X-BYTERANGE:4@0\nall\n\
+        #EXT-X-MAP:URI=\"new\",BYTERANGE=\"10@0\"\n#EXT-X-GAP\n#EXT-X-BYTERANGE:2\nall\n\
+        #EXTINF:2,\n#EXT-X-BYTERANGE:3\nall\n#EXT-X-MAP:URI=\"unused\"\n#EXT-X-GAP\nmissing\n#EXT-X-ENDLIST";
+    let mut p = media_playlist(text, &Url::parse("https://example.org/v").unwrap()).unwrap();
+    p.omit_gaps();
+    assert_eq!(p.segments.len(), 1);
+    assert_eq!(p.durations_ms, [2000]);
+    assert!(p.init.as_ref().unwrap().url.ends_with("/new"));
+    assert!(p.map_changes.is_empty());
+    assert_eq!(p.segments[0].byte_range, Some((6, 3)));
+    assert_eq!(p.range_bytes(), Some(13));
+}
+
+#[tokio::test]
+async fn dash_independent_mirrors_cover_initialization_media_and_end_number() {
+    let xml = br#"<MPD><BaseURL>primary/</BaseURL><BaseURL>backup/</BaseURL><Period>
+        <AdaptationSet mimeType="video/mp4"><BaseURL>camera/</BaseURL>
+        <SegmentTemplate startNumber="7" endNumber="8" duration="2" initialization="init" media="$Number$.m4s"/>
+        <Representation height="720"/></AdaptationSet></Period></MPD>"#;
+    let (root, server) = serve(HashMap::from([
+        ("/m.mpd", vec![xml.to_vec()]),
+        ("/primary/camera/init", vec![b"<html>gone</html>".to_vec()]),
+        ("/backup/camera/init", vec![b"H".to_vec()]),
+        ("/primary/camera/7.m4s", vec![b"should prefer the working location".to_vec()]),
+        ("/backup/camera/7.m4s", vec![b"A".to_vec()]),
+        ("/primary/camera/8.m4s", vec![b"B".to_vec()]),
+    ])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&format!("{root}/m.mpd"), dir.path().join("test.ts"), 1);
+    job.set_ts_to_mp4(false);
+    let parts = job.fetch_playlist().await.unwrap();
+    assert_eq!(parts, [format!("{root}/primary/camera/7.m4s"), format!("{root}/primary/camera/8.m4s")]);
+    let saved = timeout(Duration::from_secs(6), job.run()).await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(fs::read(saved).unwrap(), b"HAB");
+    assert_eq!(job.progress.bytes.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn live_hls_recovers_from_a_forbidden_segment_without_a_second_header_or_repeated_content() {
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300\ncam?sig=one\n";
+    let start = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"header\"\n#EXTINF:1,\na.ts?sig=one\n";
+    let first = format!("{start}#EXTINF:1,\nexpired/b.ts\n");
+    let next = format!("{}#EXTINF:1,\nb.ts?sig=two\n#EXT-X-ENDLIST", start.replace("one", "two"));
+    let (root, server) = serve(HashMap::from([
+        ("/master", vec![master.as_bytes().to_vec(), master.replace("one", "two").into_bytes()]),
+        ("/cam?sig=one", vec![first.into_bytes()]),
+        ("/cam?sig=two", vec![next.into_bytes()]),
+        ("/header", vec![b"H".to_vec()]),
+        ("/a.ts?sig=one", vec![b"A".to_vec()]),
+        ("/a.ts?sig=two", vec![b"repeated".to_vec()]),
+        ("/b.ts?sig=two", vec![b"B".to_vec()]),
+    ])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&format!("{root}/master"), dir.path().join("show.ts"), 1);
+    job.set_record_live(true);
+    job.set_ts_to_mp4(false);
+    let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(fs::read(saved).unwrap(), b"HAB");
+    assert_eq!(job.progress.recorded_ms.load(Ordering::Relaxed), 2000);
+    assert!(job.take_notes().is_empty());
+}
+
+#[tokio::test]
+async fn renewed_audio_imports_the_fresh_masters_definitions_and_keeps_the_language() {
+    let master = br#"#EXTM3U
+#EXT-X-DEFINE:NAME="revision",VALUE="fresh"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",LANGUAGE="en",URI="audio?lang=en&sig=two"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",LANGUAGE="de",URI="audio?lang=de&sig=two"
+#EXT-X-STREAM-INF:BANDWIDTH=300,AUDIO="sound"
+cam?sig=two"#;
+    let track = b"#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"revision\"\n#EXTINF:1,\n{$revision}.aac\n";
+    let (root, server) = serve(HashMap::from([
+        ("/master", vec![master.to_vec()]), ("/audio?lang=de&sig=two", vec![track.to_vec()]),
+    ])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let job = HLSGrabber::new(&format!("{root}/master"), dir.path().join("lesson.ts"), 1);
+    let parent = Parent::new(format!("{root}/master"), Definitions::new());
+    let current = MediaPlaylist { source: format!("{root}/audio?lang=de&sig=one"), parent: Some(parent.clone()), ..Default::default() };
+    let next = parent.refresh(&job, &Client::new(), &current, Stream::Audio).await.unwrap();
+    server.abort();
+    assert!(next.source.ends_with("lang=de&sig=two"));
+    assert!(next.segments[0].url.ends_with("/fresh.aac"));
 }

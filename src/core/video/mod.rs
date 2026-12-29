@@ -328,6 +328,28 @@ fn source_key(link: &str, info: &Media) -> Option<String> {
     [link, &info.page].into_iter().find_map(|s| provider_id(&web_url(s)?))
 }
 
+// An endpoint can serve every clip on a page under one path. Do not
+// collapse two signed URLs solely because their file names match. Keep
+// identity() unchanged for an already selected transfer's resume data.
+fn opaque_token(address: &str) -> bool {
+    let Some(url) = web_url(address) else { return false };
+    let mut opaque = false;
+    for (name, value) in url.query_pairs() {
+        let key = name.to_ascii_lowercase().replace(['-', '_'], "");
+        if matches!(key.as_str(), "token" | "accesstoken" | "downloadtoken") {
+            opaque = true;
+        } else if !value.is_empty() {
+            let field = key.strip_suffix("id").unwrap_or(&key);
+            if matches!(key.as_str(), "id" | "v") || matches!(field,
+                "asset" | "video" | "media" | "clip" | "lesson" | "file" | "stream" | "recording" | "content")
+            {
+                return false;
+            }
+        }
+    }
+    opaque
+}
+
 pub fn matches(a: &str, am: &Media, b: &str, bm: &Media) -> bool {
     if !compatible(am, bm) {
         return false;
@@ -336,6 +358,7 @@ pub fn matches(a: &str, am: &Media, b: &str, bm: &Media) -> bool {
         return left == right;
     }
     a.trim() == b.trim() || identity(a).is_some_and(|key| identity(b).as_ref() == Some(&key))
+        && !opaque_token(a) && !opaque_token(b)
 }
 
 /// A hint to the person choosing files. Never use this to skip a transfer.
@@ -362,6 +385,15 @@ mod tests {
         assert!(matches("https://youtu.be/abcdefghijk", &m, "https://youtube.com/watch?v=abcdefghijk&t=45", &m));
         assert!(youtube_id(&web_url("https://notyoutube.com/watch?v=abcdefghijk").unwrap()).is_none());
         assert!(!matches("https://a/v", &m, "https://a/v", &Media { audio_only: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn two_clips_selected_by_token_are_separate_even_at_the_same_quality() {
+        let m = Media::default();
+        let first = "https://cdn.test/video.mp4?quality=hd&token=first";
+        assert!(matches(first, &m, first, &m));
+        assert!(!matches(first, &m, "https://cdn.test/video.mp4?quality=hd&token=second", &m));
+        assert!(matches("https://cdn.test/video.mp4?assetId=22&token=a", &m, "https://cdn.test/video.mp4?assetId=22&token=b", &m));
     }
 
     #[test]

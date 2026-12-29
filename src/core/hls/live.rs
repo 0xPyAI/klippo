@@ -25,6 +25,8 @@ struct RecordingTrack {
     window_ms: u64,
     init_digest: Option<[u8; 32]>,
     active_map: Option<HlsSegment>,
+    pending_boundary: bool,
+    gaps: usize,
     section_ms: Vec<u64>,
     keys: HashMap<String, [u8; 16]>,
     updated: Instant,
@@ -67,6 +69,8 @@ impl RecordingTrack {
             window_ms: 0,
             init_digest: None,
             active_map: None,
+            pending_boundary: false,
+            gaps: 0,
             section_ms: Vec::new(),
             keys: HashMap::new(),
             updated: Instant::now(),
@@ -98,11 +102,12 @@ impl RecordingTrack {
         list.segments
             .iter()
             .position(|p| p.url == last.url && p.byte_range == last.byte_range)
+            .or_else(|| renewal::previous_segment(&list.segments, last))
             .map(|index| index + 1)
             .ok_or_else(|| "The live playlist lost its previous segment.".into())
     }
 
-    async fn fetch(&mut self, grabber: &HLSGrabber, client: &Client, part: &HlsSegment) -> Result<u64, BoxError> {
+    async fn fetch(&mut self, grabber: &HLSGrabber, client: &Client, part: &HlsSegment, path: &Path) -> Result<u64, BoxError> {
         // Keep only the active key. A long broadcast may change keys often.
         self.keys.retain(|url, _| part.key.as_ref().is_some_and(|k| &k.uri == url));
         timeout(Duration::from_secs(15), grabber.load_keys(client, std::iter::once(part), &mut self.keys))
@@ -112,9 +117,10 @@ impl RecordingTrack {
         loop {
             let counter = HlsProgress::default();
             let result =
-                timeout(Duration::from_secs(20), fetch_part(client, &grabber.request, part, &self.scratch, &counter, &self.keys)).await;
+                timeout(Duration::from_secs(20), fetch_part(client, &grabber.request, part, path, &counter, &self.keys)).await;
             let error = match result {
                 Ok(Ok(n)) => return Ok(n),
+                Ok(Err(PartError::Expired(error))) => return Err(Box::new(error)),
                 Ok(Err(PartError::Stop(why))) => return Err(why.into()),
                 Ok(Err(PartError::Retry(why))) => why,
                 Err(_) => "Live segment request timed out.".to_owned(),
@@ -145,8 +151,8 @@ impl RecordingTrack {
         fs::remove_file(source)
     }
 
-    fn append(&mut self, grabber: &HLSGrabber, bytes: u64) -> Result<(), BoxError> {
-        Self::copy_finished(&self.scratch, &mut self.file)?;
+    fn append(&mut self, grabber: &HLSGrabber, path: &Path, bytes: u64) -> Result<(), BoxError> {
+        Self::copy_finished(path, &mut self.file)?;
         grabber.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
         Ok(())
     }
@@ -199,6 +205,7 @@ impl RecordingTrack {
             let wait = Duration::from_millis(part.ms.saturating_mul(4).clamp(2000, 10000));
             let bytes = match timeout(wait, fetch).await {
                 Ok(Ok(n)) => n,
+                Ok(Err(PartError::Expired(error))) => return Err(Box::new(error)),
                 Ok(Err(PartError::Stop(error))) => return Err(error.into()),
                 _ if self.playlist.live || i < self.playlist.segments.len() => break,
                 Ok(Err(PartError::Retry(error))) => return Err(error.into()),
@@ -235,8 +242,9 @@ impl RecordingTrack {
         if received_all && self.prefix.ms.abs_diff(ms) <= self.prefix.count as u64 && ms > 0 {
             self.commit_prefix()?;
         } else {
-            let bytes = self.fetch(grabber, client, &parent).await?;
-            self.append(grabber, bytes)?;
+            let path = self.scratch.with_extension("media");
+            let bytes = self.fetch(grabber, client, &parent, &path).await?;
+            self.append(grabber, &path, bytes)?;
             let prefix = std::mem::take(&mut self.prefix);
             fs::remove_file(self.scratch.with_extension("prefix"))?;
             grabber.progress.bytes.fetch_sub(prefix.bytes, Ordering::Relaxed);
@@ -258,15 +266,17 @@ impl RecordingTrack {
     // change of a signed URL can still refer to the existing header.
     async fn begin_segment(&mut self, index: usize, grabber: &HLSGrabber, client: &Client) -> Result<bool, BoxError> {
         let map = self.playlist.map_at(index);
-        let boundary = (index == 0 && self.playlist.begins_section) || self.playlist.map_changes.contains_key(&index);
+        let boundary = self.pending_boundary || (index == 0 && self.playlist.begins_section) || self.playlist.map_changes.contains_key(&index);
         if !boundary && self.active_map.as_ref() == map {
-            return Ok(self.last.is_none());
+            return Ok(self.last.is_none() || self.section_ms.is_empty());
         }
         let init = map.cloned().ok_or("The broadcast switched to a different media format.")?;
-        let bytes = self.fetch(grabber, client, &init).await?;
+        let path = self.scratch.clone();
+        let bytes = self.fetch(grabber, client, &init, &path).await?;
         let digest = self.header_digest()?;
         self.active_map = Some(init);
-        if self.last.is_some() {
+        self.pending_boundary = false;
+        if self.last.is_some() && !self.section_ms.is_empty() {
             if !boundary && self.init_digest == Some(digest) {
                 fs::remove_file(&self.scratch)?;
                 return Ok(false);
@@ -278,7 +288,7 @@ impl RecordingTrack {
             self.file = File::create_new(self.scratch.with_file_name(name))?;
         }
         self.init_digest = Some(digest);
-        self.append(grabber, bytes)?;
+        self.append(grabber, &path, bytes)?;
         Ok(true)
     }
 
@@ -287,19 +297,50 @@ impl RecordingTrack {
             let snapshot = std::mem::take(&mut self.playlist);
             return self.consume_dash(grabber, client, snapshot).await;
         }
-        self.consume_window(grabber, client, self.first_new()?).await
+        match self.consume_window(grabber, client, self.first_new()?).await {
+            Err(error) if error.is::<renewal::Expired>() && self.playlist.parent.is_some() => {
+                // One renewal per failed window. Reuse the cursor of the
+                // last committed piece, including any staged partial prefix.
+                self.playlist = self.renew(grabber, client).await?;
+                self.consume_window(grabber, client, self.first_new()?).await
+            }
+            result => result,
+        }
+    }
+
+    async fn renew(&self, grabber: &HLSGrabber, client: &Client) -> Result<MediaPlaylist, BoxError> {
+        let parent = self.playlist.parent.as_ref().ok_or("The selected live track has no master playlist.")?;
+        let mut next = timeout(Duration::from_secs(20), parent.refresh(grabber, client, &self.playlist, self.stream))
+            .await.map_err(|_| "The live playlist renewal timed out.")??;
+        if next.partial.skipped && next.init.is_none() && !next.begins_section {
+            next.init.clone_from(&self.active_map);
+        }
+        Ok(next)
     }
 
     async fn consume_window(&mut self, grabber: &HLSGrabber, client: &Client, index: usize) -> Result<(), BoxError> {
         for i in index..self.playlist.segments.len() {
+            if self.playlist.gaps.contains(&i) {
+                // A GAP still occupies a media sequence number. Do not
+                // request its bytes, even if there are staged earlier parts.
+                self.commit_prefix()?;
+                self.gaps += 1;
+                self.last = Some(self.playlist.segments[i].clone());
+                self.next = self.playlist.sequence.and_then(|n| n.checked_add(i as u64 + 1));
+                self.pending_boundary |= (i == 0 && self.playlist.begins_section) || self.playlist.map_changes.contains_key(&i);
+                continue;
+            }
             if self.prefix.count > 0 {
                 self.finish_parent(i, grabber, client).await?;
                 continue;
             }
-            let new_section = self.begin_segment(i, grabber, client).await?;
+            // Stage media before committing a new header. An expired
+            // segment can now be retried without writing its header twice.
+            let path = self.scratch.with_extension("media");
             let part = self.playlist.segments[i].clone();
-            let bytes = self.fetch(grabber, client, &part).await?;
-            self.append(grabber, bytes)?;
+            let bytes = self.fetch(grabber, client, &part, &path).await?;
+            let new_section = self.begin_segment(i, grabber, client).await?;
+            self.append(grabber, &path, bytes)?;
             self.last = Some(part);
             self.next = self.playlist.sequence.and_then(|first| first.checked_add(i as u64 + 1));
             self.next_tick = self.playlist.dash.as_ref().and_then(|w| w.starts.get(i + 1).copied().or(w.end));
@@ -387,6 +428,13 @@ impl RecordingTrack {
         let (text, base) = loop {
             match timeout(Duration::from_secs(15), fetch_if_playlist(&grabber.request, client, source)).await {
                 Ok(Ok(Some(text))) => break text,
+                Ok(Ok(None)) | Ok(Err(_)) if self.playlist.parent.is_some() && tries == 0 => {
+                    // An expired URL can return an HTML error page with
+                    // status 200. Ask the parent once before retrying.
+                    if let Ok(next) = self.renew(grabber, client).await {
+                        return self.update(grabber, client, next).await;
+                    }
+                }
                 Ok(Ok(None)) => return Err("The live address stopped returning a playlist.".into()),
                 Ok(Err(e)) if tries >= 2 => return Err(e),
                 Err(_) if tries >= 2 => return Err("The live playlist timed out.".into()),
@@ -399,6 +447,7 @@ impl RecordingTrack {
         let mut next = media_playlist(&expanded, &base)?;
         next.source.clone_from(&self.playlist.source);
         next.imports = self.playlist.imports.clone();
+        next.parent.clone_from(&self.playlist.parent);
         if next.partial.skipped && next.init.is_none() && !next.begins_section {
             next.init.clone_from(&self.active_map);
         }
@@ -593,6 +642,10 @@ impl HLSGrabber {
         let has_audio = sound.as_ref().is_some_and(|t| !t.section_ms.is_empty());
         if sound.is_some() && !has_audio {
             self.note("Recording ended before the first complete audio segment. Saved video only.".into());
+        }
+        let gaps = picture.gaps + sound.as_ref().map_or(0, |t| t.gaps);
+        if gaps > 0 {
+            self.note(format!("Skipped {gaps} unavailable HLS segment(s) marked by the playlist."));
         }
         let video_ms = std::mem::take(&mut picture.section_ms);
         let audio_ms = sound.as_mut().map(|track| std::mem::take(&mut track.section_ms)).unwrap_or_default();

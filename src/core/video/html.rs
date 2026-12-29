@@ -67,23 +67,85 @@ fn iso_time(s: &str) -> u64 {
     total.round() as u64
 }
 
+fn values(value: &Value) -> &[Value] {
+    value.as_array().map_or_else(|| std::slice::from_ref(value), |items| items.as_slice())
+}
+
+fn schema_type(value: &str, kind: &str) -> bool {
+    value.strip_prefix("https://schema.org/").or_else(|| value.strip_prefix("http://schema.org/"))
+        .unwrap_or(value).eq_ignore_ascii_case(kind)
+}
+
+fn typed(data: &Value, kind: &str) -> bool {
+    values(&data["@type"]).iter().take(8).filter_map(Value::as_str).any(|s| schema_type(s, kind))
+}
+
+fn protected(data: &Value) -> bool {
+    ["drm", "encrypted", "has_drm", "licenseUrl", "keySystems"].iter()
+        .any(|key| data.get(*key).is_some_and(|v| !v.is_null() && v != false && v != ""))
+}
+
+// Only declarations pointing at actual media are considered. A .php URL
+// needs an explicit video type and still goes through the normal URL checks.
+fn declared(v: &mut Video, base: &Url, address: &str, mime: &str, direct: bool) {
+    if v.variants.len() >= 128 {
+        return;
+    }
+    let Some(url) = related(base, address).filter(|u| u != base) else { return };
+    let ext = url_type(&url);
+    let mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let stream = super::discover::manifest_type(&mime);
+    let video = matches!(mime.as_str(), "video/mp4" | "video/webm" | "video/ogg" | "video/quicktime" | "video/x-matroska");
+    let opaque = matches!(ext.as_str(), "" | "php" | "asp" | "aspx" | "ashx" | "cgi" | "jsp" | "do" | "svc" | "bin" | "dat");
+    // Preserve direct extensionless VideoObject sources even when
+    // the page omits the optional encodingFormat.
+    let explicit = direct && mime.is_empty() && ext.is_empty();
+    if !(explicit || media_extension(&ext) || opaque && (stream || video)) || ext == "ts"
+        || mime.starts_with("audio/") || mime.starts_with("image/") || matches!(mime.as_str(), "text/html" | "application/json")
+    {
+        return;
+    }
+    let mut choice = variant(url, false);
+    if choice.audio_only {
+        return;
+    }
+    choice.stream |= stream;
+    if opaque && video {
+        choice.ext = match mime.as_str() {
+            "video/webm" => "webm",
+            "video/quicktime" => "mov",
+            "video/x-matroska" => "mkv",
+            "video/ogg" => "ogv",
+            _ => "mp4",
+        }.into();
+    }
+    v.variants.push(choice);
+}
+
 fn json_ld(data: &Value, base: &Url, videos: &mut Vec<Video>, depth: u8) {
-    if depth > 8 || videos.len() >= MAX_ENTRIES {
+    if depth > 8 || videos.len() >= MAX_ENTRIES || (!data.is_array() && (!data.is_object() || protected(data))) {
         return;
     }
     if let Some(items) = data.as_array() {
         for item in items.iter().take(MAX_ENTRIES) {
             json_ld(item, base, videos, depth + 1);
         }
-    } else if data["@type"] == "VideoObject" {
+    } else if typed(data, "VideoObject") {
         let mut v = Video::for_page(base);
-        if let Some(url) = data["contentUrl"].as_str().and_then(|s| related(base, s)) {
-            v.variants.push(variant(url, false));
-        } else if let Some(url) = data["url"].as_str().and_then(|s| related(base, s)).filter(|u| u != base) {
+        let encodings = ["encoding", "associatedMedia"].into_iter()
+            .flat_map(|key| values(&data[key]).iter().take(32))
+            .filter(|item| item.is_object() && !protected(item) &&
+                (item["@type"].is_null() || typed(item, "MediaObject") || typed(item, "VideoObject")));
+        for (index, item) in std::iter::once(data).chain(encodings).enumerate() {
+            let mime = item["encodingFormat"].as_str().unwrap_or_default();
+            for link in values(&item["contentUrl"]).iter().take(8).filter_map(Value::as_str) {
+                declared(&mut v, base, link, mime, index == 0);
+            }
+        }
+        if v.variants.is_empty() {
+            let Some(url) = data["url"].as_str().and_then(|s| related(base, s)).filter(|u| u != base) else { return };
             v.info.page = url.to_string();
             v.deferred = true;
-        } else {
-            return;
         }
         v.info.title = data["name"].as_str().unwrap_or("").to_string();
         v.info.channel = data["author"]["name"].as_str().or_else(|| data["author"].as_str()).unwrap_or("").to_string();
@@ -95,8 +157,8 @@ fn json_ld(data: &Value, base: &Url, videos: &mut Vec<Video>, depth: u8) {
             .unwrap_or_default();
         v.info.duration = iso_time(data["duration"].as_str().unwrap_or_default());
         videos.push(v);
-    } else if data.is_object() {
-        for child in ["@graph", "video", "itemListElement", "item", "mainEntity"] {
+    } else {
+        for child in ["@graph", "video", "itemListElement", "item", "mainEntity", "hasPart", "subjectOf", "encoding"] {
             if let Some(item) = data.get(child) {
                 json_ld(item, base, videos, depth + 1);
             }
@@ -109,6 +171,8 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
     let mut videos = Vec::new();
     let mut active = None;
     let mut open_graph = Video::for_page(base);
+    let mut hints = Vec::new();
+    let mut scopes: Vec<(String, bool)> = Vec::new();
     let mut pos = 0;
     let mut origin = base.clone();
     while let Some(index) = text[pos..].find('<') {
@@ -129,6 +193,9 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
         let (attrs, next) = attributes(text, pos + n);
         pos = next;
         if closing {
+            if let Some(i) = scopes.iter().rposition(|(name, _)| name == &tag) {
+                scopes.truncate(i);
+            }
             if matches!(tag.as_str(), "video" | "audio") {
                 active = None;
             }
@@ -136,6 +203,38 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
         }
         if videos.len() >= MAX_ENTRIES && active.is_none() {
             break;
+        }
+        // Follow only the nearest itemscope. Ignore a nested image,
+        // author or other object's contentUrl, even inside a VideoObject.
+        let video_scope = if attrs.iter().any(|(name, _)| name == "itemscope") {
+            get(&attrs, "itemtype").split_whitespace().any(|s| schema_type(s, "VideoObject"))
+        } else {
+            scopes.last().is_some_and(|(_, video)| *video)
+        };
+        if (video_scope || !scopes.is_empty()) && !matches!(tag.as_str(),
+            "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
+        {
+            if scopes.len() < 64 {
+                scopes.push((tag.clone(), video_scope));
+            } else {
+                scopes.clear();
+            }
+        }
+        let preload = tag == "link" && get(&attrs, "as").eq_ignore_ascii_case("video")
+            && get(&attrs, "rel").split_whitespace().any(|s| s.eq_ignore_ascii_case("preload"));
+        let content = video_scope && get(&attrs, "itemprop").split_whitespace().any(|s| s.eq_ignore_ascii_case("contentUrl"));
+        if (preload || content) && hints.len() < MAX_ENTRIES {
+            let link = match tag.as_str() {
+                "link" | "a" => get(&attrs, "href"),
+                "video" | "source" => get(&attrs, "src"),
+                "meta" => get(&attrs, "content"),
+                _ => "",
+            };
+            let mut v = Video::for_page(base);
+            declared(&mut v, &origin, link, get(&attrs, "type"), false);
+            if !v.variants.is_empty() {
+                hints.push(v);
+            }
         }
         match tag.as_str() {
             "script" | "style" | "title" | "textarea" => {
@@ -216,6 +315,7 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
     }
     open_graph.info.title.clear();
     videos.push(open_graph);
+    videos.extend(hints);
     let mut seen = HashSet::new();
     videos.retain_mut(|v| {
         v.variants.retain(|c| seen.insert(c.url.clone()));

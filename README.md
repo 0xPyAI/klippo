@@ -362,9 +362,19 @@ button. If Klippo is still checking a playlist you know is live, you can
 select **Record live HLS or DASH** in **Download File Info**. The
 1.9.4 installer calls this option **Record as live HLS**.
 
-If the playlist skips ahead, Klippo keeps the complete segments it received
-and shows a warning. If the audio and video cannot be joined, Klippo tries
-to keep the original tracks as separate files.
+With desktop build `2026122905` or later, a live HLS recording can follow
+a renewed video or audio link. Open the master playlist or select a quality
+from it in the browser. If a track expires, Klippo can ask that master for
+a unique replacement with the same address path and track identifiers.
+When the original master has expired or the match is ambiguous, Klippo
+cannot renew the link automatically.
+
+Klippo skips full segments explicitly marked `#EXT-X-GAP` in finished and
+live HLS playlists and reports the missing segments. The saved file will
+lack that material. If the playlist jumps ahead without marking a gap,
+Klippo keeps the complete segments it received and shows a warning.
+If the audio and video cannot be joined, Klippo tries to keep the original
+tracks as separate files.
 
 Recordings start immediately and cannot be queued or resumed. **Record again**
 starts a new recording near the current broadcast position. YouTube live
@@ -389,7 +399,7 @@ end it early with a warning.
 
 ### Record one player
 
-In extension build `2026122904`, play a video you have permission to save.
+In extension build `2026122905`, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
@@ -525,19 +535,24 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122904`. The **1.9.4 installer and release ZIPs** include
+uses build `2026122905`. The **1.9.4 installer and release ZIPs** include
 an older extension. Reload the updated extension and refresh existing
 video tabs. The new browser controls work with the 1.9.4 desktop app.
 **HLS variable imports, changing initialization files and advanced DASH
 features need an updated desktop app.** Build `2026122904` adds low-latency
 HLS parts, named HLS cameras in the desktop picker and recording across
 multiple live DASH periods.
+Build `2026122905` adds live HLS link renewal, declared gap handling,
+DASH camera selection, mirror fallback and numbered segment limits.
+These desktop changes are available in source. Reloading the extension
+alone does not update the installed desktop app.
 
 - When an HLS master offers multiple camera angles, choose the camera by
   name and quality. Klippo keeps the associated audio group. If the player
   renews a signed master or media link, the extension updates matching
-  choices and rejects obsolete ones. Play the video again if the site
-  has not issued a replacement.
+  choices and rejects obsolete ones. Two direct clips with different
+  tokens and no stable asset ID stay separate, even at the same size
+  and quality. Play the video again if the site has not issued a replacement.
 - HLS playlists can define names and values, read query parameters and
   import values into child playlists. Signed addresses use the final
   playlist location after redirects. When the initialization file changes
@@ -545,6 +560,12 @@ multiple live DASH periods.
   segments it describes and uses **FFmpeg** to join compatible sections.
   Range estimates count each header used by the transfer. If joining a
   live recording fails, Klippo tries to keep the sections separately.
+- For a multi-camera DASH video, choose the camera name as well as the
+  quality. A board and a presenter can both be 720p. Klippo matches
+  the selected viewpoint across periods. For streams with alternate
+  `BaseURL` locations, Klippo can try up to eight locations and reuse a
+  working one for the same track. A numbered template with
+  `startNumber="7"` and `endNumber="8"` stops after segments 7 and 8.
 - For a finished DASH video split across periods, Klippo selects compatible
   tracks for the whole video. It calculates transfer estimates using the
   duration and bitrate of each period. **FFmpeg** joins the local periods
@@ -561,10 +582,14 @@ multiple live DASH periods.
   open video tabs.
 - **Before playback**, open **Klippo Integration** and enable **Show media**.
   Klippo can find video links in page and iframe metadata, JSON player
-  settings and eligible GET or POST player responses, including nested
-  lesson and GraphQL results such as `getLesson`, `getVideo` and
-  `lessonById`. Klippo reads the response without replaying
-  a form or sending its body to the desktop app. Choose **Check** beside
+  settings and eligible GET or POST player responses. It recognizes
+  nested lessons and incremental or multipart GraphQL results from
+  operations such as `getLesson`, `getVideo` and `lessonById`. A player
+  can declare a video type for a link such as `/watch.php?id=42`.
+  **Find videos** and the extension also read nested JSON-LD video
+  encodings, VideoObject microdata and explicit video preloads.
+  The extension never replays a form or sends its body to the desktop
+  app. Choose **Check** beside
   **From page** or **Embedded player**, review the result and choose
   **Download**. Checks omit cookies and refuse redirects. A check
   may fail if the site requires a session. Try playing the video instead.
@@ -572,17 +597,21 @@ multiple live DASH periods.
   `.m3u` responses and can identify HLS and DASH by their contents even
   when the filename or server type gives no clue. It can reuse the
   playlist the page read to find qualities without requesting a one-use
-  link again. The chosen media still needs a working download address.
+  link again. This includes DASH manifests that a player reads as XML
+  documents. The chosen media still needs a working download address.
 - On pages with several videos, hover over the one you want. The bar
   matches observed segments to HLS variables and DASH templates or lists.
-  It can follow cloned Fetch responses and streamed chunks into the player.
+  It can follow cloned Fetch responses, Blob reads, explicit buffer
+  slices, stream pipelines and a new `Response` made from a known stream.
+  Independently rebuilt bytes can still require a manual choice.
   A shared intro or advertisement cannot decide which playlist to save.
   If several players could own a stream, review the choice or play a
   little longer. **Show media** lists the whole tab.
 - The extension checks MP4 and WebM headers in player responses, including
   unnamed addresses and `.php`, `.bin` or `.dat` endpoints. It can recognize
-  large leading MP4 indexes and padding up to a 4 MiB inspection limit,
-  and combine separate header and index observations for the same file.
+  leading padding before the MP4 brand, large indexes and classic MOV
+  files without a brand header. It checks up to 4 MiB at the start
+  and can combine header and index observations for the same file.
   Audio matching checks the frame, name, duration, container and any
   conflicting lesson, recording, course, file or asset IDs.
 - Choose **Save local video** for a complete, unprotected MP4 or WebM held
@@ -1186,14 +1215,17 @@ instead of doing them.
   ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
   retry and resume, popup controls, presets, player matching, local files,
-  nested player responses, signed link renewal, split MP4 ranges,
+  multipart lesson responses, XML documents, camera selection, signed
+  link renewal, padded MP4 and MOV files, split MP4 ranges,
   worker, canvas and tab recording,
   canceled saves and disk writes beyond the memory limit.
 - The Rust media tests serve local HLS and DASH fixtures. With FFmpeg
   and FFprobe available, they verify audio and video across separate DASH
   periods, across HLS initialization changes and after the final live
   manifest update. Tests compare the saved bytes when HLS parts repeat,
-  expire or get replaced by a complete segment.
+  expire or get replaced by a complete segment. Local fixtures also
+  exercise HLS renewal after HTTP 403, declared gaps, DASH fallback
+  between locations and inclusive segment numbering.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS, live recording and chapter export. The media tests use local synthetic

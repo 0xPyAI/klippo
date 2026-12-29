@@ -129,7 +129,7 @@ impl Mpd {
                     && r.is_mp4() == first.is_mp4()
                     && (r.codecs.is_empty() || primary.is_empty() || codec(r) == primary)
                     && if first.is_video() {
-                        r.is_video() && r.height == first.height && r.width == first.width
+                        r.is_video() && r.view == first.view && r.height == first.height && r.width == first.width
                     } else {
                         r.is_audio() && r.audio_lang() == first.audio_lang() && r.role == first.role
                     }
@@ -191,15 +191,9 @@ impl Mpd {
     }
 
     fn one_period(&self, rep: &Representation) -> Result<MediaPlaylist, BoxError> {
-        let mut base = Url::parse(&rep.base)?;
-        base.set_fragment(None);
         let segment = |u: &str, range: Option<&str>| -> Result<HlsSegment, BoxError> {
-            let url = if u.is_empty() { base.clone() } else { base.join(u)? };
-            if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
-                return Err("Invalid DASH media address.".into());
-            }
             let byte_range = range.map(|r| byte_range(Some(r)).ok_or("Invalid DASH byte range.")).transpose()?;
-            Ok(HlsSegment { url: url.into(), byte_range, key: None })
+            rep.base.segment(u, byte_range)
         };
         let mut media = MediaPlaylist { live: self.live, target_seconds: self.update_secs, ..Default::default() };
         let scale = rep.template.as_ref().map(|t| t.timescale).or_else(|| rep.list.as_ref().map(|l| l.timescale)).unwrap_or(1);
@@ -214,7 +208,7 @@ impl Mpd {
             period: self.period_id.clone(),
             start_ms,
             end_ms: (self.period_duration > 0.).then(|| ((self.period_start + self.period_duration) * 1000.).round() as u64),
-            format: format!("{:?}", (rep.is_webm(), codec, &rep.lang, &rep.role, rep.width, rep.height)),
+            format: format!("{:?}", (rep.is_webm(), codec, &rep.lang, &rep.role, &rep.view, rep.width, rep.height)),
             identity: format!("{:?}", (&rep.id, &rep.mime, &rep.codecs, scale, offset)),
             following: Vec::new(),
             starts: Vec::new(),
@@ -287,16 +281,27 @@ impl Mpd {
         let mut time = 0u64;
         let mut number = t.start_number;
         let scale = t.timescale as f64;
+        // endNumber is inclusive. Bound before discarding the older live
+        // window, also when there is no period duration to infer a count.
+        let limit = t.end_number.map(|end| {
+            end.checked_sub(t.start_number).and_then(|n| n.checked_add(1)).ok_or(INVALID)
+        }).transpose()?;
         if t.timeline.is_empty() {
+            // A bounded, number-only VOD template can enumerate its URLs
+            // even when no segment timing is provided.
+            if !self.live && t.duration.is_none() && t.media.as_deref().is_some_and(|s| s.contains("$Number") && !s.contains("$Time")) {
+                let count = limit.filter(|&n| n <= LIMIT as u64).ok_or(INVALID)?;
+                return Ok((0..count).map(|i| (number + i, 0, 0)).collect());
+            }
             let d = t.duration.filter(|&d| d != 0).ok_or(INVALID)?;
             let count = if self.live && !self.period_closed {
                 (self.available_seconds.ok_or(NO_WINDOW)? * scale / d as f64).floor() as u64
-            } else {
-                if self.period_duration <= 0. {
-                    return Err("Missing DASH period duration.".into());
-                }
+            } else if self.period_duration > 0. {
                 (self.period_duration * scale / d as f64).ceil() as u64
+            } else {
+                limit.ok_or("Missing DASH period duration.")?
             };
+            let count = count.min(limit.unwrap_or(u64::MAX));
             let first = if self.live { count.saturating_sub(32) } else { 0 };
             if count - first > LIMIT as u64 {
                 return Err(INVALID.into());
@@ -306,7 +311,7 @@ impl Mpd {
             }
             return Ok(out);
         }
-        for (i, &(start, d, r)) in t.timeline.iter().enumerate() {
+        'timeline: for (i, &(start, d, r)) in t.timeline.iter().enumerate() {
             if d == 0 || r < -1 {
                 return Err(INVALID.into());
             }
@@ -315,6 +320,10 @@ impl Mpd {
                     return Err(INVALID.into());
                 }
                 time = s;
+            }
+            let remaining = limit.map(|n| n.saturating_sub(number - t.start_number));
+            if remaining == Some(0) {
+                break;
             }
             let count = if r >= 0 {
                 r as u64 + 1
@@ -327,10 +336,13 @@ impl Mpd {
             } else if self.live && !self.period_closed {
                 let now = (self.available_seconds.ok_or(NO_WINDOW)? * scale) as u64;
                 now.saturating_add(t.offset).saturating_sub(time) / d
+            } else if self.period_duration <= 0. {
+                remaining.ok_or(INVALID)?
             } else {
                 let end = (self.period_duration * scale).round() as u64;
                 end.checked_add(t.offset).and_then(|n| n.checked_sub(time)).ok_or(INVALID)?.div_ceil(d)
             };
+            let count = count.min(remaining.unwrap_or(u64::MAX));
             if let Some(length) = list_len {
                 if count > (length as u64).saturating_sub(number - t.start_number) {
                     return Err(INVALID.into());
@@ -348,6 +360,9 @@ impl Mpd {
             }
             for _ in 0..take {
                 out.push((number, time, d));
+                if Some(number) == t.end_number {
+                    break 'timeline;
+                }
                 time = time.checked_add(d).ok_or(INVALID)?;
                 number = number.checked_add(1).ok_or(INVALID)?;
             }
@@ -529,6 +544,38 @@ mod tests {
         let second = &mpd.representations[1].template.as_ref().unwrap().timeline;
         assert_eq!(first.len(), 12000);
         assert!(Arc::ptr_eq(first, second));
+    }
+
+    #[test]
+    fn bounded_number_only_templates_need_no_duration_and_zero_is_a_valid_start() {
+        let mpd = read(r#"<MPD><Period><AdaptationSet contentType="video">
+            <SegmentTemplate startNumber="0" endNumber="1"/><Representation height="720">
+            <SegmentTemplate media="clip-$Number$.mp4"/></Representation></AdaptationSet></Period></MPD>"#);
+        let p = mpd.playlist(&mpd.representations[0]).unwrap();
+        assert_eq!(p.segments.len(), 2);
+        assert!(p.segments[0].url.ends_with("/clip-0.mp4"));
+        assert!(p.segments[1].url.ends_with("/clip-1.mp4"));
+    }
+
+    #[test]
+    fn end_number_includes_the_terminal_segment_and_bounds_inherited_timelines() {
+        for duration in ["", "mediaPresentationDuration=\"PT12S\""] {
+            for timeline in ["", "<SegmentTimeline><S d=\"2\" r=\"-1\"/></SegmentTimeline>",
+                "<SegmentTimeline><S d=\"2\" r=\"4\"/><S d=\"4\"/></SegmentTimeline>"] {
+                let mpd = read(&format!(r#"<MPD {duration}><Period><AdaptationSet contentType="video">
+                    <SegmentTemplate duration="2" startNumber="7" endNumber="8">{timeline}</SegmentTemplate>
+                    <Representation height="720"><SegmentTemplate media="$Number$.m4s"/></Representation>
+                    </AdaptationSet></Period></MPD>"#));
+                let p = mpd.playlist(&mpd.representations[0]).unwrap();
+                assert_eq!(p.segments.len(), 2);
+                assert!(p.segments[0].url.ends_with("/7.m4s"));
+                assert!(p.segments[1].url.ends_with("/8.m4s"));
+            }
+        }
+        let mpd = read(r#"<MPD><Period><AdaptationSet contentType="video">
+            <SegmentTemplate startNumber="7" endNumber="6" duration="1" media="$Number$"/>
+            <Representation height="360"/></AdaptationSet></Period></MPD>"#);
+        assert!(mpd.playlist(&mpd.representations[0]).is_err());
     }
 
     #[test]

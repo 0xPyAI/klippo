@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ mod live;
 mod partial;
 pub(crate) use partial::playlist_url;
 mod periods;
+mod renewal;
+use renewal::Parent;
 pub(crate) mod variables;
 use variables::Definitions;
 
@@ -42,6 +44,7 @@ pub struct HlsSegment {
     pub byte_range: Option<(u64, u64)>,
     /// AES-128 key when the segment is encrypted (`#EXT-X-KEY:METHOD=AES-128`).
     pub key: Option<SegmentKey>,
+    pub(crate) mirrors: Option<Arc<dash::Mirrors>>,
 }
 
 /// Where the AES-128 key of a segment is, and its IV.
@@ -85,6 +88,10 @@ pub struct MediaPlaylist {
     pub(crate) begins_section: bool,
     /// Each index identifies a full segment, or the unfinished one at the edge.
     pub(crate) partial: partial::LowLatency,
+    // Preserve the playlist's sequence, ranges and map positions even when
+    // a segment was explicitly declared unavailable.
+    pub(crate) gaps: BTreeSet<usize>,
+    pub(crate) parent: Option<Arc<Parent>>,
     pub segments: Vec<HlsSegment>,
     /// The playlist is still growing.
     pub live: bool,
@@ -292,7 +299,7 @@ impl HlsControl {
 
 /// The separate audio of a video: an address still to read, or DASH segments.
 enum AudioSource {
-    Url(String, Definitions),
+    Url(String, Definitions, Option<Arc<Parent>>),
     Segments(Box<MediaPlaylist>),
 }
 
@@ -443,7 +450,7 @@ impl HLSGrabber {
     /// Media segment URLs of the playlist (the best variant of a master playlist).
     pub async fn fetch_playlist(&self) -> Result<Vec<String>, BoxError> {
         let playlist = self.resolve_playlist().await?;
-        Ok(playlist.segments.into_iter().map(|s| s.url).collect())
+        Ok(playlist.segments.into_iter().enumerate().filter_map(|(i, s)| (!playlist.gaps.contains(&i)).then_some(s.url)).collect())
     }
 
     pub async fn resolve_playlist(&self) -> Result<MediaPlaylist, BoxError> {
@@ -473,10 +480,11 @@ impl HLSGrabber {
     /// (`#audio=es` chooses the language). The tracks are the stream's audio
     /// and subtitle choices.
     async fn resolve_source(&self, client: &Client, url: &str) -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
-        self.resolve_with_parent(client, url, Definitions::new()).await
+        let master = self.master_url.as_ref().filter(|m| *m != url).map(|m| Parent::new(m.clone(), Definitions::new()));
+        self.resolve_with_parent(client, url, Definitions::new(), master).await
     }
 
-    async fn resolve_with_parent(&self, client: &Client, url: &str, mut parent: Definitions)
+    async fn resolve_with_parent(&self, client: &Client, url: &str, mut parent: Definitions, mut master: Option<Arc<Parent>>)
         -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
         let mut url = url.to_string();
         let mut audio = None;
@@ -484,7 +492,7 @@ impl HLSGrabber {
         // Master playlists can nest; three levels is plenty.
         for _ in 0..3 {
             let Some((text, parsed)) = fetch_if_playlist(&self.request, client, &url).await? else {
-                return Ok((MediaPlaylist { segments: vec![HlsSegment { url, byte_range: None, key: None }], ..Default::default() }, audio, found));
+                return Ok((MediaPlaylist { segments: vec![HlsSegment { url, mirrors: None, byte_range: None, key: None }], ..Default::default() }, audio, found));
             };
             if dash::looks_like_mpd(&text) {
                 let (video, audio, tracks) = self.dash_tracks(&text, &parsed, &url)?;
@@ -502,15 +510,21 @@ impl HLSGrabber {
             let (expanded, defs) = variables::expand(&text, &parsed, &parent)?;
             match parse_expanded(&expanded, &parsed, &self.audio_langs, None)? {
                 Playlist::Master { video, audio: a, tracks } => {
+                    master = Some(Parent::new(url, parent));
                     url = video;
                     parent = defs;
-                    audio = audio.or_else(|| a.map(|url| AudioSource::Url(url, parent.clone())));
+                    audio = audio.or_else(|| a.map(|url| AudioSource::Url(url, parent.clone(), master.clone())));
                     if found == StreamTracks::default() {
                         found = tracks;
                     }
                 }
                 Playlist::Media(mut media) => {
                     media.finish_parts()?;
+                    if !media.live && !media.gaps.is_empty() {
+                        self.note(format!("Skipped {} unavailable HLS segment(s) marked by the playlist.", media.gaps.len()));
+                        media.omit_gaps();
+                    }
+                    media.parent = master;
                     // Let the original address issue a new redirect on reload.
                     media.source = url;
                     media.imports = parent;
@@ -644,9 +658,9 @@ impl HLSGrabber {
                 audio_url = Some(track.url.clone());
             }
         }
-        let audio = match audio_url.map(|url| AudioSource::Url(url, Definitions::new())).or(master_audio) {
-            Some(AudioSource::Url(url, imports)) => Some(tokio::select! {
-                p = self.resolve_with_parent(&client, &url, imports) => p?.0,
+        let audio = match audio_url.map(|url| AudioSource::Url(url, Definitions::new(), video.parent.clone())).or(master_audio) {
+            Some(AudioSource::Url(url, imports, master)) => Some(tokio::select! {
+                p = self.resolve_with_parent(&client, &url, imports, master) => p?.0,
                 _ = &mut stopped => return Err(Box::new(DownloadStopped)),
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
             }),
@@ -662,6 +676,9 @@ impl HLSGrabber {
         }
         if audio.as_ref().is_some_and(|a| a.partial.skipped) {
             return Err("This HLS update omits earlier audio. Open the full playlist to save it.".into());
+        }
+        if audio.as_ref().is_some_and(|a| !a.live && a.segments.is_empty()) {
+            return Err("The audio playlist has no available segments.".into());
         }
         if video.live || audio.as_ref().is_some_and(|a| a.live) {
             return Err(LIVE_STREAM.into());
@@ -741,6 +758,7 @@ impl HLSGrabber {
                             progress.finish_part(stream, idx, received);
                             return Ok(());
                         }
+                        Err(PartError::Expired(e)) => return Err(format!("Segment {label} failed: {e}")),
                         Err(PartError::Stop(e)) => return Err(format!("Segment {label} failed: {e}")),
                         Err(PartError::Retry(e)) => last_err = e,
                     }
@@ -969,6 +987,7 @@ fn with_extension(path: &Path, ext: &str) -> PathBuf {
 }
 
 enum PartError {
+    Expired(renewal::Expired),
     Stop(String),
     Retry(String),
 }
@@ -989,7 +1008,32 @@ async fn fetch_part(
     progress: &HlsProgress,
     keys: &HashMap<String, [u8; 16]>,
 ) -> Result<u64, PartError> {
-    let mut req = request.get(client, &part.url);
+    let Some(mirrors) = &part.mirrors else {
+        return fetch_at(client, request, part, &part.url, path, progress, keys).await;
+    };
+    let mut failure = PartError::Stop("No usable DASH mirror.".into());
+    for (index, url) in mirrors.candidates() {
+        match fetch_at(client, request, part, url.as_str(), path, progress, keys).await {
+            Ok(bytes) => {
+                mirrors.succeeded(index);
+                return Ok(bytes);
+            }
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
+async fn fetch_at(
+    client: &Client,
+    request: &RequestOptions,
+    part: &HlsSegment,
+    url: &str,
+    path: &Path,
+    progress: &HlsProgress,
+    keys: &HashMap<String, [u8; 16]>,
+) -> Result<u64, PartError> {
+    let mut req = request.get(client, url);
     let range = if let Some((start, len)) = part.byte_range {
         let end = len.checked_sub(1).and_then(|n| start.checked_add(n)).ok_or_else(|| PartError::Stop("Invalid byte range".into()))?;
         req = req.header(RANGE, format!("bytes={start}-{end}"));
@@ -997,12 +1041,19 @@ async fn fetch_part(
     } else {
         None
     };
-    let resp = req.send().await.map_err(|e| http::describe_error(&e))?;
+    let resp = if part.mirrors.is_some() {
+        tokio::time::timeout(Duration::from_secs(5), req.send()).await.map_err(|_| PartError::Retry("DASH mirror timed out.".into()))?
+    } else {
+        req.send().await
+    }.map_err(|e| http::describe_error(&e))?;
     if matches!(resp.status().as_u16(), 401 | 403 | 410) {
-        return Err(PartError::Stop(format!("HTTP {}. Refresh the download address.", resp.status().as_u16())));
+        return Err(PartError::Expired(renewal::Expired(format!("HTTP {}. Refresh the download address.", resp.status().as_u16()))));
     }
     if !resp.status().is_success() {
         return Err(PartError::Retry(format!("HTTP {}", resp.status().as_u16())));
+    }
+    if let Some(reason) = http::unexpected_page(false, true, &resp) {
+        return Err(PartError::Expired(renewal::Expired(reason.to_owned())));
     }
     if range.is_some() {
         let actual = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range);
@@ -1019,6 +1070,9 @@ async fn fetch_part(
     let result: Result<(), String> = async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| http::describe_error(&e))?;
+            if received == 0 && http::html_prefix(&chunk) {
+                return Err("The media address returned a webpage.".into());
+            }
             if part.key.is_some() {
                 encrypted.extend_from_slice(&chunk);
             } else {
@@ -1131,6 +1185,7 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
     let mut pending_map = None;
     let mut discontinuity = false;
     let mut pending_range: Option<String> = None;
+    let mut gap = false;
     let mut next_offset = 0u64;
     let mut sequence = 0u64;
     let mut ended = false;
@@ -1221,12 +1276,14 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
                 // SAMPLE-AES and key systems such as FairPlay are DRM.
                 return Err(format!("This HLS stream is DRM-protected ({}) and cannot be downloaded", method).into());
             }
+        } else if line == "#EXT-X-GAP" {
+            gap = true;
         } else if line == "#EXT-X-DISCONTINUITY" {
             discontinuity = true;
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             let uri = attr_value(attrs, "URI").filter(|s| !s.is_empty()).ok_or("The HLS initialization section has no address.")?;
             let byte_range = attr_value(attrs, "BYTERANGE").map(|r| parse_byte_range(&r, 0).ok_or("Invalid map range")).transpose()?;
-            pending_map = Some(HlsSegment { url: base.join(&uri)?.to_string(), byte_range, key: key_for(&key, sequence) });
+            pending_map = Some(HlsSegment { url: base.join(&uri)?.to_string(), mirrors: None, byte_range, key: key_for(&key, sequence) });
         } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             pending_range = Some(spec.to_string());
         } else if line.starts_with('#') {
@@ -1240,7 +1297,10 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
                 next_offset = offset.checked_add(len).ok_or("Invalid segment range")?;
             }
             media.apply_map(&mut pending_map, &mut discontinuity)?;
-            media.segments.push(HlsSegment { url, byte_range, key: key_for(&key, sequence) });
+            if std::mem::take(&mut gap) {
+                media.gaps.insert(media.segments.len());
+            }
+            media.segments.push(HlsSegment { url, mirrors: None, byte_range, key: key_for(&key, sequence) });
             media.durations_ms.push(std::mem::take(&mut segment_ms));
             sequence = sequence.checked_add(1).ok_or("Invalid segment sequence")?;
         }
@@ -1342,7 +1402,7 @@ mod tests {
             assert!(socket.read(&mut buf).await.unwrap() > 0);
             socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/9\r\n\r\nabc").await.unwrap();
         });
-        let part = HlsSegment { url, byte_range: Some((3, 3)), key: None };
+        let part = HlsSegment { url, mirrors: None, byte_range: Some((3, 3)), key: None };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v_00000.part");
         let result = fetch_part(&Client::new(), &RequestOptions::default(), &part, &path, &HlsProgress::default(), &HashMap::new()).await;
@@ -1398,7 +1458,7 @@ mod tests {
 
     #[test]
     fn progress_uses_completed_media_parts_and_tracks_audio_separately() {
-        let part = HlsSegment { url: "https://media.example/part".into(), byte_range: None, key: None };
+        let part = HlsSegment { url: "https://media.example/part".into(), mirrors: None, byte_range: None, key: None };
         let video = MediaPlaylist { init: Some(part.clone()), segments: vec![part.clone(); 10], ..Default::default() };
         let audio = MediaPlaylist { segments: vec![part; 5], ..Default::default() };
         let progress = HlsProgress::default();

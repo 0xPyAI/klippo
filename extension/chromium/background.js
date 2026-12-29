@@ -12,7 +12,8 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122904;
+const EXTENSION_BUILD = 2026122905;
+const TRACK_SELECTION_BUILD = 2026122905;
 const DASH_CAPTURE_BUILD = 2026122902;
 const HLS_SECTIONS_BUILD = 2026122903;
 const ADVANCED_LIVE_BUILD = 2026122904;
@@ -805,7 +806,7 @@ async function inspectPlaylist(tabId, key, original) {
   }
 
   // Media playlist: length, container, live or encrypted.
-  let duration = 0;
+  let duration = 0, pendingSeconds = 0, gap = false, gaps = 0;
   let initBytes = 0, segmentBytes = 0, nextRange = null;
   let activeMap, usedMap, boundary = false, sections = 0, partial = false, firstBoundary = false;
   let hasSegments = false, trailingSeconds = 0, skipped = false;
@@ -814,7 +815,8 @@ async function inspectPlaylist(tabId, key, original) {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const m = /^#EXTINF:([\d.]+)/.exec(l);
-    if (m) duration += Number(m[1]);
+    if (m) pendingSeconds = Number(m[1]);
+    if (l === "#EXT-X-GAP") gap = true;
     if (l.startsWith("#EXT-X-BYTERANGE:")) nextRange = byteRangeLength(l.slice(17).trim());
     if (l === "#EXT-X-DISCONTINUITY") boundary = true;
     if (l.startsWith("#EXT-X-SKIP:")) skipped = true;
@@ -832,6 +834,11 @@ async function inspectPlaylist(tabId, key, original) {
       if (map) {
         const spec = attr(l.slice(11), "BYTERANGE");
         activeMap = { url: mediaAddress(map, base) || map, spec };
+      } else if (gap && !chunk) {
+        gaps++;
+        gap = partial = false;
+        pendingSeconds = trailingSeconds = 0;
+        nextRange = null;
       } else {
         if (!sections && boundary) firstBoundary = true;
         if (activeMap && (boundary || activeMap.url !== usedMap?.url || activeMap.spec !== usedMap?.spec)) {
@@ -844,6 +851,8 @@ async function inspectPlaylist(tabId, key, original) {
         // Complete segments replace their parts. Never count both.
         if (!chunk) {
           hasSegments = true;
+          duration += pendingSeconds;
+          pendingSeconds = 0;
           partial = false;
           trailingSeconds = 0;
           segmentBytes = segmentBytes !== null && nextRange ? segmentBytes + nextRange : null;
@@ -874,7 +883,9 @@ async function inspectPlaylist(tabId, key, original) {
       previous.spec !== usedMap.spec || lines.includes("#KLIPPO-MAP-CHANGED"))) item.hlsSections = true;
   if (live && usedMap) liveHeaders.set(item, usedMap);
   item.hlsPartsOnly = skipped || partial && (!hasSegments || !live);
-  if ((item.hlsSections || item.hlsPartsOnly) && !encrypted) {
+  item.hlsGaps = gaps > 0;
+  if (item.hlsGaps && !live && !hasSegments && !partial) item.unsupported = "This playlist has no available video segments.";
+  if ((item.hlsSections || item.hlsPartsOnly || item.hlsGaps) && !encrypted) {
     await loadConfig(false);
     if (!current()) return;
   }
@@ -960,7 +971,7 @@ function chooseDashAudio(audios, languages = hostConfig.audioLanguages || []) {
   return best(main.length ? main : audios);
 }
 
-/** Reads a DASH manifest: one entry per video height, each joined with the audio. */
+/** Keep one bitrate per camera, height and container, each joined with the audio. */
 async function inspectManifest(tabId, key, original) {
   const source = original || await readManifest(tabId, key);
   if (!source?.current() || !/<(\w+:)?MPD[\s>]/.test(source.text)) return;
@@ -1008,7 +1019,13 @@ async function inspectManifest(tabId, key, original) {
   const isWebm = r => r.mime.endsWith("/webm");
   const hasMp4 = reps.some(r => isVideo(r) && isMp4(r));
   const hasMp4Audio = reps.some(r => r.mime === "audio/mp4");
-  if (hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
+  const views = new Set(reps.filter(isVideo).map(r => r.view));
+  const cameras = [...views].some(Boolean);
+  manifest.hasViews = cameras;
+  const bounded = /<(?:\w+:)?SegmentTemplate\b[^>]*\sendNumber\s*=/.test(text);
+  const mirrors = /<\/(?:\w+:)?BaseURL>\s*<(?:\w+:)?BaseURL\b|<BaseURL\/>\s*<BaseURL\/>/.test(text);
+  const advanced = views.size > 1 || bounded || mirrors;
+  if (advanced || hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
   const audioGroups = {};
   for (const container of ["mp4", "webm"]) {
     const family = container === "webm" ? isWebm : isMp4;
@@ -1025,7 +1042,8 @@ async function inspectManifest(tabId, key, original) {
     const audio = chooseDashAudio(audios, audioLanguages(tabId));
     const best = new Map();
     for (const v of videos) {
-      if (!best.has(v.height) || best.get(v.height).bandwidth < v.bandwidth) best.set(v.height, v);
+      const selection = v.height + "|" + v.view;
+      if (!best.has(selection) || best.get(selection).bandwidth < v.bandwidth) best.set(selection, v);
     }
     if (!current()) return;
     manifest.hidden = true;
@@ -1033,15 +1051,18 @@ async function inspectManifest(tabId, key, original) {
     for (const v of [...best.values()].sort((a, b) => b.height - a.height)) {
       if (!current()) return;
       const short = v.width && v.height ? Math.min(v.width, v.height) : v.height;
-      const url = key + "#height=" + v.height + (container === "webm" ? "&format=webm" : "");
+      const url = key + "#height=" + v.height + (container === "webm" ? "&format=webm" : "") +
+        (cameras ? "&" + new URLSearchParams({ view: v.view }) : "");
       await addMedia(tabId, {
         key: url, url, kind: "dash", mime: "application/dash+xml", container,
         quality: short ? short + "p" : "",
+        angle: v.angle || (cameras ? "Main camera" : ""),
+        advancedDash: advanced,
         codec: codecName(v.codecs),
         videoBandwidth: v.bandwidth,
         bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
         duration: duration || null,
-        live, requiresDash: !!manifest.requiresDash, multiLive: live && periods.length > 1,
+        live, requiresDash: advanced || !!manifest.requiresDash, multiLive: live && periods.length > 1,
         withAudio: !!audio,
         encrypted: drm,
         parent: key,
@@ -1422,9 +1443,13 @@ function mediaSize(item, tabId) {
   return { bytes, estimated: item.kind !== "file" || !!audioUrl || !item.size, audioUrl };
 }
 
-function hlsUpdateReason(item, tabId, audioUrl) {
-  if (item.kind !== "hls" || hostConfig.build >= ADVANCED_LIVE_BUILD) return "";
+function streamUpdateReason(item, tabId, audioUrl) {
+  if (hostConfig.build >= TRACK_SELECTION_BUILD) return "";
+  if (item.advancedDash) return "Update Klippo on this PC to save the selected DASH stream.";
+  if (item.kind !== "hls") return "";
   const audio = audioUrl && media.get(tabId)?.find(a => a.url === audioUrl);
+  if (item.hlsGaps || audio?.hlsGaps) return "Update Klippo on this PC to skip unavailable HLS segments.";
+  if (hostConfig.build >= ADVANCED_LIVE_BUILD) return "";
   if (item.hlsPartsOnly || audio?.hlsPartsOnly) return "Update Klippo on this PC to record low-latency HLS parts.";
   if (hostConfig.build < HLS_SECTIONS_BUILD && (item.hlsSections || audio?.hlsSections)) {
     return "Update Klippo on this PC to join the sections of this HLS stream.";
@@ -1436,7 +1461,7 @@ function hlsUpdateReason(item, tabId, audioUrl) {
 function describe(item, tabId) {
   const parts = [];
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
-  const unsupported = item.unsupported || hlsUpdateReason(item, tabId, audioUrl);
+  const unsupported = item.unsupported || streamUpdateReason(item, tabId, audioUrl);
   const parent = item.parent && media.get(tabId)?.find(m => m.key === item.parent);
   const requestUrl = parent?.requestUrl || item.requestUrl;
   const parents = parent?.frames;
@@ -2167,6 +2192,7 @@ function mediaFileName(item, title) {
   }
   base = base || "video";
   const siblings = (media.get(item.tabId) || []).filter((m) => m.parent && m.parent === item.parent);
+  if (item.angle && item.kind === "dash") base += " (" + cleanName(item.angle) + ")";
   if (item.quality && siblings.length > 1) base += ` (${item.quality})`;
   if (item.kind === "hls") return item.fmp4 ? `${base}.mp4` : base; // Klippo picks .mp4 or .ts by content
   if (item.kind === "dash") return base + (item.container === "webm" ? ".webm" : ".mp4");
@@ -2225,7 +2251,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
   }
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
-  const update = hlsUpdateReason(item, tabId, audioUrl);
+  const update = streamUpdateReason(item, tabId, audioUrl);
   if (update) return { ok: false, error: update };
   // A stream shown with sound may have lost its companion since the last repaint.
   if (!allowVideoOnly && instagramVideoOnly(item, audioUrl)) {
@@ -2243,7 +2269,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     }
     if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
     if (item.unsupported) return { ok: false, error: item.unsupported };
-    const changedRequirement = hlsUpdateReason(item, tabId, audioUrl);
+    const changedRequirement = streamUpdateReason(item, tabId, audioUrl);
     if (changedRequirement) return { ok: false, error: changedRequirement };
     if (audioUrl !== mediaSize(item, tabId).audioUrl) {
       return { ok: false, error: "The audio tracks changed. Choose the video again." };

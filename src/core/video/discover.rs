@@ -13,7 +13,7 @@ const MAX_INFO: usize = 4 * 1024 * 1024;
 pub struct Variant {
     pub url: String,
     pub language: String,
-    /// Display name of a camera in the selected HLS video group.
+    /// Display name of the selected HLS or DASH camera.
     pub angle: String,
     pub ext: String,
     pub height: u32,
@@ -182,18 +182,30 @@ fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Stri
     let mut video = Video::for_page(url);
     video.info.live = mpd.live;
     video.set_duration(if mpd.live { 0. } else { mpd.duration });
+    let cameras = mpd.representations.iter().any(|r| r.is_video() && !r.view.is_empty())
+        || url.fragment().is_some_and(|s| s.split('&').any(|f| f.starts_with("view=")));
     loop {
+        // Only offer a WebM-only camera on the WebM pass, after checking
+        // for compatible audio. A named viewpoint may use a different codec.
+        let mp4 = mpd.representations.iter().any(|r| r.is_video() && r.is_mp4() && mpd.fits_periods(r));
         let mut heights = HashSet::new();
-        for rep in mpd.representations.iter().filter(|rep| rep.is_video() && mpd.fits_periods(rep)).take(256) {
-            let (choice, audio) = mpd.choose(Some(rep.height), &langs).map_err(|e| e.to_string())?;
-            if !heights.insert(choice.height) {
+        for rep in mpd.representations.iter().filter(|rep| {
+            let family = if mp4 { rep.is_mp4() } else { rep.is_webm() };
+            family && rep.is_video() && mpd.fits_periods(rep)
+        }).take(256) {
+            if !heights.insert((rep.height, &rep.view)) {
                 continue;
             }
-            let webm = choice.mime.ends_with("/webm");
+            let (choice, audio) = mpd.choose_view(Some(rep.height), &langs, Some(&rep.view)).map_err(|e| e.to_string())?;
+            let webm = choice.is_webm();
             let mut address = url.clone();
             let mut fragment = format!("height={}", choice.height);
             if webm {
                 fragment.push_str("&format=webm");
+            }
+            if cameras {
+                fragment.push('&');
+                fragment.push_str(&url::form_urlencoded::Serializer::new(String::new()).append_pair("view", &choice.view).finish());
             }
             if let Some(lang) = &explicit {
                 fragment.push_str("&audio=");
@@ -203,6 +215,7 @@ fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Stri
             video.variants.push(Variant {
                 url: address.into(),
                 height: choice.height,
+                angle: choice.angle.clone(),
                 stream: true,
                 bandwidth: mpd.presentation_bandwidth(choice, audio),
                 ext: if webm { "webm" } else { "mp4" }.into(),
@@ -290,10 +303,9 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
     video.set_duration(seconds);
     if streams.is_empty() {
         let mut media = hls::media_playlist(text, url).map_err(|e| e.to_string())?;
-        let trailing_ms = media.finish_parts().map_err(|e| e.to_string())?;
-        if trailing_ms > 0 {
-            video.set_duration(seconds + trailing_ms as f64 / 1000.);
-        }
+        media.finish_parts().map_err(|e| e.to_string())?;
+        media.omit_gaps();
+        video.set_duration(media.durations_ms.iter().map(|ms| *ms as f64 / 1000.).sum());
         if media.live {
             video.info.live = true;
             video.set_duration(0.);
@@ -722,6 +734,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_encodings_scoped_microdata_and_video_preloads_remain_declarative() {
+        let base = Url::parse("https://media.example.org/lesson").unwrap();
+        let (items, _) = html::parse(r#"
+          <script type="application/ld+json">{"@type":"Course","subjectOf":{"@type":["Thing","https://schema.org/VideoObject"],
+          "encoding":[{"@type":"MediaObject","contentUrl":"/media.php?id=1","encodingFormat":"video/webm"},
+          {"@type":"ImageObject","contentUrl":"cover.mp4"},{"contentUrl":"audio.mp4","encodingFormat":"audio/mp4"},
+          {"contentUrl":"locked.mp4","drm":true},{"contentUrl":"bad.php"},{"contentUrl":"http://localhost/video.mp4"}]}}</script>
+          <div itemscope itemtype="https://schema.org/VideoObject">
+            <div itemscope itemtype="https://schema.org/Person"><meta itemprop="contentUrl" content="private.mp4"></div>
+            <meta itemprop="contentUrl" content="recording.mp4">
+          </div><meta itemprop="contentUrl" content="unrelated.mp4">
+          <link rel="preload" as="video" href="session.php" type="application/dash+xml">
+          <link rel="preload" as="image" href="poster.mp4">"#, &base);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].variants.len(), 1);
+        assert_eq!(items[0].variants[0].ext, "webm");
+        assert!(items[0].variants[0].url.ends_with("media.php?id=1"));
+        assert!(items[1].variants[0].url.ends_with("recording.mp4"));
+        assert!(items[2].variants[0].stream);
+    }
+
+    #[test]
     fn playlist_estimates_keep_fractional_time_and_ignore_peak_only_rates() {
         let url = Url::parse("https://media.example.org/index.m3u8").unwrap();
         let mut video = hls_video(
@@ -765,6 +799,13 @@ mod tests {
         let fallback = dash_video(&no_audio, &base, &[]).unwrap();
         assert_eq!(fallback.variants.len(), 1);
         assert_eq!(fallback.variants[webm.choice(&fallback)].ext, "mp4");
+        let cameras = xml.replace("<Representation id=\"m\"", "<Viewpoint value=\"front\"/><Representation id=\"m\"")
+            .replace("<Representation id=\"v\"", "<Viewpoint value=\"rear\"/><Representation id=\"v\"");
+        let views = dash_video(&cameras, &base, &[]).unwrap().variants;
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().any(|v| v.ext == "webm" && v.angle == "Camera rear" && v.expects_audio == Some(true)));
+        let muted = cameras.replace("audio/webm", "text/plain");
+        assert_eq!(dash_video(&muted, &base, &[]).unwrap().variants.len(), 1);
     }
 
     #[test]
@@ -790,6 +831,36 @@ mod tests {
         let hls = hls_video(master, &url, &prefs).unwrap();
         assert_eq!(hls.variants[0].audio.as_deref(), Some("https://media.example.org/fr.m3u8"));
         assert_eq!(hls.variants[1].url, "https://media.example.org/fr.m3u8");
+    }
+
+    #[test]
+    fn dash_camera_choice_round_trips_across_quality_audio_and_period_changes() {
+        let url = Url::parse("https://media.example/class.mpd#audio=en").unwrap();
+        let period = r#"<Period duration="PT4S">
+            <AdaptationSet mimeType="video/mp4"><Viewpoint value="left &amp; wide"/><Label>Board</Label>
+              <Representation id="board" height="720" bandwidth="100"><BaseURL>board.mp4</BaseURL></Representation>
+            </AdaptationSet>
+            <AdaptationSet mimeType="video/mp4"><Viewpoint value="right"/><Label>Presenter</Label>
+              <Representation id="speaker" height="720" bandwidth="200"><BaseURL>speaker.mp4</BaseURL></Representation>
+            </AdaptationSet>
+            <AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="en"><BaseURL>en.m4a</BaseURL></Representation></AdaptationSet>
+        </Period>"#;
+        let xml = format!("<MPD>{period}{period}</MPD>");
+        let video = dash_video(&xml, &url, &[]).unwrap();
+        assert_eq!(video.variants.len(), 2);
+        let board = video.variants.iter().find(|v| v.angle == "Board").unwrap();
+        assert!(board.url.ends_with("#height=720&view=v%3Aleft+%26+wide&audio=en"));
+        let selected = Url::parse(&board.url).unwrap();
+        let mpd = dash::parse(&xml, &selected).unwrap();
+        let (picture, audio) = mpd.choose(Some(720), &[]).unwrap();
+        assert_eq!(audio.unwrap().lang, "en");
+        let files = mpd.playlist(picture).unwrap().segments;
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|s| s.url.ends_with("/board.mp4")));
+        assert!(dash::parse(&xml.replace("left", "rear"), &selected).is_err());
+        let changed = format!("<MPD>{period}{}</MPD>", period.replace("left", "rear"));
+        let later = dash::parse(&changed, &selected).unwrap();
+        assert!(later.choose(Some(720), &[]).is_err());
     }
 
     #[test]

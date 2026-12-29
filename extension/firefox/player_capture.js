@@ -119,19 +119,40 @@ function pageVideoHints() {
   }
   if (meta) add(meta.url, meta.type);
 
+  // Only explicit video preloads and VideoObject microdata qualify.
+  // Never borrow an image, author or unrelated nested object's address.
+  const links = document.querySelectorAll('link[rel~="preload" i][as="video" i][href]');
+  for (let i = 0; i < Math.min(links.length, 32); i++) {
+    add(links[i].getAttribute("href"), links[i].getAttribute("type") || "");
+  }
+  const fields = document.querySelectorAll('[itemprop~="contentUrl" i]');
+  for (let i = 0; i < Math.min(fields.length, 64); i++) {
+    const field = fields[i];
+    const scope = field.closest?.("[itemscope]");
+    if (!scope || !/(?:^|\s)https?:\/\/schema\.org\/VideoObject(?:\s|$)/i.test(scope.getAttribute("itemtype") || "")) continue;
+    const format = scope.querySelector('[itemprop~="encodingFormat" i]');
+    const type = format?.closest("[itemscope]") === scope ? format.getAttribute("content") || format.textContent : "";
+    add(field.getAttribute("content") || field.getAttribute("href") || field.getAttribute("src") || field.textContent,
+      field.getAttribute("type") || type || "");
+  }
+
   let nodes = 0;
-  function visit(data, depth = 0) {
+  function visit(data, depth = 0, encoding = false) {
     if (!data || typeof data !== "object" || depth > 8 || nodes++ >= 256 || hints.size >= 8) return;
     if (Array.isArray(data)) {
-      for (const child of data.slice(0, 64)) visit(child, depth + 1);
+      for (const child of data.slice(0, 64)) visit(child, depth + 1, encoding);
       return;
     }
-    const types = Array.isArray(data["@type"]) ? data["@type"] : [data["@type"]];
-    if (types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?VideoObject$/i.test(t))) {
-      for (const url of [data.contentUrl].flat().slice(0, 8)) add(url, data.encodingFormat);
+    if (data.drm || data.encrypted || data.has_drm || data.licenseUrl || data.keySystems) return;
+    const types = Array.isArray(data["@type"]) ? data["@type"].slice(0, 8) : [data["@type"]];
+    const video = types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?VideoObject$/i.test(t));
+    const media = encoding && (!data["@type"] || types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?MediaObject$/i.test(t)));
+    if (video || media) {
+      const urls = Array.isArray(data.contentUrl) ? data.contentUrl.slice(0, 8) : [data.contentUrl];
+      for (const url of urls) add(url, data.encodingFormat);
     }
-    for (const field of ["@graph", "video", "itemListElement", "item", "mainEntity", "hasPart", "encoding"]) {
-      visit(data[field], depth + 1);
+    for (const field of ["@graph", "video", "itemListElement", "item", "mainEntity", "hasPart", "subjectOf", "encoding", "associatedMedia"]) {
+      visit(data[field], depth + 1, video && (field === "encoding" || field === "associatedMedia"));
     }
   }
   let remaining = 512 * 1024;
@@ -282,7 +303,7 @@ async function localVideo(url) {
     const head = await range(0);
     if (!head || head.length < 12) return;
     if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) mime = "webm";
-    else if (String.fromCharCode(...head.subarray(4, 8)) === "ftyp") mime = "mp4";
+    else if (["ftyp", "moov", "mdat", "free", "skip", "wide", "uuid"].includes(String.fromCharCode(...head.subarray(4, 8)))) mime = "mp4";
     else return;
     if (inline && inline.mime.startsWith("video/") && inline.mime !== "video/" + mime) return;
     const details = await info.mediaHeadDetails(head, range, size, true);

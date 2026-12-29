@@ -15,6 +15,9 @@ use url::Url;
 use super::hls::{HlsSegment, MediaPlaylist};
 use super::tracks::{self, StreamTracks, Track};
 
+mod locations;
+use locations::Bases;
+pub(crate) use locations::Mirrors;
 mod presentation;
 pub(crate) use presentation::Window;
 
@@ -140,6 +143,7 @@ struct Template {
     media: Option<String>,
     init: Option<String>,
     start_number: u64,
+    end_number: Option<u64>,
     timescale: u64,
     duration: Option<u64>,
     offset: u64,
@@ -171,7 +175,10 @@ pub struct Representation {
     pub lang: String,
     /// The adaptation set's role: "main", "dub", "commentary", "description", "forced-subtitle", ...
     pub role: String,
-    base: String,
+    /// Stable selection and human-readable name shared by a camera's qualities.
+    pub(crate) view: String,
+    pub(crate) angle: String,
+    base: Bases,
     template: Option<Template>,
     list: Option<SegList>,
 }
@@ -190,11 +197,11 @@ impl Representation {
         (self.mime.starts_with("text/") || self.mime == "application/ttml+xml") && self.template.is_none() && self.list.is_none()
     }
 
-    fn is_mp4(&self) -> bool {
+    pub(crate) fn is_mp4(&self) -> bool {
         self.mime.ends_with("/mp4") || self.mime.is_empty()
     }
 
-    fn is_webm(&self) -> bool {
+    pub(crate) fn is_webm(&self) -> bool {
         self.mime.ends_with("/webm")
     }
 
@@ -251,18 +258,24 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     let mut mpd = Mpd::default();
     let mut periods = Vec::new();
     // Context stack: (element name, base URL, template, list, adaptation-set attributes).
+    #[derive(Default)]
     struct Level {
+        first_rep: usize,
+        viewpoint: String,
+        label: String,
         name: String,
-        base: String,
+        base: Bases,
         template: Option<Template>,
         list: Option<SegList>,
         set: Tag,
         /// The `<Role value>` of an adaptation set.
         role: String,
     }
-    let mut stack: Vec<Level> = vec![Level { name: String::new(), base: base.to_string(), template: None, list: None, set: Tag::default(), role: String::new() }];
+    let mut stack: Vec<Level> = vec![Level { base: Bases::root(base), ..Default::default() }];
     let mut current: Option<Representation> = None;
     let mut in_base_url = false;
+    let mut in_label = false;
+    let display = |s: &str| s.trim().chars().filter(|c| !c.is_control()).take(96).collect::<String>();
     let mut in_timeline = false;
     let mut in_list = false;
 
@@ -274,7 +287,7 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                 // the accumulated timeline at every S tag is quadratic.
                 let (base_now, template_now, list_now, set_now) = match tag.name.as_str() {
                     "MPD" | "Period" | "AdaptationSet" | "Representation" | "SegmentTemplate" | "SegmentList" =>
-                        (parent.base.clone(), parent.template.clone(), parent.list.clone(), parent.set.clone()),
+                        (parent.base.child(), parent.template.clone(), parent.list.clone(), parent.set.clone()),
                     _ => Default::default(),
                 };
                 match tag.name.as_str() {
@@ -297,7 +310,13 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                             id: tag.get("id").unwrap_or_default().to_owned(),
                         });
                     }
-                    "BaseURL" => in_base_url = true,
+                    "BaseURL" => in_base_url = !tag.self_closing,
+                    "Viewpoint" if current.is_none() && parent.name == "AdaptationSet" && parent.viewpoint.is_empty() => {
+                        stack.last_mut().unwrap().viewpoint = display(tag.get("value").unwrap_or(""));
+                    }
+                    "Label" if current.is_none() && parent.name == "AdaptationSet" && parent.label.is_empty() => {
+                        in_label = !tag.self_closing;
+                    }
                     "Role" if current.is_none() => {
                         stack.last_mut().unwrap().role = tag.get("value").unwrap_or("").to_string();
                     }
@@ -322,11 +341,14 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                         }
                     }
                     "SegmentTemplate" => {
-                        let inherited = current.as_ref().and_then(|c| c.template.clone()).or_else(|| template_now.clone()).unwrap_or_default();
+                        let inherited = current.as_ref().and_then(|c| c.template.clone()).or_else(|| template_now.clone())
+                            .unwrap_or_else(|| Template { start_number: 1, ..Default::default() });
+                        let number = |key| tag.get(key).map(str::parse::<u64>).transpose().map_err(|_| "Invalid DASH segment number.");
                         let tpl = Template {
                             media: tag.get("media").map(str::to_string).or(inherited.media),
                             init: tag.get("initialization").map(str::to_string).or(inherited.init),
-                            start_number: tag.get("startNumber").and_then(|v| v.parse().ok()).unwrap_or(if inherited.start_number == 0 { 1 } else { inherited.start_number }),
+                            start_number: number("startNumber")?.unwrap_or(inherited.start_number),
+                            end_number: number("endNumber")?.or(inherited.end_number),
                             timescale: tag.get("timescale").and_then(|v| v.parse().ok()).unwrap_or(if inherited.timescale == 0 { 1 } else { inherited.timescale }),
                             duration: tag.get("duration").and_then(|v| v.parse().ok()).or(inherited.duration),
                             offset: tag.get("presentationTimeOffset").and_then(|n| n.parse().ok()).unwrap_or(inherited.offset),
@@ -375,7 +397,7 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     }
                     "AdaptationSet" => {
                         if !tag.self_closing {
-                            stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: tag.clone(), role: String::new() });
+                            stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: tag.clone(), first_rep: mpd.representations.len(), ..Default::default() });
                         }
                         continue;
                     }
@@ -400,6 +422,8 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                             mime,
                             lang: attr("lang"),
                             role: stack.last().map(|l| l.role.clone()).unwrap_or_default(),
+                            view: String::new(),
+                            angle: String::new(),
                             base: base_now,
                             template: template_now,
                             list: list_now,
@@ -412,27 +436,36 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     _ => {}
                 }
                 if !tag.self_closing && matches!(tag.name.as_str(), "MPD" | "Period") {
-                    stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: set_now, role: String::new() });
+                    stack.push(Level { name: tag.name.clone(), base: base_now, template: template_now, list: list_now, set: set_now, ..Default::default() });
                 }
             }
             Token::Text(text) if in_base_url => {
-                let joined = |b: &str| Url::parse(b).and_then(|b| b.join(&text)).map(|u| u.to_string()).unwrap_or(text.clone());
                 match current.as_mut() {
-                    Some(rep) => rep.base = joined(&rep.base),
-                    None => {
-                        let level = stack.last_mut().unwrap();
-                        level.base = joined(&level.base);
-                    }
+                    Some(rep) => rep.base.add(&text),
+                    None => stack.last_mut().unwrap().base.add(&text),
                 }
+            }
+            Token::Text(text) if in_label => {
+                stack.last_mut().unwrap().label = display(&text);
+                in_label = false;
             }
             Token::Text(_) => {}
             Token::Close(name) => match name.as_str() {
                 "BaseURL" => in_base_url = false,
+                "Label" => in_label = false,
                 "SegmentTimeline" => in_timeline = false,
                 "SegmentList" => in_list = false,
                 "Representation" => mpd.representations.extend(current.take()),
                 "AdaptationSet" | "Period" | "MPD" if stack.len() > 1 && stack.last().is_some_and(|l| l.name == name) => {
-                    stack.pop();
+                    let scope = stack.pop().unwrap();
+                    if name == "AdaptationSet" && (!scope.viewpoint.is_empty() || !scope.label.is_empty()) {
+                        let view = if scope.viewpoint.is_empty() { format!("l:{}", scope.label) } else { format!("v:{}", scope.viewpoint) };
+                        let label = if scope.label.is_empty() { format!("Camera {}", scope.viewpoint) } else { scope.label };
+                        for rep in mpd.representations[scope.first_rep..].iter_mut().filter(|r| r.is_video()) {
+                            rep.view.clone_from(&view);
+                            rep.angle.clone_from(&label);
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -442,6 +475,13 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     // The fragment describes a local selection. It never changes the HTTP request.
     if base.fragment().is_some_and(|s| s.split('&').any(|pair| pair == "format=webm")) {
         mpd.select_webm();
+    }
+    let mut fields = url::form_urlencoded::parse(base.fragment().unwrap_or_default().as_bytes());
+    if let Some((_, view)) = fields.find(|(key, _)| key == "view") {
+        mpd.representations.retain(|r| !r.is_video() || r.view == view);
+        if !mpd.representations.iter().any(|r| r.is_video()) {
+            return Err("The selected DASH camera is no longer available.".into());
+        }
     }
     Ok(mpd)
 }
@@ -522,11 +562,17 @@ impl Mpd {
     /// in the first of `langs` ("es" or "es:commentary") that the manifest
     /// has, else in its main language.
     pub fn choose(&self, height: Option<u32>, langs: &[String]) -> Result<(&Representation, Option<&Representation>), BoxError> {
+        self.choose_view(height, langs, None)
+    }
+
+    pub(crate) fn choose_view(&self, height: Option<u32>, langs: &[String], view: Option<&str>)
+        -> Result<(&Representation, Option<&Representation>), BoxError> {
+        let camera = |r: &Representation| r.is_video() && view.is_none_or(|v| v == r.view);
         let mut webm = false;
-        let mut videos: Vec<&Representation> = self.representations.iter().filter(|r| r.is_video() && r.is_mp4()).collect();
+        let mut videos: Vec<&Representation> = self.representations.iter().filter(|r| camera(r) && r.is_mp4()).collect();
         if videos.is_empty() {
             webm = true;
-            videos = self.representations.iter().filter(|r| r.is_video() && r.is_webm()).collect();
+            videos = self.representations.iter().filter(|r| camera(r) && r.is_webm()).collect();
         }
         if videos.is_empty() {
             return Err(if self.representations.iter().any(|r| r.is_video()) {
@@ -538,7 +584,7 @@ impl Mpd {
         videos.retain(|r| self.fits_periods(r));
         if videos.is_empty() && !webm {
             webm = true;
-            videos = self.representations.iter().filter(|r| r.is_video() && r.is_webm() && self.fits_periods(r)).collect();
+            videos = self.representations.iter().filter(|r| camera(r) && r.is_webm() && self.fits_periods(r)).collect();
         }
         if videos.is_empty() {
             return Err("No compatible video track spans every DASH period.".into());
@@ -613,11 +659,12 @@ impl Mpd {
             return out;
         }
         for r in self.representations.iter().filter(|r| r.is_text()) {
-            if out.subtitles.iter().any(|t| t.url == r.base) {
+            let Some(url) = r.base.first() else { continue };
+            if out.subtitles.iter().any(|t| t.url == url.as_str()) {
                 continue;
             }
             let forced = r.role.to_ascii_lowercase().contains("forced");
-            out.subtitles.push(Track { name: tracks::language_name(&r.lang), lang: r.lang.clone(), url: r.base.clone(), forced, ..Default::default() });
+            out.subtitles.push(Track { name: tracks::language_name(&r.lang), lang: r.lang.clone(), url: url.to_string(), forced, ..Default::default() });
         }
         out
     }

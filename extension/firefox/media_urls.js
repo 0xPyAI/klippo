@@ -88,12 +88,13 @@ function playlistSignature(text) {
 // inline documents, credentials, or individual transport segments as files.
 function pageVideoKind(url, type) {
   const mime = mediaMime(type);
-  if (notMedia(mime) || mediaPart(url, mime)) return "";
+  if (notMedia(mime) || /^(?:image|audio)\//.test(mime) || mediaPart(url, mime)) return "";
   const stream = manifestKind(url, mime);
   if (stream) return stream;
   const ext = extOf(url);
   if (/^(mp4|m4v|webm|mkv|mov|flv|avi|wmv|3gp|ogv|mpg|mpeg)$/.test(ext)) return "file";
-  if (!ext && /^video\/(mp4|webm|ogg|quicktime|x-matroska)$/.test(mime)) return "file";
+  if ((!ext || /^(?:php|asp|aspx|ashx|cgi|jsp|do|svc|bin|dat)$/.test(ext)) &&
+      /^video\/(mp4|webm|ogg|quicktime|x-matroska)$/.test(mime)) return "file";
   return "";
 }
 

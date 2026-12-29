@@ -814,3 +814,131 @@ test("a finished low-latency tail counts only completed parts without a parent",
   assert.notEqual(rows()[0].size, 4096);
   assert.equal(rows()[0].disabled, false);
 });
+
+test("two same-size direct clips distinguished only by opaque tokens stay selectable", async () => {
+  const { bg, headers, handle, downloads, rows } = setup();
+  const urls = ["clipA", "clipB"].map(key => file + "?token=" + key + "&quality=hd");
+  for (const url of urls) {
+    headers(url, "video/mp4", { responseHeaders: [
+      { name: "content-type", value: "video/mp4" }, { name: "content-length", value: "1900000" },
+    ] });
+    await settled();
+    await handle({ type: "element-media", url, mime: "video/mp4", width: 1280, height: 720 });
+  }
+  assert.deepEqual(rows().map(v => v.url).sort(), urls);
+  for (const url of urls) assert.ok((await bg.context.downloadMedia(tab.id, url)).ok);
+  assert.deepEqual(downloads.map(d => d.url), urls);
+});
+
+test("XHR XML documents retain DASH camera names, without forwarding private BaseURL values", async () => {
+  const src = "https://cdn.example.org/lesson.php?id=42";
+  const xml = '<MPD mediaPresentationDuration="PT4S"><Period><BaseURL>primary/?secret</BaseURL><BaseURL>backup/</BaseURL>' +
+    ['<Viewpoint value="left &amp; wide"/><Label>Board</Label>', '<Viewpoint value="right"/><Label>Presenter</Label>']
+    .map((angle, i) => '<AdaptationSet mimeType="video/mp4">' + angle + '<Representation height="720" bandwidth="' +
+      (900000 + i * 300000) + '"/></AdaptationSet>').join("") + '</Period></MPD>';
+  const sent = [];
+  const { bg, handle, rows } = setup({ api: { "runtime.sendNativeMessage": async (_, msg) => {
+    if (msg.action === "download") sent.push(msg);
+    return { status: "ok", extension_build: 2026122905 };
+  } } });
+  const ui = await panel({ handle, resources: [{ ...loaded(src, "application/xml"), initiatorType: "xmlhttprequest" }] });
+  const { xhr, events } = pageWorld(undefined, connect(ui));
+  xhr.responseType = "document";
+  for (const [method, name] of [["GET", "html"], ["POST", "MPD"], ["GET", "MPD"]]) {
+    xhr.open(method, src);
+    xhr.finish({ documentElement: { localName: name, outerHTML: xml } }, "application/xml");
+    await settled();
+  }
+  assert.equal(events.length, 1);
+  assert.doesNotMatch(events[0].text, /secret|primary|backup/);
+  assert.equal(rows().length, 2);
+  const board = rows().find(r => r.text.includes("Board"));
+  assert.ok(rows().some(r => r.text.includes("Presenter") && !r.disabled));
+  assert.ok((await bg.context.downloadMedia(tab.id, board.key)).ok);
+  assert.equal(sent[0].url, src + "#height=720&view=v%3Aleft+%26+wide");
+  const old = await desktopDash(2026122904, xml);
+  assert.ok(old.items.length === 2 && old.items.every(i => i.disabled && /update/i.test(i.note)));
+  assert.equal((await old.download(old.items[0].key)).sent, undefined);
+});
+
+test("HLS declared gaps do not inflate duration or size and older hosts cannot save an incomplete choice", async () => {
+  const text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:1,\n#EXT-X-BYTERANGE:1200000@0\nall.ts\n" +
+    "#EXTINF:2,\n#EXT-X-GAP\n#EXT-X-BYTERANGE:3000000\nall.ts\n#EXTINF:3,\n#EXT-X-BYTERANGE:1800000\nall.ts\n#EXT-X-ENDLIST";
+  for (const build of [2026122904, 2026122905]) {
+    const { bg, handle, rows } = setup({ api: { "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: build }) } });
+    const ui = await panel({ handle, resources: [loaded(master)] });
+    const { xhr } = pageWorld(undefined, connect(ui));
+    xhr.open("GET", master);
+    xhr.finish(text);
+    await sleep(15);
+    const [item] = rows();
+    assert.equal(item.duration, 4);
+    assert.equal(item.size, 3000000);
+    assert.equal(item.disabled, build < 2026122905);
+    assert.equal((await bg.context.downloadMedia(tab.id, item.key)).ok, !item.disabled);
+  }
+});
+
+test("JSON-LD video encodings, scoped microdata and explicit preloads stay local until checked", async () => {
+  const typed = "https://media.example.org/watch.php?id=42";
+  const video = { "@type": "VideoObject", encoding: [
+    { "@type": "MediaObject", contentUrl: typed, encodingFormat: "video/mp4" },
+    { "@type": "ImageObject", contentUrl: "/poster.mp4" },
+    { "@type": "MediaObject", contentUrl: "/audio.mp4", encodingFormat: "audio/mp4" },
+    { "@type": "MediaObject", contentUrl: "/protected.mp4", encrypted: true },
+  ] };
+  const ui = await panel({ metadata: [jsonLD({ "@type": "Course", subjectOf: video }),
+    jsonLD({ "@type": "MediaObject", contentUrl: "/unrelated.mp4" })] });
+  const orig = ui.document.querySelectorAll;
+  const micro = (itemtype, content) => {
+    const scope = Object.assign(new Element("div"), { itemtype });
+    return Object.assign(new Element("meta"), { content, closest: () => scope });
+  };
+  const preload = Object.assign(new Element("link"), { href: file, type: "video/mp4" });
+  ui.document.querySelectorAll = s => s.startsWith("link[") ? [preload] :
+    s.startsWith("[itemprop") ? [micro("https://schema.org/VideoObject", master), micro("https://schema.org/Person", "/private.mp4")] : orig(s);
+  assert.deepEqual(readHints(ui).hints.map(h => h.url), [file, master, typed]);
+  const payload = Buffer.concat([media.box("free", Buffer.alloc(90000)), media.ftyp(), media.box("moov", media.videoTrack()),
+    media.box("mdat", Buffer.alloc(800000))]);
+  const { handle, reads, downloads, rows } = setup({
+    api: { "tabs.sendMessage": async () => readHints(ui) },
+    fetch: async () => new Response(payload, { headers: { "content-type": "application/octet-stream", "content-length": String(payload.length) } }),
+  });
+  const hint = (await handle({ type: "page-suggestions", tabId: tab.id }, {})).items.find(item => item.url === typed);
+  assert.match(hint.text, /^MP4/);
+  assert.deepEqual(reads, []);
+  assert.equal((await handle({ type: "check-page-video", tabId: tab.id, key: hint.key, page }, {})).ok, true);
+  assert.deepEqual(reads, [typed]);
+  assert.equal(rows()[0].url, typed);
+  assert.deepEqual(downloads, []);
+});
+
+test("DASH mirror and terminal-number features check host support independently of cameras", async () => {
+  for (const extra of ['<BaseURL>one/</BaseURL><BaseURL>two/</BaseURL>',
+    '<SegmentTemplate media="$Number$.m4s" startNumber="7" endNumber="8" duration="2"/>']) {
+    const xml = '<MPD><Period><AdaptationSet mimeType="video/mp4">' + extra +
+      '<Representation height="720" bandwidth="1000000"/></AdaptationSet></Period></MPD>';
+    const legacy = await desktopDash(2026122904, xml);
+    assert.equal(legacy.items[0].disabled, true);
+    assert.equal((await legacy.download(legacy.items[0].key)).sent, undefined);
+    const updated = await desktopDash(2026122905, xml);
+    assert.equal(updated.items[0].disabled, false);
+    assert.ok((await updated.download(updated.items[0].key)).sent);
+  }
+});
+
+test("a newly advertised DASH camera retires the previous choice while a single labeled view still works on older builds", async () => {
+  const manifest = view => '<MPD><Period><AdaptationSet mimeType="video/mp4"><Viewpoint value="' + view +
+    '"/><Label>' + view + '</Label><Representation height="720"/></AdaptationSet></Period></MPD>';
+  const legacy = await desktopDash(2026122904, manifest("Board"));
+  assert.equal(legacy.items[0].disabled, false);
+  const { bg, handle, rows } = setup({ api: { "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: 2026122905 }) } });
+  const url = "https://media.example.org/master.mpd";
+  const show = view => handle({ type: "player-playlist", text: manifest(view), url, request: url, observed: true });
+  await show("Board");
+  const old = rows()[0];
+  await show("Presenter");
+  assert.equal(rows().length, 1);
+  assert.match(rows()[0].text, /Presenter/);
+  assert.equal((await bg.context.downloadMedia(tab.id, old.key)).ok, false);
+});

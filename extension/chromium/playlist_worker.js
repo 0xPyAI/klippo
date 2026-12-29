@@ -41,7 +41,10 @@ function signedIdentity(address) {
       signed = true;
     } else stable.push([name, value]);
   }
-  if (!signed || !stable.length && !/\.(?:mp4|mov|webm|m4a|m4v|m3u8|mpd)$/i.test(url.pathname)) return "";
+  // A filename, quality, codec or byte count alone cannot identify
+  // the clip behind an opaque token. Keep both choices in that case.
+  if (!signed || !stable.some(([name, value]) => value &&
+      /^(?:id|v|(?:asset|video|media|clip|lesson|file|stream|recording|content)(?:[_-]?id)?)$/i.test(name))) return "";
   return JSON.stringify([url.origin, url.pathname, stable]);
 }
 
@@ -186,7 +189,8 @@ async function playerPlaylist(msg, sender) {
         return { ok: true };
       }
       delete entry.unsupported;
-    } else if (!protection && !finished && !split && !entry.multiLive && !entry.unsupported) {
+    } else if (!protection && !finished && !split && !entry.multiLive && !entry.unsupported &&
+        !entry.hasViews && !/<(?:\w+:)?(?:Viewpoint|Label)\b/.test(msg.text)) {
       finishWaiting(tabId, key);
       return { ok: true };
     }
@@ -288,7 +292,9 @@ async function pageSuggestions(tabId) {
         const kind = url && pageVideoKind(url, hint.mime);
         if (!kind || kind !== hint.kind || url === page || url === data.page || flaticonRequest(url) || found.some(i => i.url === url)) continue;
         if (!safeSuggestion(url, page, data.page)) continue;
-        const label = kind === "hls" ? "HLS" : kind === "dash" ? "DASH" : extOf(url).toUpperCase() || "Video";
+        const ext = extOf(url);
+        const format = MEDIA_EXTS[ext] ? ext : MIME_EXTS[mediaMime(hint.mime)];
+        const label = kind === "hls" ? "HLS" : kind === "dash" ? "DASH" : format?.toUpperCase() || "Video";
         const key = frameId ? "frame:" + frameId + ":" + data.id + ":" + url : "page:" + url;
         found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true,
           text: label + (frameId ? " · Embedded player" : " · From page"),
@@ -304,19 +310,34 @@ async function pageSuggestions(tabId) {
   }
 }
 
+function legacyMovie(head) {
+  return ["free", "wide", "skip", "uuid", "moov", "mdat"].includes(String.fromCharCode(...head.subarray(4, 8)));
+}
+
 async function headOfResponse(resp) {
   const limit = globalThis.KlippoMediaHead?.HEAD_BYTES || 65536;
   if (!resp.body) return null;
   const reader = resp.body.getReader();
-  const bytes = new Uint8Array(limit);
+  let bytes = new Uint8Array(limit);
   let size = 0;
   try {
-    while (size < limit) {
+    while (size < bytes.length) {
       const { value, done } = await reader.read();
       if (done) break;
-      const take = Math.min(value.byteLength, limit - size);
-      bytes.set(value.subarray(0, take), size);
-      size += take;
+      let used = 0;
+      while (used < value.byteLength && size < bytes.length) {
+        const take = Math.min(value.byteLength - used, bytes.length - size);
+        bytes.set(value.subarray(used, used + take), size);
+        size += take;
+        used += take;
+        if (size === limit && legacyMovie(bytes)) {
+          // Follow a leading padding block in the same bounded response.
+          // Avoid a second GET on a one-use address.
+          const expanded = new Uint8Array(4 * 1024 * 1024);
+          expanded.set(bytes);
+          bytes = expanded;
+        }
+      }
     }
     return bytes.subarray(0, size);
   } finally {
@@ -358,14 +379,15 @@ async function checkPageVideo(msg, sender) {
       const prefix = new TextDecoder().decode(head.subarray(0, 128)).trimStart();
       if (prefix.startsWith("<") || prefix.startsWith("{") || prefix.startsWith("[")) return unavailable;
       const known = /^video\//.test(mime);
-      const container = prefix.slice(4, 8) === "ftyp" || prefix.startsWith("OggS") || prefix.startsWith("FLV") ||
+      const legacy = legacyMovie(head);
+      const container = legacy || prefix.slice(4, 8) === "ftyp" || prefix.startsWith("OggS") || prefix.startsWith("FLV") ||
         (prefix.startsWith("RIFF") && prefix.slice(8, 12) === "AVI ") ||
         (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3);
       if (!known && !(OCTET_MIMES.has(mime) && container)) return unavailable;
       if (!container && /^(?:access denied|unauthorized|forbidden|error|not found|expired|sign in|log in)/i.test(prefix)) return unavailable;
       const size = responseSize(200, "", response.headers.get("content-length"), response.headers.get("content-encoding"), hasRangeParams(hint.url));
       const details = await globalThis.KlippoMediaHead?.mediaHeadDetails(head, async () => null, size);
-      if (details?.segment || details?.hasVideo === false) return unavailable;
+      if (details?.segment || details?.hasVideo === false || legacy && !known && details?.hasVideo !== true) return unavailable;
       if (!await current()) return expired;
       if (!existing()) await addMedia(tabId, { ...entry, kind: "file", size, mime: known ? mime : MEDIA_EXTS[extOf(url)] || "video/mp4",
         encrypted: !!details?.encrypted, hasVideo: details?.hasVideo, hasAudio: details?.hasAudio }, true);
@@ -446,7 +468,7 @@ function dashPeriods(text, attrs) {
 // Match the downloader's continuity checks. A quality or language only
 // available for the opening period must not be offered for the whole movie.
 function commonDashTracks(periods) {
-  const signature = r => JSON.stringify([r.mime, r.height, r.width, r.lang, r.role, r.codecs.split(".")[0]]);
+  const signature = r => JSON.stringify([r.mime, r.height, r.width, r.lang, r.role, r.view, r.codecs.split(".")[0]]);
   const tracks = periods.map(p => {
     const best = new Map();
     for (const r of dashRepresentations(p.text)) {
@@ -469,6 +491,13 @@ function commonDashTracks(periods) {
   return result;
 }
 
+function dashField(text) {
+  // Match the XML decoder and display limit used in the desktop picker.
+  const decoded = (text || "").replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  return Array.from(decoded.trim().replace(/[\x00-\x1f\x7f-\x9f]/g, "")).slice(0, 96).join("");
+}
+
 function dashRepresentations(text) {
   const reps = [];
   for (const set of text.matchAll(/<(?:\w+:)?AdaptationSet\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?AdaptationSet>/g)) {
@@ -476,11 +505,18 @@ function dashRepresentations(text) {
     const setMime = xmlAttr(setAttrs, "mimeType");
     const contentType = xmlAttr(setAttrs, "contentType");
     const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(set[2]);
+    const point = /<(?:\w+:)?Viewpoint\b([^>]*)>/.exec(set[2]);
+    const view = dashField(xmlAttr(point?.[1], "value"));
+    const label = dashField(/<(?:\w+:)?Label\b[^>]*>\s*([^<]{1,512})<\//.exec(set[2])?.[1]);
     for (const rep of set[2].matchAll(/<(?:\w+:)?Representation\b([^>]*)>/g)) {
       const a = rep[1];
       const get = (k) => xmlAttr(a, k) || xmlAttr(setAttrs, k);
+      const mime = xmlAttr(a, "mimeType") || setMime || (contentType ? `${contentType}/mp4` : "");
+      const camera = mime.startsWith("video/") || Number(get("height")) > 0;
       reps.push({
-        mime: xmlAttr(a, "mimeType") || setMime || (contentType ? `${contentType}/mp4` : ""),
+        mime,
+        view: camera && view ? "v:" + view : camera && label ? "l:" + label : "",
+        angle: camera ? label || (view ? "Camera " + view : "") : "",
         width: Number(get("width")) || 0,
         height: Number(get("height")) || 0,
         bandwidth: Number(get("bandwidth")) || 0,

@@ -80,7 +80,7 @@ impl LowLatency {
             None
         };
         let gap = attr_value(attrs, "GAP").is_some_and(|s| s.eq_ignore_ascii_case("YES"));
-        let segment = HlsSegment { url: url.into(), byte_range: range, key: None };
+        let segment = HlsSegment { url: url.into(), mirrors: None, byte_range: range, key: None };
         group.push(Part { segment, ms, gap });
         self.count += 1;
         if self.target_ms == 0 {
@@ -91,6 +91,40 @@ impl LowLatency {
 }
 
 impl MediaPlaylist {
+    /// Collapse missing slots only for finished downloads. Resolve ranges
+    /// and sequence-dependent values first, keep the last applicable map
+    /// and drop headers that no surviving segment uses.
+    pub(crate) fn omit_gaps(&mut self) {
+        if self.live || self.gaps.is_empty() {
+            return;
+        }
+        let mut changes = std::mem::take(&mut self.map_changes);
+        let mut map = self.init.take();
+        let mut pos = 0;
+        for i in 0..self.segments.len() {
+            if let Some(new) = changes.remove(&i) {
+                map = Some(new);
+            }
+            if self.gaps.contains(&i) {
+                continue;
+            }
+            if let Some(header) = map.take() {
+                if pos == 0 {
+                    self.init = Some(header);
+                } else {
+                    self.map_changes.insert(pos, header);
+                }
+            }
+            self.segments.swap(pos, i);
+            self.durations_ms.swap(pos, i);
+            pos += 1;
+        }
+        self.segments.truncate(pos);
+        self.durations_ms.truncate(pos);
+        self.partial.groups.clear();
+        self.gaps.clear();
+    }
+
     /// A finished playlist normally ends with a full segment. Some servers
     /// close with completed parts instead. Append only that unmatched tail.
     pub(crate) fn finish_parts(&mut self) -> Result<u64, BoxError> {

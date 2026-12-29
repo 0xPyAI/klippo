@@ -184,7 +184,7 @@ mod tests {
             let mut revision = Revision::default();
             for (i, name) in ["first", second].iter().enumerate() {
                 let part =
-                    HlsSegment { url: format!("https://example.com/{name}.ts?token={token}"), byte_range: Some((offset, 23)), key: None };
+                    HlsSegment { mirrors: None, url: format!("https://example.com/{name}.ts?token={token}"), byte_range: Some((offset, 23)), key: None };
                 revision.segment("v", i, &part, None);
             }
             revision.check(folder, Source::Hls, None)

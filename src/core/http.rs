@@ -246,17 +246,18 @@ pub(crate) fn single_use_link(url: &url::Url) -> bool {
 /// Avoid a speculative request while a temporary file URL is in the dialog.
 /// Match complete decoded query names, never arbitrary text in the URL.
 pub(crate) fn temporary_link(url: &url::Url) -> bool {
-    single_use_link(url)
-        || url.query_pairs().any(|(key, _)| {
-            matches!(
-                key.to_ascii_lowercase().as_str(),
-                "token" | "download-token" | "download_token" | "downloadtoken"
-                    | "signature" | "sig" | "expire" | "expires" | "expiry" | "exp" | "policy" | "key-pair-id" | "hdnea" | "hdnts"
-                    | "auth_key" | "auth-key" | "authkey" | "access_token" | "access-token" | "accesstoken"
-                    | "x-amz-signature" | "x-amz-credential" | "x-amz-security-token" | "x-amz-expires"
-                    | "x-goog-signature" | "x-goog-credential" | "x-goog-security-token" | "x-goog-expires"
-            )
-        })
+    single_use_link(url) || url.query_pairs().any(|(key, _)| temporary_parameter(&key))
+}
+
+pub(crate) fn temporary_parameter(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token" | "download-token" | "download_token" | "downloadtoken"
+            | "signature" | "sig" | "expire" | "expires" | "expiry" | "exp" | "policy" | "key-pair-id" | "hdnea" | "hdnts"
+            | "auth_key" | "auth-key" | "authkey" | "access_token" | "access-token" | "accesstoken"
+            | "x-amz-signature" | "x-amz-credential" | "x-amz-security-token" | "x-amz-expires" | "x-amz-date"
+            | "x-goog-signature" | "x-goog-credential" | "x-goog-security-token" | "x-goog-expires" | "x-goog-date"
+    )
 }
 
 /// Keep intentional web page and plain text downloads working.
