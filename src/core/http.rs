@@ -575,6 +575,8 @@ pub fn extension_for_mime(content_type: &str) -> Option<&'static str> {
         "video/x-matroska" => "mkv",
         "video/quicktime" => "mov",
         "video/mp2t" => "ts",
+        "video/vnd.dlna.mpeg-tts" => "m2ts",
+        "video/x-ms-wmv" => "wmv",
         "application/vnd.apple.mpegurl" | "application/x-mpegurl" => "m3u8",
         "image/png" => "png",
         "image/jpeg" => "jpg",
@@ -637,6 +639,13 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_extensions_preserve_the_transport_packet_format() {
+        assert_eq!(extension_for_mime("video/mp2t"), Some("ts"));
+        assert_eq!(extension_for_mime("video/vnd.dlna.mpeg-tts"), Some("m2ts"));
+        assert_eq!(extension_for_mime("VIDEO/X-MS-WMV; name=test"), Some("wmv"));
+    }
 
     #[test]
     fn distinguish_unexpected_html_from_documents_and_binary_files() {

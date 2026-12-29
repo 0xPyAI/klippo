@@ -402,7 +402,7 @@ end it early with a warning.
 
 ### Record one player
 
-In extension build `2026122906`, play a video you have permission to save.
+In extension build `2026122907`, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
@@ -538,7 +538,7 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122906`. The **1.9.4 installer and release ZIPs** include
+uses build `2026122907`. The **1.9.4 installer and release ZIPs** include
 an older extension. Reload the updated extension and refresh existing
 video tabs. The new browser controls work with the 1.9.4 desktop app.
 **HLS variable imports, changing initialization files and advanced DASH
@@ -547,11 +547,21 @@ HLS parts, named HLS cameras in the desktop picker and recording across
 multiple live DASH periods.
 Build `2026122905` adds live HLS link renewal, declared gap handling,
 DASH camera selection, mirror fallback and numbered segment limits.
-Build `2026122906` adds the following stream and player improvements.
+Build `2026122906` adds Smooth Streaming, HLS backup servers and mixed
+MP4/WebM tracks. Build `2026122907` adds more video detection methods
+and distinguishes DASH encodings at the same resolution.
 The desktop changes are available in source. Reloading the extension
 alone leaves the installed desktop app unchanged. A disabled choice with
 **Update Klippo** needs a newer desktop build.
 
+- **Choose the right stream.** A DASH player can replace a playlist at
+  the same address. Klippo refreshes the menu and removes old qualities.
+  If a selection expires, choose again. HLS and DASH rows show the frame
+  rate and SDR or HDR range when supplied. Two 1080p encodes can have
+  different codecs, frame rates or color ranges. Desktop build
+  `2026122907` keeps those DASH choices distinct through download and
+  can identify video by codec when a manifest omits its type and height.
+  An older desktop may offer only the highest bitrate at that height.
 - **HLS quality and sound.** Seek previews and image playlists are hidden.
   A higher-bitrate audio-only stream stays behind the video choices.
   An original soundtrack inside the video can remain the default even
@@ -619,11 +629,14 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   **Find videos** and the extension also read nested JSON-LD video
   encodings, references within the same JSON-LD graph, VideoObject
   microdata, lazy player attributes, quality maps and video preloads.
-  The extension also checks bounded player updates delivered as server-sent
-  events, newline-delimited JSON or JSON text sequences. It can suggest
-  HTTP links from SMIL, XSPF and inline HLS masters supplied as text,
-  encoded data or a playlist Blob. A **Video + audio** suggestion checks
-  both same-origin playlists. For finished single-file HLS, Klippo can
+  The extension checks video fields on clip, reel, asset and playback
+  endpoints. It samples incoming player updates over WebSocket and
+  EventSource, as well as newline-delimited JSON and JSON text sequences.
+  It can suggest HTTP links from SMIL, XSPF and inline HLS or DASH
+  playlists supplied as text, encoded data or a Blob. An inline DASH
+  manifest can point to another manifest or to whole MP4 or WebM files
+  in one static period. A **Video + audio** suggestion checks both
+  same-origin tracks before offering the download. For finished single-file HLS, Klippo can
   confirm an MP4 when the initialization and media ranges cover the
   file from byte zero to its reported end. Separate fragments without
   a retrievable playlist or complete file may need [player recording](#record-one-player).
@@ -641,16 +654,22 @@ alone leaves the installed desktop app unchanged. A disabled choice with
 - On pages with several videos, hover over the one you want. The bar
   matches observed segments to HLS variables and DASH templates or lists.
   It can follow cloned Fetch responses, early XHR reads, FileReader,
-  explicit buffer slices and transfers, a Blob rebuilt from a single
-  source, stream pipelines and a new `Response` made from a known stream.
+  explicit buffer slices and transfers, a Blob or File rebuilt from a
+  single source, stream pipelines and a new `Response` made from a known
+  stream. The extension also tracks full byte-array copies, structured
+  clones in player messages and transfers through a local MessageChannel.
   Mixed or independently rebuilt bytes can still require a manual choice.
   A shared intro or advertisement cannot decide which playlist to save.
   If several players could own a stream, review the choice or play a
   little longer. **Show media** lists the whole tab.
 - The extension checks player responses at unnamed addresses and
   `.php`, `.bin` or `.dat` endpoints. It recognizes video in MP4, MOV,
-  WebM, Matroska, AVI, FLV, MPEG program streams and complete 188-byte
-  MPEG transport streams with a known length. For MP4 this includes
+  WebM, Matroska, AVI, FLV, WMV and MPEG program streams. With a known
+  length, it can recognize complete 188-byte TS and 192-byte M2TS files.
+  When a player reads a whole fragmented MP4 into a buffer or Blob,
+  Klippo checks the video track, fragment sequence and media boxes.
+  An isolated initialization file or media fragment is excluded.
+  Other MP4 layouts include
   leading padding, large indexes and a final media box that runs to
   the end of an unknown-length response. It checks up to 4 MiB at the start
   and can combine header and index observations for the same file.

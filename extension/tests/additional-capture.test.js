@@ -56,7 +56,26 @@ function attach(ui, get) {
   const { window, document } = ui;
   window.Response = LocalResponse;
   window.Blob = class LocalBlob extends Blob {};
+  window.File = class LocalFile extends Blob {
+    constructor(parts, name, options) { super(parts, options); this.name = name; }
+  };
+  window.Uint8Array = class LocalBytes extends Uint8Array {};
+  class LocalPort extends Element {
+    postMessage(value, transfer = []) {
+      const data = structuredClone(value, { transfer });
+      queueMicrotask(() => this.target.fire("message", this.target, { data, isTrusted: true }));
+    }
+  }
+  window.MessageChannel = class LocalChannel {
+    constructor() {
+      this.port1 = new LocalPort("port1");
+      this.port2 = new LocalPort("port2");
+      this.port1.target = this.port2;
+      this.port2.target = this.port1;
+    }
+  };
   window.EventSource = LocalEvents;
+  window.WebSocket = class LocalSocket extends LocalEvents {};
   window.structuredClone = structuredClone;
   window.fetch = async src => {
     const { body, type = octet, status = 200, headers, final } = get(src);
@@ -67,10 +86,11 @@ function attach(ui, get) {
     return response;
   };
   vm.runInNewContext(main, { window, document, location: new URL(page), URL: LocalURL, TextDecoder, setTimeout,
-    clearTimeout, CustomEvent, Blob, atob, TransformStream, WritableStream, FileReader: LocalReader,
+    clearTimeout, CustomEvent, Blob, atob, TransformStream, WritableStream, AbortSignal, FileReader: LocalReader,
     Response: LocalResponse, XMLHttpRequest: LocalXHR, MediaSource, SourceBuffer, HTMLVideoElement: Video });
   return { fetch: window.fetch, object: LocalURL.createObjectURL, xhr: new LocalXHR(), MediaSource, Response: window.Response,
-    Blob: window.Blob, clone: window.structuredClone, Reader: LocalReader };
+    Blob: window.Blob, File: window.File, clone: window.structuredClone, Reader: LocalReader,
+    get Bytes() { return window.Uint8Array; }, get Channel() { return window.MessageChannel; } };
 }
 
 function hints(ui) {
@@ -985,4 +1005,255 @@ test("an inline single-file HLS playlist needs every range and a matching comple
   const [item] = bg.context.visibleItems(tab.id);
   assert.equal(item.url, url + "/show.mp4");
   assert.equal(item.size, file.length);
+});
+
+function completeFragments({ codec, video = true, id = 1, second = 2, index = false } = {}) {
+  const word = n => [0, 0, 0, n];
+  const track = video ? m.videoTrack({ codec }) : m.audioTrack();
+  track.writeUInt32BE(1, track.indexOf("tkhd") + 16);
+  const init = m.box("moov", track, m.box("mvex", m.box("trex", word(0), word(1), Buffer.alloc(16))));
+  const part = n => m.box("moof", m.box("mfhd", word(0), word(n)),
+    m.box("traf", m.box("tfhd", word(0), word(id)), m.box("trun", word(0), word(24))));
+  const payload = m.box("mdat", Buffer.alloc(350000));
+  return Buffer.concat([m.ftyp(), init, ...(index ? [m.sidx(2, 6)] : []), part(1), payload, part(second), payload]);
+}
+
+test("a complete fragmented MP4 is distinct from an init, a media part, or a partial response", async () => {
+  for (const index of [false, true]) {
+    const player = await binaryPlayer(), body = completeFragments({ index });
+    await player.read(url + ".bin", body);
+    assert.equal(player.items()[0]?.size, body.length);
+    assert.equal(player.items()[0]?.type, "mp4");
+  }
+  const full = completeFragments();
+  const invalid = [completeFragments({ codec: "encv" }), completeFragments({ video: false }),
+    completeFragments({ id: 3 }), completeFragments({ second: 5 }), full.subarray(0, -8),
+    full.subarray(0, full.lastIndexOf("moof") - 4), full.subarray(full.indexOf("moof") - 4),
+    Buffer.concat([full, m.box("pssh")])];
+  const player = await binaryPlayer();
+  for (const [i, sample] of invalid.entries()) await player.read(url + i + ".bin", sample);
+  await player.read(url + "length.bin", full, null, null, { "content-length": String(full.length + 1) });
+  await player.read(url + ".dat", full, "bytes 0-" + (full.length - 1) + "/" + (full.length + 100));
+  assert.deepEqual(player.items(), []);
+});
+
+function wmvFile() {
+  const object = (id, size) => {
+    const value = Buffer.alloc(size);
+    value.write(id, "hex");
+    value.writeUInt32LE(size, 16);
+    return value;
+  };
+  const header = object("3026b2758e66cf11a6d900aa0062ce6c", 30);
+  const file = object("a1dcab8c47a9cf118ee400c00c205365", 104);
+  const stream = object("9107dcb7b7a9cf118ee600c00c205365", 129);
+  const data = object("3626b2758e66cf11a6d900aa0062ce6c", 400050);
+  header.writeUInt32LE(263, 16);
+  header.set([2, 0, 0, 0, 1, 2], 24);
+  file.writeUInt32LE(263 + data.length, 40);
+  file.writeUInt32LE(100, 56);
+  data.writeUInt32LE(100, 40);
+  stream.write("c0ef19bc4d5bcf11a8fd00805f5c442b", 24, "hex");
+  stream.writeUInt32LE(51, 64);
+  stream.writeUInt32LE(720, 78);
+  stream.writeUInt32LE(480, 82);
+  return Buffer.concat([header, file, stream, data]);
+}
+
+test("clear WMV and 192-byte M2TS need complete responses, matching video headers and sound packet structure", async () => {
+  const expand = ts => {
+    const packets = Buffer.alloc(ts.length / 188 * 192);
+    for (let i = 0; i < ts.length; i += 188) packets.set(ts.subarray(i, i + 188), i / 188 * 192 + 4);
+    return packets;
+  };
+  const wmv = wmvFile(), m2ts = expand(containerSamples(true).ts);
+  const player = await binaryPlayer();
+  for (const [type, body] of Object.entries({ wmv, m2ts })) {
+    await player.read(url + type + ".bin", body);
+    assert.equal(player.items().find(row => row.type === type)?.size, body.length);
+  }
+  const denied = await binaryPlayer();
+  const locked = wmvFile(), wrong = wmvFile(), broken = Buffer.from(m2ts);
+  locked[134 + 73] = 128;
+  wrong[134 + 24] = 0;
+  broken[4 + 192 * 4] = 0;
+  for (const [i, body] of [locked, wrong, wmv.subarray(0, -1), expand(containerSamples(false).ts), broken, m2ts.subarray(0, -4)].entries()) {
+    await denied.read(url + i + ".dat", body);
+  }
+  await denied.read(url + ".bin", m2ts, "bytes 0-" + (m2ts.length - 1) + "/" + (m2ts.length * 2));
+  assert.deepEqual(denied.items(), []);
+});
+
+test("player WebSockets expose only bounded inbound media hints and detach after close or navigation", async () => {
+  const ui = await panel({ globals });
+  attach(ui, () => { throw Error("no requests"); });
+  const open = path => new ui.window.WebSocket("wss://cdn.example.org" + path);
+  const valid = JSON.stringify({ type: "next", payload: { data: { getLesson: {
+    videoPlayer: { sources: [{ file: "/lecture.m3u8" }] } } } }, private: "never-share" });
+  const extra = JSON.stringify({ player: { file: other } });
+  const socket = open("/graphql/socket?auth=never-share");
+  let received;
+  socket.addEventListener("message", e => { received = e.data; });
+  for (const path of ["/chat", "/profile/video", "/notifications/graphql", "/chat/player", "/v1/assets/42"]) {
+    const unrelated = open(path);
+    assert.ok(!unrelated.listeners.message?.length, path);
+    unrelated.fire("message", unrelated, { data: extra });
+  }
+  for (const data of [Buffer.from(extra), "not json", JSON.stringify({ type: "next", data: { url: other } }),
+    JSON.stringify({ player: { drm: true, sources: [other] } }), valid]) socket.fire("message", socket, { data });
+  assert.equal(received, valid);
+  socket.fire("close");
+  socket.fire("message", socket, { data: extra });
+  const huge = open("/player");
+  huge.fire("message", huge, { data: " ".repeat(262145) + extra });
+  assert.equal(huge.listeners.message.length, 0);
+  const limited = open("/video");
+  for (let i = 0; i < 24; i++) limited.fire("message", limited, { data: "{}" });
+  limited.fire("message", limited, { data: extra });
+  assert.equal(limited.listeners.message.length, 0);
+  assert.deepEqual(hints(ui).map(h => h.url), ["https://cdn.example.org/lecture.m3u8"]);
+  assert.doesNotMatch(JSON.stringify(ui.messages), /never-share/);
+  assert.deepEqual(ui.downloads(), []);
+  const left = open("/lesson");
+  ui.window.fire("pagehide");
+  assert.equal(left.listeners.message.length, 0);
+  assert.deepEqual(hints(ui), []);
+});
+
+test("clip, reel and asset API responses recognize scoped video settings and line records", async () => {
+  const lesson = JSON.stringify({ data: { getLesson: { videoPlayer: { sources: [{ file: master }] } } } });
+  for (const [path, type, body, ok] of [
+    ["/api/v1/clip/38", "application/json", lesson, true],
+    ["/api/clips/38", "application/json", JSON.stringify({ clip: { src: master } }), true],
+    ["/api/asset/88", "application/json", JSON.stringify({ asset: { url: master } }), false],
+    ["/api/v2/assets/18", "application/json", lesson, true],
+    ["/api/reel/3", "application/jsonl", lesson + "\n{}\n", true],
+    ["/reels/2/play", "text/x-ndjson", lesson + "\n{}\n", true],
+    ["/api/play/82", "application/x-jsonlines", lesson + "\n{}\n", true],
+    ["/api/profile/clip", "application/json", lesson, false],
+    ["/inbox", "application/json", lesson, false],
+  ]) {
+    const ui = await panel({ globals });
+    const api = attach(ui, () => ({ type, body }));
+    assert.equal(await (await api.fetch("https://cdn.example.org" + path)).text(), body);
+    await sleep(20);
+    assert.deepEqual(hints(ui).map(h => h.url), ok ? [master] : [], path);
+    assert.deepEqual(ui.downloads(), []);
+  }
+});
+
+test("inline DASH offers complete files and a same-origin sound track from settings, data addresses and Blobs", async () => {
+  const body = '<MPD type="static"><BaseURL>https://cdn.example.org/media/</BaseURL><Period>' +
+    '<AdaptationSet mimeType="video/mp4"><Representation><BaseURL>film.mp4?a=1&amp;b=2</BaseURL></Representation></AdaptationSet>' +
+    '<AdaptationSet mimeType="audio/mp4"><Representation><BaseURL>en.m4a</BaseURL></Representation></AdaptationSet></Period></MPD>';
+  const read = async (text, blob) => {
+    const ui = await panel({ globals });
+    const reply = JSON.stringify({ player: { dash: text } });
+    const api = attach(ui, () => ({ type: "application/json", body: reply }));
+    if (blob) api.object(new api.Blob([text], { type: "application/dash+xml" }));
+    else await (await api.fetch(url + "/player")).text();
+    await sleep(20);
+    return hints(ui);
+  };
+  for (const mode of ["json", "blob", "data"]) {
+    const list = await read(mode === "data" ? "data:application/dash+xml;base64," + Buffer.from(body).toString("base64") : body, mode === "blob");
+    assert.equal(list.length, 1);
+    assert.equal(list[0].url, "https://cdn.example.org/media/film.mp4?a=1&b=2");
+    assert.equal(list[0].audio, "https://cdn.example.org/media/en.m4a");
+    assert.equal(list[0].dashFile, true);
+  }
+  for (const unsafe of [body.replace("static", "dynamic"), body.replace("film.mp4", "segment.m4s"),
+    body.replace("en.m4a", "https://audio.example/en.m4a"), body.replace("<Period>", "<Period/><Period>"),
+    ...["ContentProtection", "SegmentTemplate", "SegmentList"].map(tag => body.replace("<Period>", "<Period><" + tag + "/>"))]) {
+    assert.deepEqual(await read(unsafe), []);
+  }
+  const redirect = await read(body.replace("<Period>", "<Location>/real.mpd</Location><Period>"));
+  assert.deepEqual(redirect.map(h => h.url), ["https://cdn.example.org/real.mpd"]);
+});
+
+test("video ownership follows explicit typed-array copies, files and player message transfers", async () => {
+  const own = new URL("single.ts", other).href;
+  const manifest = () => "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nsingle.ts\n#EXT-X-ENDLIST";
+  const modes = [
+    async (r, api) => new api.Bytes(await r.arrayBuffer()).slice(),
+    async (r, api) => new api.Bytes(new api.Bytes(await r.arrayBuffer())),
+    async (r, api) => {
+      const input = new api.Bytes(await r.arrayBuffer());
+      const out = new api.Bytes(input.byteLength);
+      out.set(input);
+      return out;
+    },
+    async (r, api) => new api.File([await r.arrayBuffer()], "movie.ts").arrayBuffer(),
+    async (r, api) => {
+      const data = await r.arrayBuffer();
+      const value = api.clone({ payload: { data }, name: "player" }, { transfer: [data] });
+      assert.equal(data.byteLength, 0);
+      return value.payload.data;
+    },
+    async (r, api) => {
+      const data = await r.arrayBuffer();
+      const { port1, port2 } = new api.Channel();
+      const bytes = await new Promise(resolve => {
+        port1.addEventListener("message", e => {
+          if (e.data?.chunk) resolve(e.data.chunk);
+        });
+        port2.postMessage("start");
+        port2.postMessage({ chunk: data }, [data]);
+        port1.fire("message", port1, { isTrusted: false, data: "synthetic" });
+      });
+      assert.equal(data.byteLength, 0);
+      port1.fire("close");
+      assert.equal(port1.listeners.message.length, 1);
+      assert.equal(port2.listeners.message.length, 0);
+      return bytes;
+    },
+  ];
+  for (const options of [{ signal: new AbortController().signal }, { preventClose: true }]) {
+    modes.push(async r => {
+      let bytes, closed = false;
+      const sink = new WritableStream({ write(chunk) { bytes = chunk; }, close() { closed = true; } });
+      await r.body.pipeTo(sink, options);
+      assert.equal(closed, !options.preventClose);
+      assert.equal(sink.locked, false);
+      return bytes;
+    });
+  }
+  for (const consume of modes) {
+    const ui = await twoPlayers({ parts: [own], manifest, consume });
+    assert.deepEqual(ui.downloads(), [other], String(consume));
+  }
+  for (const consume of [
+    async (r, api) => {
+      const source = new api.Bytes(await r.arrayBuffer());
+      const out = new api.Bytes(source.byteLength);
+      out.set(source);
+      out.set(new api.Bytes(1));
+      return out.slice();
+    },
+    async (r, api) => {
+      const source = new api.Bytes(await r.arrayBuffer());
+      const out = new api.Bytes(source.byteLength);
+      out.set(source.subarray(1));
+      return out;
+    },
+    async (r, api) => new api.File([await r.arrayBuffer(), new Uint8Array(8)], "parts.ts").arrayBuffer(),
+  ]) {
+    assert.deepEqual((await twoPlayers({ parts: [own], manifest, consume })).downloads(), [], String(consume));
+  }
+});
+
+test("an aborted pipe keeps native errors, and cloning an envelope never invokes an accessor twice", async () => {
+  const ui = await panel({ globals });
+  const api = attach(ui, () => ({ body: "data", type: "video/mp4" }));
+  const controller = new AbortController();
+  controller.abort();
+  const r = await api.fetch(url);
+  const sink = new WritableStream({ write() { throw Error("pre-aborted stream was read"); } });
+  await assert.rejects(r.body.pipeTo(sink, { signal: controller.signal }), { name: "AbortError" });
+  assert.equal(sink.locked, false);
+  assert.equal(r.body.locked, false);
+  let calls = 0;
+  const copy = api.clone({ get bytes() { calls++; return 42; } });
+  assert.equal(calls, 1);
+  assert.equal(copy.bytes, 42);
 });

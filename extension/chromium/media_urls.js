@@ -2,7 +2,7 @@
 // identity in both places, preserving the original signed query fields.
 const HLS_MIMES = new Set(["application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl", "audio/mpegurl", "audio/x-mpegurl"]);
 const VERIFIED_VIDEO_TYPES = new Set(["video/mp4", "video/webm", "video/x-matroska", "video/x-msvideo",
-  "video/x-flv", "video/mpeg", "video/mp2t"]);
+  "video/x-flv", "video/mpeg", "video/mp2t", "video/vnd.dlna.mpeg-tts", "video/x-ms-wmv"]);
 const SEGMENT_MIMES = new Set(["video/mp2t", "video/iso.segment", "audio/iso.segment"]);
 const SEGMENT_EXTS = new Set(["ts", "m4s", "cmfv", "cmfa", "m4f"]);
 

@@ -12,7 +12,8 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122906;
+const EXTENSION_BUILD = 2026122907;
+const DASH_ENCODING_BUILD = 2026122907;
 const CAPTURE_FORMATS_BUILD = 2026122906;
 const TRACK_SELECTION_BUILD = 2026122905;
 const DASH_CAPTURE_BUILD = 2026122902;
@@ -40,7 +41,7 @@ const MEDIA_EXTS = {
 };
 const MIME_EXTS = {
   "video/mp4": "mp4", "video/webm": "webm", "video/x-matroska": "mkv", "video/quicktime": "mov", "video/x-flv": "flv",
-  "video/mp2t": "ts", "video/x-msvideo": "avi", "video/x-ms-wmv": "wmv", "video/3gpp": "3gp", "video/ogg": "ogv", "video/mpeg": "mpg",
+  "video/mp2t": "ts", "video/vnd.dlna.mpeg-tts": "m2ts", "video/x-msvideo": "avi", "video/x-ms-wmv": "wmv", "video/3gpp": "3gp", "video/ogg": "ogv", "video/mpeg": "mpg",
   "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/ogg": "ogg",
   "audio/opus": "opus", "audio/wav": "wav", "audio/x-wav": "wav", "audio/webm": "weba", "audio/flac": "flac",
 };
@@ -557,10 +558,12 @@ function withoutQuery(url) {
 
 function codecName(codecs) {
   const c = (codecs || "").toLowerCase();
-  if (/(^|,)\s*(avc1|avc3)/.test(c)) return "H.264";
-  if (/(^|,)\s*(hvc1|hev1)/.test(c)) return "HEVC";
+  if (/(^|,)\s*(avc1|avc3|dva1|dvav)/.test(c)) return "H.264";
+  if (/(^|,)\s*(vvc1|vvi1)/.test(c)) return "VVC";
+  if (/(^|,)\s*(vp08|vp8)/.test(c)) return "VP8";
+  if (/(^|,)\s*(hvc1|hev1|dvhe|dvh1)/.test(c)) return "HEVC";
   if (/(^|,)\s*(vp09|vp9)/.test(c)) return "VP9";
-  if (/(^|,)\s*av01/.test(c)) return "AV1";
+  if (/(^|,)\s*(av01|dav1)/.test(c)) return "AV1";
   return "";
 }
 
@@ -755,6 +758,8 @@ async function inspectPlaylist(tabId, key, original) {
         averageBandwidth,
         quality: height ? `${height}p` : "",
         codec: codecName(attr(attrs, "CODECS")),
+        fps: frameMilli(attr(attrs, "FRAME-RATE")),
+        range: videoRange(codecs, ({ SDR: 1, PQ: 16, HLG: 18 })[attr(attrs, "VIDEO-RANGE")]),
         resolution,
         audioUrl: !audioOnly && audio ? audio.url : "",
         audioGroup: audioOnly ? "" : audioGroup,
@@ -796,7 +801,7 @@ async function inspectPlaylist(tabId, key, original) {
       if (!current()) return;
       const existing = list.find(m => m.key === v.key);
       // A renewed master can also drop a language or camera name.
-      if (existing) Object.assign(existing, { audioUrl: v.audioUrl, audioGroup: v.audioGroup, angle: v.angle });
+      if (existing) Object.assign(existing, { audioUrl: v.audioUrl, audioGroup: v.audioGroup, angle: v.angle, codec: v.codec, range: v.range });
       await addMedia(tabId, {
         key: v.key,
         url: v.key,
@@ -805,6 +810,8 @@ async function inspectPlaylist(tabId, key, original) {
         quality: v.quality,
         angle: v.angle,
         codec: v.codec,
+        fps: v.fps,
+        range: v.range,
         resolution: v.resolution,
         bandwidth: v.bandwidth,
         averageBandwidth: v.averageBandwidth,
@@ -994,7 +1001,7 @@ function chooseDashAudio(audios, languages = hostConfig.audioLanguages || []) {
   return best(main.length ? main : audios);
 }
 
-/** Keep one bitrate per camera, height and container, each joined with the audio. */
+/** Keep the best bitrate for each camera, encoding and container, with its audio. */
 async function inspectManifest(tabId, key, original) {
   const source = original || await readManifest(tabId, key);
   if (!source?.current()) return;
@@ -1069,8 +1076,17 @@ async function inspectManifest(tabId, key, original) {
   const bounded = /<(?:\w+:)?SegmentTemplate\b[^>]*\sendNumber\s*=/.test(text);
   const mirrors = /<\/(?:\w+:)?BaseURL>\s*<(?:\w+:)?BaseURL\b|<BaseURL\/>\s*<BaseURL\/>/.test(text);
   const advanced = views.size > 1 || bounded || mirrors;
-  if (needsCaptureFormats || advanced || hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
+  const groups = new Map();
+  for (const v of reps.filter(isVideo)) {
+    const key = JSON.stringify([v.height, v.view, isWebm(v)]);
+    if (!groups.has(key)) groups.set(key, new Set());
+    groups.get(key).add(dashEncoding(v));
+  }
+  const precise = [...groups.values()].some(group => group.size > 1) || reps.some(v => v.inferredVideo);
+  if (precise || needsCaptureFormats || advanced || hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
+  if (!current()) return;
   const audioGroups = {};
+  let remaining = MAX_ITEMS - 1;
   for (const container of ["mp4", "webm"]) {
     const family = container === "webm" ? isWebm : isMp4;
     const videos = reps.filter(r => isVideo(r) && family(r));
@@ -1090,29 +1106,40 @@ async function inspectManifest(tabId, key, original) {
       audioGroups[container] = audios;
     }
     const audio = chooseDashAudio(audios, audioLanguages(tabId));
-    const best = new Map();
+    const best = new Map(), legacy = new Map();
     for (const v of videos) {
-      const selection = v.height + "|" + v.view;
+      const fallback = JSON.stringify([v.height, v.view]);
+      if (!legacy.has(fallback) || legacy.get(fallback).bandwidth < v.bandwidth) legacy.set(fallback, v);
+      const selection = JSON.stringify([v.view, dashEncoding(v)]);
       if (!best.has(selection) || best.get(selection).bandwidth < v.bandwidth) best.set(selection, v);
     }
     if (!current()) return;
     manifest.hidden = true;
     manifest.dashAudio = audioGroups;
-    for (const v of [...best.values()].sort((a, b) => b.height - a.height)) {
+    for (const v of [...best.values()].sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth).slice(0, remaining)) {
       if (!current()) return;
+      remaining--;
       const short = v.width && v.height ? Math.min(v.width, v.height) : v.height;
+      const multiple = groups.get(JSON.stringify([v.height, v.view, isWebm(v)])).size > 1;
+      // Previous desktop builds can select only the highest bitrate at
+      // this height. Keep that choice usable and gate other encodings.
+      const exact = multiple && (hostConfig.build >= DASH_ENCODING_BUILD ||
+        legacy.get(JSON.stringify([v.height, v.view])) !== v);
       const url = key + "#height=" + v.height + (container === "webm" ? "&format=webm" : "") +
-        (cameras ? "&" + new URLSearchParams({ view: v.view }) : "");
-      await addMedia(tabId, {
+        (cameras ? "&" + new URLSearchParams({ view: v.view }) : "") +
+        (exact ? "&encoding=" + dashEncoding(v) : "");
+      storeMedia(tabId, {
         key: url, url, kind: "dash", mime: "application/dash+xml", container,
         quality: short ? short + "p" : "",
         angle: v.angle || (cameras ? "Main camera" : ""),
         smooth, advancedDash: advanced, needsCaptureFormats: needsCaptureFormats || mixed, mixed,
         codec: codecName(v.codecs),
+        fps: v.fps, range: videoRange(v.codecs, v.transfer),
+        needsEncoding: exact || v.inferredVideo,
         videoBandwidth: v.bandwidth,
         bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
         duration: duration || null,
-        live, requiresDash: mixed || needsCaptureFormats || advanced || !!manifest.requiresDash, multiLive: live && periods.length > 1,
+        live, requiresDash: exact || v.inferredVideo || mixed || needsCaptureFormats || advanced || !!manifest.requiresDash, multiLive: live && periods.length > 1,
         withAudio: !!audio,
         encrypted: drm,
         parent: key,
@@ -1130,6 +1157,12 @@ function mediaFrames(frameId) {
 
 async function addMedia(tabId, item, skipInspection = false) {
   await restored;
+  storeMedia(tabId, item, skipInspection);
+}
+
+// A playlist and its children must share one revision while they are
+// inserted. Use only once the session has finished restoring.
+function storeMedia(tabId, item, skipInspection = false) {
   markAudio(tabId, item);
   const list = media.get(tabId) || [];
   const existing = list.find((m) => m.key === item.key);
@@ -1498,9 +1531,14 @@ function mediaSize(item, tabId) {
 function streamUpdateReason(item, tabId, audioUrl) {
   if (item.inlineAudio) {
     const audio = media.get(tabId)?.find(a => a.key === audioUrl);
-    if (!audio || audio.encrypted || audio.unsupported || audio.previewPlaylist || !audio.audioOnly) {
-      return "The separate audio playlist is unavailable. Refresh the player and check again.";
+    if (!audio || audio.encrypted || audio.unsupported || audio.previewPlaylist || !audio.audioOnly ||
+        audio.kind !== item.kind || item.kind === "file" && (!audio.hasAudio || audio.hasVideo !== false)) {
+      return item.kind === "file" ? "The separate audio file is unavailable. Refresh the player and check again." :
+        "The separate audio playlist is unavailable. Refresh the player and check again.";
     }
+  }
+  if (item.needsEncoding && hostConfig.build < DASH_ENCODING_BUILD) {
+    return "Update Klippo on this PC to save this DASH video encoding.";
   }
   if (hostConfig.build < CAPTURE_FORMATS_BUILD && item.needsCaptureFormats) {
     return "Update Klippo on this PC to save this stream with the selected tracks.";
@@ -1532,6 +1570,8 @@ function describe(item, tabId) {
   if (item.angle) parts.push(item.angle);
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
+  if (item.fps) parts.push(item.fps / 1000 + " fps");
+  if (item.range) parts.push(item.range);
   parts.push(formatName(item));
   if (!item.live && (bytes || item.kind !== "file" || audioUrl)) parts.push(estimated ? estimatedSizeText(bytes) : formatBytes(bytes));
   if (!item.live && item.duration) parts.push(formatDuration(item.duration));

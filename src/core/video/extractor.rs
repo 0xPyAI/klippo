@@ -46,6 +46,8 @@ fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
             url: address.into(),
             language: field(f, "language").to_owned(),
             angle: String::new(),
+            encoding: crate::core::dash::encoding_label(field(f, "vcodec"),
+                crate::core::dash::frame_milli(&f["fps"].to_string()), 0),
             ext: ext.into(),
             height: f["height"].as_u64().unwrap_or(0).min(32768) as u32,
             bandwidth,

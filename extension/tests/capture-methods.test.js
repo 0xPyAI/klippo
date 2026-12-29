@@ -1093,3 +1093,133 @@ test("an inline HLS pair needs two checked media playlists and never hands off a
   assert.equal(downloads[0]?.audio_url, audio);
   assert.equal(downloads[0]?.media.expects_audio, true);
 });
+
+test("same-address DASH updates retire old qualities and send only a current height", async () => {
+  const url = "https://cdn.example.org/fixed.mpd", type = "application/dash+xml";
+  const app = setup();
+  const ui = await panel({ videos: [new Video({})], handle: app.handle,
+    resources: [{ ...loaded(url, type), initiatorType: "xmlhttprequest" }] });
+  const { xhr } = pageWorld(undefined, connect(ui));
+  for (const [n, options] of [[360], [1080, 360], [1080]].entries()) {
+    const body = '<MPD mediaPresentationDuration="PT90S"><Period><AdaptationSet mimeType="video/mp4">' +
+      options.map(height => '<Representation height="' + height + '" bandwidth="2500000"/>').join("") +
+      '</AdaptationSet></Period></MPD>';
+    const data = app.headers(url, type, { requestId: "r" + n });
+    await settled();
+    xhr.open("GET", url);
+    xhr.responseType = "text";
+    xhr.finish(body, type);
+    app.fire("onCompleted", data);
+    await sleep(35);
+    assert.deepEqual(app.rows().map(r => r.height), options);
+  }
+  assert.equal((await app.bg.context.downloadMedia(tab.id, url + "#height=360")).ok, false);
+  await app.bg.context.downloadMedia(tab.id, app.rows()[0].key);
+  assert.deepEqual(app.downloads.map(d => d.url), [url + "#height=1080"]);
+});
+
+test("one DASH camera keeps same-height frame rates, codecs and HDR ranges through handoff", async () => {
+  const body = '<MPD><Period><AdaptationSet mimeType="video/mp4" width="1920" height="1080" frameRate="60">' +
+    '<Representation frameRate="30000/1001" bandwidth="1000" codecs="avc1.42"/>' +
+    '<Representation codecs="avc1.42" bandwidth="2000"/><Representation codecs="hvc1.1" bandwidth="3000"/>' +
+    '<Representation codecs="hvc1.1" bandwidth="4000"><SupplementalProperty schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics" value="16"/>' +
+    '<BaseURL>https://example.org/movie.mp4?secret=never</BaseURL></Representation></AdaptationSet></Period></MPD>';
+  const { items, sent, events } = await playerMenu(body, 2026122907);
+  assert.equal(items.length, 4);
+  assert.ok(items.every(row => !row.disabled));
+  assert.match(items[0].text, /HEVC · 60 fps · HDR \(PQ\)/);
+  assert.ok(items.some(row => row.text.includes("H.264 · 29.97 fps") && row.key.endsWith("encoding=1920-1080-avc1-29970-0")));
+  assert.match(sent.url, /#height=1080&encoding=1920-1080-hvc1-60000-16$/);
+  assert.doesNotMatch(JSON.stringify(events), /secret=never/);
+  const old = await playerMenu(body, 2026122906);
+  assert.equal(old.items.filter(row => !row.disabled).length, 1);
+  assert.match(old.sent.url, /#height=1080$/);
+});
+
+test("sparse DASH recognizes video codecs without converting captions, images or audio to video", async () => {
+  const wrap = attrs => '<MPD><Period><AdaptationSet><Representation ' + attrs + '/></AdaptationSet>' +
+    '<AdaptationSet mimeType="audio/mp4"><Representation codecs="mp4a.40.2"/></AdaptationSet></Period></MPD>';
+  for (const attrs of ['codecs="avc1.42" width="1920"', 'codecs="avc1.42" frameRate="25"']) {
+    const current = await playerMenu(wrap(attrs), 2026122907);
+    assert.match(current.items[0].text, /H\.264.*with audio/);
+    assert.match(current.sent.url, /#height=0$/);
+    assert.equal((await playerMenu(wrap(attrs), 2026122906)).sent, undefined);
+  }
+  const { bg } = setup();
+  for (const attrs of ['codecs="avc1" contentType="image"', 'codecs="mp4a.40.2"', 'codecs="wvtt"',
+    'codecs="av01" audioSamplingRate="44100"', 'width="1920"']) {
+    assert.equal(bg.context.dashRepresentations(wrap(attrs)).some(r => r.mime.startsWith("video/")), false);
+  }
+});
+
+test("equal-height HLS rows identify the frame rate and video range for each address", async () => {
+  const variant = (rate, range) => '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1920x1080,CODECS="avc1.42,mp4a.40.2",FRAME-RATE=' +
+    rate + ',VIDEO-RANGE=' + range + '\n' + range + '.m3u8\n';
+  const { items } = await playerMenu("#EXTM3U\n" + variant(30, "SDR") + variant(60, "HLG"));
+  assert.equal(items.length, 2);
+  assert.match(items.find(r => r.url.endsWith("/SDR.m3u8")).text, /30 fps · SDR/);
+  assert.match(items.find(r => r.url.endsWith("/HLG.m3u8")).text, /60 fps · HDR \(HLG\)/);
+});
+
+test("inline DASH verifies video and sound, rejects encrypted and unrelated audio, then hands off the checked pair", async () => {
+  const video = "https://cdn.example.org/show.mp4";
+  const sound = "https://cdn.example.org/sound.m4a";
+  const body = track => Buffer.concat([media.ftyp(), media.box("moov", track), media.box("mdat", Buffer.alloc(400000))]);
+  const picture = body(media.videoTrack());
+  const good = body(media.audioTrack());
+  let audio = good, listed = sound;
+  const { bg, handle, rows, downloads, reads } = setup({
+    api: { "tabs.sendMessage": async () => ({ page, hints: [
+      { url: video, audio: listed, kind: "file", mime: "video/mp4", dashFile: true },
+    ] }) },
+    fetch: async (url, options) => {
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.referrerPolicy, "no-referrer");
+      const data = url === sound ? audio : picture;
+      if (!data) return new Response("expired", { status: 403 });
+      return response(url, data, url === sound ? "audio/mp4" : "video/mp4", { "content-length": String(data.length) });
+    },
+  });
+  const suggest = async () => (await handle({ type: "page-suggestions", tabId: tab.id }, {})).items;
+  const hint = (await suggest())[0];
+  assert.match(hint.text, /Video \+ audio/);
+  const check = () => handle({ type: "check-page-video", key: hint.key, tabId: tab.id, page }, {});
+  listed = "https://other.example.org/sound.m4a";
+  assert.deepEqual(plain(await suggest()), []);
+  assert.equal((await check()).ok, false);
+  assert.deepEqual(reads, []);
+  listed = sound;
+  for (audio of [picture, null, body(media.audioTrack({ seconds: 45 })), body(media.audioTrack({ codec: "enca" })),
+    Buffer.concat([media.ftyp(), media.box("moov", media.audioTrack())])]) {
+    assert.equal((await check()).ok, false);
+    assert.deepEqual(rows(), []);
+  }
+  audio = good;
+  assert.ok((await check()).ok);
+  assert.equal(rows().length, 1);
+  assert.equal(rows()[0].size, good.length + picture.length);
+  assert.match(rows()[0].text, /with audio/);
+  assert.deepEqual(downloads, []);
+  await bg.context.downloadMedia(tab.id, rows()[0].key);
+  assert.equal(downloads[0]?.url, video);
+  assert.equal(downloads[0]?.audio_url, sound);
+  assert.equal(downloads[0]?.media.expects_audio, true);
+});
+
+test("the latest DASH response wins a burst and replaces even restored worker rows", async () => {
+  const url = "https://cdn.example.org/fixed.mpd";
+  const update = (app, height) => app.handle({ type: "player-playlist", url, request: url, observed: true,
+    text: '<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation height="' + height +
+      '"/></AdaptationSet></Period></MPD>' });
+  const app = setup();
+  await Promise.all([update(app, 360), update(app, 720), update(app, 1080)]);
+  assert.deepEqual(app.rows().map(r => r.height), [1080]);
+  const saved = plain(vm.runInContext("Object.fromEntries(media)", app.bg.context));
+  const restarted = setup({ api: { "storage.session.get": async () => ({ media: saved }) } });
+  await settled();
+  assert.deepEqual(restarted.rows().map(r => r.height), [1080]);
+  await update(restarted, 480);
+  assert.deepEqual(restarted.rows().map(r => r.height), [480]);
+  assert.equal((await restarted.bg.context.downloadMedia(tab.id, app.rows()[0].key)).ok, false);
+});

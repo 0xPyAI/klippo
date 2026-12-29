@@ -15,6 +15,7 @@ pub struct Variant {
     pub language: String,
     /// Display name of the selected HLS or DASH camera.
     pub angle: String,
+    pub encoding: String,
     pub ext: String,
     pub height: u32,
     pub bandwidth: u64,
@@ -111,6 +112,7 @@ pub fn media_extension(ext: &str) -> bool {
             | "mpeg"
             | "flv"
             | "wmv"
+            | "m2ts"
             | "3gp"
             | "ogg"
             | "ogv"
@@ -188,15 +190,19 @@ fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Stri
         // Only offer a WebM-only camera on the WebM pass, after checking
         // for compatible audio. A named viewpoint may use a different codec.
         let mp4 = mpd.representations.iter().any(|r| r.is_video() && r.is_mp4() && mpd.fits_periods(r));
-        let mut heights = HashSet::new();
-        for rep in mpd.representations.iter().filter(|rep| {
+        let candidates: Vec<_> = mpd.representations.iter().filter(|rep| {
             let family = if mp4 { rep.is_mp4() } else { rep.is_webm() };
             family && rep.is_video() && mpd.fits_periods(rep)
-        }).take(256) {
-            if !heights.insert((rep.height, &rep.view)) {
+        }).take(256).collect();
+        let mut encodings = HashSet::new();
+        for rep in &candidates {
+            let encoding = rep.encoding();
+            if !encodings.insert((encoding.clone(), &rep.view)) {
                 continue;
             }
-            let (choice, audio) = mpd.choose_view(Some(rep.height), &langs, Some(&rep.view)).map_err(|e| e.to_string())?;
+            let precise = url.fragment().is_some_and(|s| s.split('&').any(|f| f.starts_with("encoding="))) ||
+                candidates.iter().any(|r| r.height == rep.height && r.view == rep.view && r.encoding() != encoding);
+            let (choice, audio) = mpd.choose_encoding(Some(rep.height), &langs, Some(&rep.view), Some(&encoding)).map_err(|e| e.to_string())?;
             let webm = choice.is_webm();
             let mut address = url.clone();
             let mut fragment = format!("height={}", choice.height);
@@ -207,6 +213,10 @@ fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Stri
                 fragment.push('&');
                 fragment.push_str(&url::form_urlencoded::Serializer::new(String::new()).append_pair("view", &choice.view).finish());
             }
+            if precise {
+                fragment.push_str("&encoding=");
+                fragment.push_str(&encoding);
+            }
             if let Some(lang) = &explicit {
                 fragment.push_str("&audio=");
                 fragment.push_str(lang);
@@ -216,6 +226,7 @@ fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Stri
                 url: address.into(),
                 height: choice.height,
                 angle: choice.angle.clone(),
+                encoding: dash::encoding_label(&choice.codecs, choice.fps, choice.transfer),
                 stream: true,
                 bandwidth: mpd.presentation_bandwidth(choice, audio),
                 ext: if audio.is_some_and(|a| a.is_webm() != webm) { "mkv" } else if webm { "webm" } else { "mp4" }.into(),
@@ -338,6 +349,8 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
                 url: target.into(),
                 stream: true,
                 audio_only,
+                encoding: dash::encoding_label(&codecs, dash::frame_milli(&attr(attrs, "FRAME-RATE").unwrap_or_default()),
+                    match attr(attrs, "VIDEO-RANGE").as_deref() { Some("PQ") => 16, Some("HLG") => 18, Some("SDR") => 1, _ => 0 }),
                 ext: if audio_only { "m4a" } else { "mp4" }.into(),
                 height,
                 bandwidth,
@@ -873,6 +886,55 @@ mod tests {
         let hls = hls_video(master, &url, &prefs).unwrap();
         assert_eq!(hls.variants[0].audio.as_deref(), Some("https://media.example.org/fr.m3u8"));
         assert_eq!(hls.variants[1].url, "https://media.example.org/fr.m3u8");
+    }
+
+    #[test]
+    fn dash_encoding_survives_reordering_and_rejects_changed_tracks() {
+        let base = Url::parse("https://example.org/movie.mpd?a=1#audio=en").unwrap();
+        let section = r#"<Period duration="PT3S"><AdaptationSet mimeType="video/mp4" height="1080" width="1920">
+          <Representation codecs="avc1.4d" frameRate="30000/1001" bandwidth="100"><BaseURL>film.mp4</BaseURL></Representation>
+          <Representation codecs="avc1.4d" frameRate="60" bandwidth="200"><BaseURL>sports.mp4</BaseURL></Representation>
+          <Representation codecs="hvc1.1" frameRate="60" bandwidth="500">
+            <SupplementalProperty schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics" value="16"/>
+            <BaseURL>hdr.mp4</BaseURL></Representation>
+          <Representation codecs="hvc1.1" frameRate="60" bandwidth="400"><BaseURL>hevc.mp4</BaseURL></Representation>
+        </AdaptationSet><AdaptationSet mimeType="audio/mp4" lang="en"><Representation bandwidth="20"><BaseURL>en.m4a</BaseURL></Representation></AdaptationSet></Period>"#;
+        let xml = format!("<MPD>{section}{section}</MPD>");
+        let choices = dash_video(&xml, &base, &[]).unwrap().variants;
+        assert_eq!(choices.len(), 4);
+        for (encoding, name, token) in [
+            ("H.264 · 29.97 fps", "film.mp4", "avc1-29970-0"),
+            ("H.264 · 60 fps", "sports.mp4", "avc1-60000-0"),
+            ("HEVC · 60 fps · HDR (PQ)", "hdr.mp4", "hvc1-60000-16"),
+            ("HEVC · 60 fps", "hevc.mp4", "hvc1-60000-0"),
+        ] {
+            let choice = choices.iter().find(|v| v.encoding == encoding).unwrap();
+            assert!(choice.url.ends_with(&format!("#height=1080&encoding=1920-1080-{token}&audio=en")));
+            let selected = Url::parse(&choice.url).unwrap();
+            let parsed = dash::parse(&xml.replace("bandwidth=\"100\"", "bandwidth=\"800\""), &selected).unwrap();
+            let (rep, sound) = parsed.choose(Some(1080), &[]).unwrap();
+            assert_eq!(sound.unwrap().lang, "en");
+            let files = parsed.playlist(rep).unwrap().segments;
+            assert_eq!(files.len(), 2);
+            assert!(files.iter().all(|s| s.url.ends_with(name)));
+            assert!(dash::parse(&xml.replace("1080", "720"), &selected).is_err());
+            let later = format!("<MPD>{section}{}</MPD>", section.replace("1080", "720"));
+            assert!(dash::parse(&later, &selected).unwrap().choose(Some(1080), &[]).is_err());
+        }
+        let playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1920x1080,CODECS=\"hvc1.1,mp4a.40.2\",FRAME-RATE=60,VIDEO-RANGE=HLG\nv.m3u8\n";
+        assert_eq!(hls_video(playlist, &base, &[]).unwrap().variants[0].encoding, "HEVC · 60 fps · HDR (HLG)");
+    }
+
+    #[test]
+    fn dash_sparse_video_uses_known_codecs_and_respects_conflicts() {
+        let url = Url::parse("https://media.example/show.mpd").unwrap();
+        let read = |attrs: &str| dash::parse(&format!("<MPD><Period><AdaptationSet><Representation {attrs}/></AdaptationSet></Period></MPD>"), &url).unwrap();
+        assert!(read(r#"codecs="avc1.4d" width="1024""#).representations[0].is_video());
+        assert!(read(r#"codecs="vp09.00" frameRate="30""#).representations[0].is_webm());
+        for attrs in [r#"codecs="avc1.4d" contentType="image""#, r#"codecs="vp9" mimeType="audio/webm""#,
+            r#"codecs="av01" audioSamplingRate="44000""#, r#"codecs="mp4a.40.2""#, r#"codecs="wvtt""#, r#"width="900""#] {
+            assert!(!read(attrs).representations[0].is_video(), "{attrs}");
+        }
     }
 
     #[test]

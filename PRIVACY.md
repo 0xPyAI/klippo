@@ -29,9 +29,16 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   The extension can match a Blob or media buffer to a player request using
   local object references and the player's selected source. This includes
   cloned Fetch responses, XHR response getters, FileReader, transferred
-  buffers, Blobs assembled from known parts, slices, stream pipelines
-  and Response objects created from a recognized source. The matching
-  step uses weak references to these objects. It can check a
+  buffers, Blobs and Files assembled from known parts, byte-array copies,
+  slices, stream pipelines and Response objects created from a recognized
+  source. The matching step uses weak references to these objects.
+  When a video SourceBuffer opens, Klippo can follow transfers through
+  new MessageChannels in that frame. It tracks the sequence, named field
+  paths and media addresses for up to 32 pending transfers per direction
+  on at most 24 channels. The matching listeners detach after 30 seconds
+  without a media transfer or when the page is hidden. Klippo does not
+  save message bodies or transfer video buffers to another process for
+  matching. It can check a
   local Blob or inline Base64 video's header and index to see whether
   the browser can save it as a complete file. Base64 video is decoded
   locally in the frame. These bytes do not go through page events or
@@ -51,8 +58,11 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   URLs and license data from this event. It stores the resulting media
   entries in browser session storage when available. It does not save
   raw playlist bodies. For DASH XML documents, camera labels and
-  viewpoint identifiers can cross this event. Mirror URLs remain in the
-  page. Smooth Streaming quality information omits codec initialization
+  viewpoint identifiers, codecs, frame rates and HDR information can
+  cross this event. Network manifest mirror URLs remain in the page.
+  To suppress identical bursts the page can hold up to eight compact
+  DASH descriptions of at most 16,384 characters each until replacement
+  or page hide. Smooth Streaming quality information omits codec initialization
   data and media templates. For low-latency HLS the page event reports part
   durations without the part addresses. Private initialization queries
   stay in the page. For up to 32 playlists, the page reader can compare
@@ -61,7 +71,9 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   and endpoints such as `.php`, `.bin` and `.dat`. The page reader inspects
   up to 64 KiB at the start and at a trailing MP4 index. When a leading
   MP4 index or padding box declares a larger size, the reader can extend
-  its initial sample up to 4 MiB. It can match
+  its initial sample up to 4 MiB. For a fragmented MP4 already read
+  by a player, Klippo can inspect up to 4 MiB of box headers and index
+  data in that buffer or Blob, skipping media payloads. It can match
   separate ranges by address, size and an available ETag or modification
   time. Up to eight pending entries per frame can hold an offset or
   64 KiB of a suffix in memory. Entries expire on the next range check
@@ -75,21 +87,25 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   streams, newline-delimited JSON and JSON text sequences. It reads up to
   24 records or multipart sections. It samples a Fetch copy for at most
   ten seconds and attaches temporary listeners to at most four native
-  EventSource streams per frame for up to ten seconds. It never opens
-  another player connection or reads or replays POST bodies. Text and
+  EventSource or WebSocket connections per frame for up to ten seconds.
+  Player, GraphQL, lesson and similar WebSocket routes can supply
+  incoming text messages. The reader skips outgoing and binary messages
+  and excludes chat, inbox, notification and account routes. It never
+  opens another player connection or reads or replays POST bodies. Text and
   Fetch responses have a 256 KiB limit. Native event messages have a
   combined limit of 262,144 characters per stream. Structured XHR responses are inspected using
   a bounded set of player fields. Up to 16 source hints per frame can be
   reused for two minutes. Opening **Show media** also checks main-page and
   embedded player metadata, including Open Graph, Twitter stream, JSON-LD,
   VideoObject microdata, lazy player attributes, video preloads and embedded
-  JSON settings. SMIL, XSPF and inline HLS masters can supply media links.
+  JSON settings. SMIL, XSPF, inline HLS and inline DASH can supply media
+  links, including complete video and audio file addresses.
   Selected addresses, media types, the byte count of a single-file
-  playlist and a separate HLS audio link can pass through local page
+  playlist and a separate HLS or DASH audio link can pass through local page
   events visible to scripts in that frame.
   Raw JSON bodies are not stored. **Check** verifies a suggestion without
   cookies, a referrer or redirects. A **Video + audio** check requests
-  both playlists on the same origin. A check may read up to 4 MiB of a media response
+  both tracks on the same origin. A check may read up to 4 MiB of a media response
   with a leading MOV or padding box. **Download** sends a selected stream
   to Klippo. During a download the app can try alternate DASH or HLS
   locations listed by the manifest. It may reread an HLS master playlist

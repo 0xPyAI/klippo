@@ -98,17 +98,18 @@ function observePlayerResources(notify) {
 function pageVideoHints() {
   const hints = new Map();
   const base = document.baseURI || location.href;
-  function add(value, type = "", companion, fullBytes) {
+  function add(value, type = "", companion, fullBytes, inline) {
     if (typeof value !== "string" || typeof type !== "string" || !value.trim() ||
         value.length > 8192 || hints.size >= 8) return;
     const url = playerAddress(value, base);
-    if (!url || url === mediaAddress(location.href) || hints.has(url) && !companion) return;
+    if (!url || url === mediaAddress(location.href) || hints.has(url) && !companion && !inline) return;
     const kind = pageVideoKind(url, type);
     if (!kind) return;
-    const audio = kind === "hls" && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion, base);
+    const dashFile = kind === "file" && inline === true;
+    const audio = (kind === "hls" || dashFile) && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion, base);
     if (companion && (!audio || audio === url)) return;
     const bounded = kind === "file" && Number.isSafeInteger(fullBytes) && fullBytes > 0;
-    hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }) });
+    hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }), ...(dashFile && { dashFile }) });
   }
   let meta;
   const elements = document.querySelectorAll('meta[property^="og:video" i], meta[name^="og:video" i], meta[name^="twitter:player:stream" i], meta[property^="twitter:player:stream" i]');
@@ -209,7 +210,7 @@ function pageVideoHints() {
       if (e.target !== window || typeof e.detail !== "string" || e.detail.length > 150000) return;
       try {
         const list = JSON.parse(e.detail);
-        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime, item?.audio, item?.fullBytes);
+        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime, item?.audio, item?.fullBytes, item?.dashFile);
       } catch {}
     }
     window.addEventListener("klippo-config-list", receive, true);

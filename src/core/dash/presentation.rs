@@ -130,6 +130,7 @@ impl Mpd {
                     && (r.codecs.is_empty() || primary.is_empty() || codec(r) == primary)
                     && if first.is_video() {
                         r.is_video() && r.view == first.view && r.height == first.height && r.width == first.width
+                            && r.fps == first.fps && r.transfer == first.transfer
                     } else {
                         r.is_audio() && r.audio_lang() == first.audio_lang() && r.role == first.role
                     }

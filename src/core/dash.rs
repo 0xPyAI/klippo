@@ -171,6 +171,8 @@ pub struct Representation {
     pub width: u32,
     pub height: u32,
     pub codecs: String,
+    pub(crate) fps: u32,
+    pub(crate) transfer: u8,
     pub mime: String,
     /// The language (`lang` of the representation or its adaptation set).
     pub lang: String,
@@ -186,6 +188,10 @@ pub struct Representation {
 }
 
 impl Representation {
+    pub(crate) fn encoding(&self) -> String {
+        format!("{}-{}-{}-{}-{}", self.width, self.height, codec_token(&self.codecs), self.fps, self.transfer)
+    }
+
     pub fn is_video(&self) -> bool {
         self.mime.starts_with("video/") || self.height > 0 && matches!(self.mime.as_str(), "" | "application/mp4" | "application/webm")
     }
@@ -238,6 +244,48 @@ fn byte_range(spec: Option<&str>) -> Option<(u64, u64)> {
     Some((start, end.checked_sub(start)?.checked_add(1)?))
 }
 
+// Same milliframes per second and bounded key as playlist_worker.js.
+// Names, signed addresses and representation IDs can all change on refresh.
+pub(crate) fn frame_milli(value: &str) -> u32 {
+    let (rate, divisor) = value.split_once('/').unwrap_or((value, "1"));
+    if rate.len() > 16 || divisor.len() > 9 || !rate.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !divisor.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    let fps = rate.parse::<f64>().unwrap_or_default() / divisor.parse::<f64>().unwrap_or_default();
+    if fps > 0. && fps <= 1000. { (fps * 1000.).round() as u32 } else { 0 }
+}
+
+fn codec_token(codecs: &str) -> String {
+    let name = codecs.split(['.', ',']).next().unwrap_or("").trim();
+    if name.is_empty() || name.len() > 16 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return "any".into();
+    }
+    name.to_ascii_lowercase()
+}
+
+pub(crate) fn encoding_label(codecs: &str, fps: u32, transfer: u8) -> String {
+    let codec = codec_token(codecs);
+    let label = match codec.as_str() {
+        "avc1" | "avc3" | "dvav" | "dva1" => "H.264",
+        "hvc1" | "hev1" | "dvhe" | "dvh1" => "HEVC",
+        "vp09" | "vp9" => "VP9",
+        "vp08" | "vp8" => "VP8",
+        "av01" | "dav1" => "AV1",
+        "vvc1" | "vvi1" => "VVC",
+        _ => "",
+    };
+    let range = match (codec.as_str(), transfer) {
+        ("dvhe" | "dvh1" | "dva1" | "dvav" | "dav1", _) => "Dolby Vision",
+        (_, 1) => "SDR",
+        (_, 16) => "HDR (PQ)",
+        (_, 18) => "HDR (HLG)",
+        _ => "",
+    };
+    let rate = if fps > 0 { format!("{} fps", fps as f64 / 1000.) } else { String::new() };
+    [label, &rate, range].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 // Some players omit the MIME type on audio renditions, or use the
 // generic MP4 container for every track. Never infer audio from a mixed
 // codec list, caption codec, image, or conflicting video declaration.
@@ -250,12 +298,16 @@ fn track_mime(mime: &str, kind: &str, codecs: &str, sample_rate: &str, height: u
     let audio = !codec.contains(',') && (matches!(codec.split('.').next(),
         Some("mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "vorbis" | "flac" | "alac"))
         || codec.is_empty() && sample_rate.parse::<u32>().is_ok_and(|n| n > 0));
-    let family = if mime.ends_with("/webm") || mime.is_empty() && matches!(codec.as_str(), "opus" | "vorbis") { "webm" } else { "mp4" };
+    let video = !codec.contains(',') && sample_rate.parse::<u32>().unwrap_or(0) == 0 &&
+        matches!(codec.split('.').next(), Some("avc1" | "avc3" | "hvc1" | "hev1" | "dvh1" | "dvhe" | "dva1" | "dvav"
+            | "dav1" | "av01" | "vp8" | "vp08" | "vp9" | "vp09" | "vvc1" | "vvi1" | "mp4v"));
+    let family = if mime.ends_with("/webm") || mime.is_empty() && matches!(codec.split('.').next(), Some("opus" | "vorbis" | "vp8" | "vp08" | "vp9" | "vp09")) { "webm" } else { "mp4" };
     match kind {
         "video" => format!("video/{family}"),
         "audio" => format!("audio/{family}"),
         "text" if mime.is_empty() => "text/vtt".into(),
         "image" => "image/unknown".into(),
+        "" if video => format!("video/{family}"),
         "" if audio && height == 0 => format!("audio/{family}"),
         _ => mime,
     }
@@ -288,6 +340,7 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     struct Level {
         first_rep: usize,
         preview: bool,
+        transfer: u8,
         component: String,
         viewpoint: String,
         label: String,
@@ -354,6 +407,13 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     }) => {
                         if current.is_some() { preview_rep = true; }
                         else if parent.name == "AdaptationSet" { stack.last_mut().unwrap().preview = true; }
+                    }
+                    "EssentialProperty" | "SupplementalProperty" if tag.get("schemeIdUri")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("urn:mpeg:mpegB:cicp:TransferCharacteristics")) => {
+                        if let Some(value @ (1 | 16 | 18)) = tag.get("value").and_then(|v| v.parse().ok()) {
+                            if let Some(rep) = current.as_mut() { rep.transfer = value; }
+                            else if parent.name == "AdaptationSet" { stack.last_mut().unwrap().transfer = value; }
+                        }
                     }
                     "Viewpoint" if current.is_none() && parent.name == "AdaptationSet" && parent.viewpoint.is_empty() => {
                         stack.last_mut().unwrap().viewpoint = display(tag.get("value").unwrap_or(""));
@@ -459,6 +519,8 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                             width: attr("width").parse().unwrap_or(0),
                             height,
                             codecs,
+                            fps: frame_milli(&attr("frameRate")),
+                            transfer: 0,
                             mime,
                             lang: attr("lang"),
                             role: stack.last().map(|l| l.role.clone()).unwrap_or_default(),
@@ -503,6 +565,11 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                         mpd.representations.truncate(scope.first_rep);
                         continue;
                     }
+                    if name == "AdaptationSet" && scope.transfer != 0 {
+                        for rep in &mut mpd.representations[scope.first_rep..] {
+                            if rep.transfer == 0 && rep.is_video() { rep.transfer = scope.transfer; }
+                        }
+                    }
                     if name == "AdaptationSet" && !scope.component.is_empty() {
                         // The content declaration may follow the representations.
                         for rep in &mut mpd.representations[scope.first_rep..] {
@@ -529,7 +596,15 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     if base.fragment().is_some_and(|s| s.split('&').any(|pair| pair == "format=webm")) {
         mpd.select_webm();
     }
-    let mut fields = url::form_urlencoded::parse(base.fragment().unwrap_or_default().as_bytes());
+    let fragment = base.fragment().unwrap_or_default();
+    if let Some((_, encoding)) = url::form_urlencoded::parse(fragment.as_bytes()).find(|(k, _)| k == "encoding") {
+        let webm = fragment.split('&').any(|s| s == "format=webm");
+        mpd.representations.retain(|r| !r.is_video() || r.is_webm() == webm && r.encoding() == encoding);
+        if !mpd.representations.iter().any(|r| r.is_video()) {
+            return Err("The selected DASH encoding is no longer available.".into());
+        }
+    }
+    let mut fields = url::form_urlencoded::parse(fragment.as_bytes());
     if let Some((_, view)) = fields.find(|(key, _)| key == "view") {
         mpd.representations.retain(|r| !r.is_video() || r.view == view);
         if !mpd.representations.iter().any(|r| r.is_video()) {
@@ -627,7 +702,13 @@ impl Mpd {
 
     pub(crate) fn choose_view(&self, height: Option<u32>, langs: &[String], view: Option<&str>)
         -> Result<(&Representation, Option<&Representation>), BoxError> {
-        let camera = |r: &Representation| r.is_video() && view.is_none_or(|v| v == r.view);
+        self.choose_encoding(height, langs, view, None)
+    }
+
+    pub(crate) fn choose_encoding(&self, height: Option<u32>, langs: &[String], view: Option<&str>, encoding: Option<&str>)
+        -> Result<(&Representation, Option<&Representation>), BoxError> {
+        let camera = |r: &Representation| r.is_video() && view.is_none_or(|v| v == r.view)
+            && encoding.is_none_or(|key| key == r.encoding());
         let mut webm = false;
         let mut videos: Vec<&Representation> = self.representations.iter().filter(|r| camera(r) && r.is_mp4()).collect();
         if videos.is_empty() {

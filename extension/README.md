@@ -158,8 +158,8 @@ DRM-protected video remains unsupported.
 
 ### Embedded video detection
 
-Build `2026122906` recognizes more video sources before playback and
-can distinguish multiple clips or camera views on the same page.
+Build `2026122907` detects more video sources before playback and
+distinguishes cameras, frame rates and color ranges at the same resolution.
 It includes [player recording](#record-one-player) for worker-backed
 videos and [selected canvases](#record-a-canvas).
 Update the entire extension folder, including `recording.js` and
@@ -170,7 +170,9 @@ for low-latency HLS parts and multiple live DASH periods. Desktop build
 `2026122905` adds live HLS link renewal, declared gaps, DASH mirrors,
 numbered segment limits and camera selection. Desktop build
 `2026122906` adds Smooth Streaming, HLS backup paths, explicit embedded
-audio selection and mixed-container DASH. On an older host the
+audio selection and mixed-container DASH. Desktop build `2026122907`
+supports precise DASH encoding selection and video identified by codec
+when the type and height are missing. On an older host the
 extension can disable a choice that would save the wrong track or file.
 In Brave, visit `brave://extensions/`, reload **Klippo Integration**
 and refresh any video tabs you had open.
@@ -195,7 +197,13 @@ and refresh any video tabs you had open.
   Fetch can supply multipart GraphQL, server-sent events (SSE), NDJSON
   and JSON text sequences. Klippo checks up to 24 parts or records and
   256 KiB on a Fetch copy for up to ten seconds. It also recognizes
-  short native EventSource samples and completed XHR responses.
+  completed XHR responses, additional JSON Lines types and clip, reel,
+  asset and playback API routes. For native EventSource and WebSocket
+  connections it samples up to 24 incoming text messages, 262,144
+  characters or ten seconds, whichever comes first, across at most
+  four active player connections per frame. WebSocket detection uses
+  structured video fields from a channel opened by the player. It skips
+  outgoing messages, binary frames and chat or notification routes.
   A long response, an unknown field or a missing part can leave a video
   undetected until playback.
   Only known media fields produce suggestions. Klippo never resubmits
@@ -215,6 +223,14 @@ and refresh any video tabs you had open.
   checks that the ranges cover one file from byte zero to the reported
   length and verifies a video track. Individual segments and key
   addresses are never offered as inline video links.
+- **Inline DASH.** An MPD in a script, a player setting, a `data:` URL or a
+  playlist Blob can supply a manifest address through `Location`. For
+  a single static period, Klippo can also list whole MP4 or WebM files
+  declared with `BaseURL`. Select **Check** to verify the video header
+  and media payload. For separate sound it checks a matching same-origin
+  audio file of the same container family. A protected, missing or
+  mismatched track prevents the pair from being offered. A segmented
+  or changing inline MPD needs a retrievable playlist to download.
   If the player has no accessible file or playlist, try
   [Record one player](#record-one-player).
 - **Several players.** The bar checks the frame and the selected source.
@@ -224,15 +240,21 @@ and refresh any video tabs you had open.
   DASH mirrors, segment lists and common numbered or timed templates.
   Klippo can follow cloned Fetch responses, early XHR reads, FileReader,
   direct buffer transfers, a rebuilt Blob with a single known source,
-  explicit slices, stream readers, split streams, async iterators,
-  `pipeThrough()`, plain `pipeTo()` and a new `Response` built from
-  an observed stream. Independent copies or
+  explicit slices, File objects, stream readers, split streams, async
+  iterators, `pipeThrough()`, `pipeTo()` with common options such as
+  `signal` or `preventClose`, and a new `Response` from an observed stream.
+  After a video SourceBuffer opens, Klippo can follow explicit
+  `Uint8Array` copies, whole-buffer `set()` writes, and new local
+  MessageChannels. It also follows named data fields in structured
+  clones. A worker that creates the channel itself, a partial copy or
   data assembled from multiple sources may require confirmation. A shared
   intro or ad is ambiguous. Play into the main video for a unique match
   or check the choices before sending one. For the whole tab, turn on
   **Show media** in the toolbar popup.
 - **Renewed links.** When the player refreshes a master playlist, Klippo
-  replaces expired qualities, audio links and camera choices. A new signed
+  replaces expired qualities, audio links and camera choices. DASH
+  updates at the same address replace the previous list, including
+  after a browser extension worker restarts. A new signed
   URL with a matching asset ID in the same frame can supersede an old one.
   Clips with different tokens and no reliable ID stay separate, even when
   the name, quality and size match. Klippo keeps the original signature.
@@ -271,7 +293,9 @@ qualities, audio choices and timing from the player's original response.
 After redirects it resolves relative links from the final playlist address.
 It also recognizes an XMLHttpRequest that returns a DASH XML document.
 The page passes the camera labels and the presence of alternate locations
-to the extension without passing the contents of DASH `BaseURL` elements.
+to the extension. Network playlist updates omit the contents of DASH
+`BaseURL` elements. A manually checked inline manifest can instead supply
+a complete file address as a suggestion.
 
 For generic binary GET responses, Klippo checks unnamed addresses and
 common endpoints such as `.php`, `.bin` and `.dat`. It starts with up to
@@ -282,9 +306,15 @@ Blob or matching byte range. This includes padding before `ftyp`,
 classic MOV without `ftyp`, extended 64-bit MP4 boxes and a final
 zero-size `mdat` following a video index when the total size is unknown.
 It distinguishes WebM from Matroska and looks for video in AVI, FLV,
-MPEG program streams and 188-byte MPEG transport streams. The transport
+MPEG program streams, WMV, 188-byte TS and 192-byte M2TS. The transport
 stream check requires a complete response with a known length, a program
-map and video packets. It skips known playlist fragments.
+map and video packets. WMV needs a matching ASF file header, video stream
+and data object. A complete fragmented MP4 in a player-owned buffer or
+Blob needs a video index, matching track IDs and ordered media fragments.
+Klippo skips the media payload while walking the boxes. It requires
+multiple video fragments or a closing fragment index. Partial responses,
+standalone initialization files and known playlist fragments are excluded
+from this fragmented MP4 check.
 Separate observations must match the signed address, file size and
 available validator in the same document. An
 initial browser response is required. No extra download is made.
@@ -312,7 +342,7 @@ and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/A
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122906`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
+`2026122907`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
 
@@ -562,6 +592,11 @@ saving the stream as MP4 can change the final size.
 - Files that a player loads in parts named in the address (Facebook and
   Instagram: `bytestart`/`byteend`; `range=0-1048575`) are one entry, and
   Klippo downloads the whole file.
+- HLS and DASH rows show the frame rate and SDR, HDR or Dolby Vision
+  when declared. A DASH menu can list both **1080p · H.264 · 30 fps**
+  and **1080p · HEVC · 60 fps**. The updated desktop app keeps that
+  choice through download. If the encoding disappears, choose again.
+  An older app may only support the highest bitrate at that height.
 - For HLS streams (`.m3u8` or a confirmed HLS `.m3u`), the button lists each quality and its codec.
   Finished streams show duration and an estimated size when available.
   Supported broadcasts show **LIVE · Record**. If the quality has a separate
@@ -700,8 +735,9 @@ The [capture tests](tests/capture-methods.test.js) exercise closed
 components, worker playback, late resources, playlist reuse and page
 suggestions without contacting a real video host. The [additional tests](tests/additional-capture.test.js)
 cover binary video signatures and audio-only controls, padded MP4 and MOV,
-byte ranges, streaming JSON, paired HLS, inline files, cloned responses,
-Blob and stream readers, DASH previews, mirrors and shared intros. The [player recorder tests](tests/player-recording.test.js)
+byte ranges, streaming JSON, WebSocket events, paired HLS and inline DASH,
+fragmented MP4, WMV, M2TS, buffer transfers, cloned responses, Blob and
+stream readers, DASH quality changes, previews, mirrors and shared intros. The [player recorder tests](tests/player-recording.test.js)
 and [tab recorder tests](tests/recorder.test.js) simulate canvas selection,
 worker-backed players, player tracks, file pickers, disk writes and interrupted saves without sharing real tabs.
 
