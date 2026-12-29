@@ -43,11 +43,11 @@ function attach(ui, get) {
   let next = 0;
   const { window, document } = ui;
   window.fetch = async src => {
-    const { body, type = octet, status = 200, headers } = get(src);
+    const { body, type = octet, status = 200, headers, final } = get(src);
     const response = new LocalResponse(body, { status, headers: {
       "content-type": type, "content-length": String(body.length), ...headers,
     } });
-    Object.defineProperty(response, "url", { value: src });
+    Object.defineProperty(response, "url", { value: final || src });
     return response;
   };
   vm.runInNewContext(main, { window, document, location: new URL(page), URL: LocalURL, TextDecoder, setTimeout,
@@ -306,4 +306,264 @@ test("a public page cannot offer checks against local devices, loopback or insec
   }
   assert.equal(bg.safeSuggestion("http://cdn.example.org/movie.mp4", page, page), false);
   assert.equal(bg.safeSuggestion(url, page, page), true);
+});
+
+test("player POST JSON and nested lesson responses suggest only known video fields without replay", async () => {
+  const video = url + ".mp4";
+  const nested = { data: { course: { lessons: { edges: [{ node: {
+    url: "/poster.mp4", playback: { sources: [{ file: video }, { file: "/locked.mp4", drm: true }] },
+  } }] } } } };
+  for (const method of ["GET", "POST"]) {
+    const ui = await panel({ globals });
+    const calls = [];
+    const api = attach(ui, address => {
+      calls.push(address);
+      return { type: "application/json", body: JSON.stringify(nested) };
+    });
+    const endpoint = "https://cdn.example.org/api/" + (method === "POST" ? "gql" : "graphql");
+    const body = await (await api.fetch(endpoint, { method, body: "private input" })).json();
+    assert.deepEqual(body, nested);
+    const xhr = api.xhr;
+    xhr.open(method, "https://cdn.example.org/playback");
+    xhr.finish({ data: { lecture: { player: { sources: [{ src: other }] } } } });
+    await sleep(20);
+    assert.deepEqual(hints(ui).map(h => h.url).sort(), [video, other].sort());
+    assert.deepEqual(calls, [endpoint]);
+    assert.deepEqual(ui.downloads(), []);
+    assert.deepEqual(ui.reports(), []);
+    assert.doesNotMatch(JSON.stringify(ui.messages), /private input|poster|locked/);
+  }
+});
+
+test("POST forms, manifests and unrelated JSON endpoints never become a video request", async () => {
+  const ui = await panel({ globals });
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { file: master } }) }));
+  await (await api.fetch("https://cdn.example.org/contact", { method: "POST" })).json();
+  await (await api.fetch("https://cdn.example.org/graphql", { method: "PUT" })).json();
+  api.xhr.open("POST", master);
+  api.xhr.responseType = "text";
+  api.xhr.finish("#EXTM3U\n#EXT-X-TARGETDURATION:5\none.ts", "application/vnd.apple.mpegurl");
+  await sleep(20);
+  assert.deepEqual(hints(ui), []);
+  assert.equal(ui.messages.some(m => ["video-signature", "player-playlist"].includes(m.type)), false);
+});
+
+async function twoPlayers({ first = master, second = other, parts, manifest, reverse = false, dash = false }) {
+  const a = new Video({}), b = new Video({}, 750);
+  const items = [first, second].map(src => dash ? { ...item(src), type: "mpd", kind: "dash" } : item(src));
+  const ui = await panel({ videos: [a, b], items, globals });
+  const api = attach(ui, src => parts.includes(src) ? { body: "data", type: "video/mp4" } :
+    { body: manifest(src), type: dash ? "application/dash+xml" : "application/vnd.apple.mpegurl" });
+  for (const src of reverse ? [first, second] : [second, first]) await (await api.fetch(src)).text();
+  await sleep(25);
+  const stream = new api.MediaSource();
+  b.window = ui.window;
+  b.currentSrc = api.object(stream);
+  const buffer = stream.addSourceBuffer("video/mp4");
+  for (const part of parts) buffer.appendBuffer(new Uint8Array(await (await api.fetch(part)).arrayBuffer()));
+  ui.document.fire("playing", b, { composedPath: () => [b] });
+  ui.hover(800, b);
+  ui.main.fire("click");
+  return ui;
+}
+
+test("shared HLS intros never auto-select the last playlist or displace unique playback evidence", async () => {
+  const ad = "https://cdn.example.org/intro.ts";
+  const own = new URL("own.ts", other).href;
+  const manifest = () => "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n" + ad + "\n#EXTINF:10,\nown.ts\n#EXT-X-ENDLIST";
+  for (const reverse of [true, false]) {
+    const unsure = await twoPlayers({ parts: [ad], manifest, reverse });
+    assert.deepEqual(unsure.downloads(), []);
+    assert.equal(unsure.rows().length, 2);
+    for (const parts of [[ad, own], [own, ad]]) {
+      assert.deepEqual((await twoPlayers({ parts, manifest, reverse })).downloads(), [other]);
+    }
+  }
+});
+
+test("variable HLS paths and DASH templates, base URLs and lists identify the correct player", async () => {
+  const own = new URL("own.ts", other).href;
+  const hls = await twoPlayers({ parts: [own], manifest: () =>
+    '#EXTM3U\n#EXT-X-DEFINE:NAME="path",VALUE="own"\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\n{$path}.ts\n#EXT-X-ENDLIST' });
+  assert.deepEqual(hls.downloads(), [other]);
+  const first = "https://cdn.example.org/a/manifest.mpd", second = "https://cdn.example.org/b/manifest.mpd";
+  for (const [template, part] of [
+    ['<SegmentTemplate media="v-$RepresentationID$-$Number%05d$.m4s"/>', "v-7-00001.m4s"],
+    ['<SegmentTemplate media="$Bandwidth$/$Time$.m4s?x=a&amp;y=b"/>', "46000/750.m4s?x=a&y=b"],
+    ['<SegmentList><SegmentURL media="intro.m4s"/></SegmentList>', "intro.m4s"],
+  ]) {
+    const ui = await twoPlayers({ first, second, dash: true, parts: [new URL("renditions/" + part, second).href],
+      manifest: () => '<MPD type="static"><Period><BaseURL>renditions/</BaseURL><AdaptationSet mimeType="video/mp4">' +
+        template + '<Representation id="7" bandwidth="46000"/></AdaptationSet></Period></MPD>' });
+    assert.deepEqual(ui.downloads(), [second]);
+  }
+});
+
+function binaryPlayer() {
+  const bg = loadBackground({ fetch: async () => { throw Error("no network"); } });
+  let reply;
+  return panel({ globals, handle: msg => bg.context.handleMessage(msg, sender) }).then(ui => {
+    const bridge = attach(ui, () => reply);
+    return {
+      items: () => plain(bg.context.visibleItems(7)),
+      async read(src, body, range, etag) {
+        const headers = { ...(range && { "content-range": range }), ...(etag && { etag }) };
+        const status = range ? 206 : 200;
+        reply = { body, status, headers };
+        const received = { method: "GET", url: src, requestId: "observe", type: "xmlhttprequest", tabId: 7,
+          frameId: 0, documentId: "primary", statusCode: status, documentUrl: page,
+          responseHeaders: Object.entries({ "content-type": octet, "content-length": String(body.length), ...headers })
+            .map(([name, value]) => ({ name, value })) };
+        for (const listener of bg.listeners["webRequest.onHeadersReceived"]) listener(received);
+        assert.deepEqual(Buffer.from(await (await bridge.fetch(src)).arrayBuffer()), body);
+        await sleep(20);
+      },
+    };
+  });
+}
+
+test("binary player endpoints require a complete video signature, including extended-size media boxes", async () => {
+  const wide = Buffer.alloc(16);
+  wide.writeUInt32BE(1);
+  wide.write("mdat", 4);
+  wide.writeBigUInt64BE(700016n, 8);
+  const moov = m.box("moov", m.videoTrack());
+  const mdat = Buffer.concat([wide, Buffer.alloc(700000)]);
+  for (const [suffix, body] of [[".php", file], [".bin", Buffer.concat([m.ftyp(), wide, Buffer.alloc(700000), moov])],
+    [".dat", Buffer.concat([m.ftyp(), moov, mdat])]]) {
+    const player = await binaryPlayer();
+    await player.read(url + suffix, body);
+    assert.equal(player.items()[0]?.size, body.length);
+  }
+  wide.writeBigUInt64BE(9223372036854775808n, 8);
+  const player = await binaryPlayer();
+  await player.read(url + ".dat", Buffer.concat([m.ftyp(), moov, wide, Buffer.alloc(700000)]));
+  await player.read(url + ".php", Buffer.alloc(700000));
+  await player.read(url + ".zip", file);
+  assert.deepEqual(player.items(), []);
+});
+
+test("match separate MP4 header and index ranges in either order, including above 4 GiB", async () => {
+  const moov = m.box("moov", m.videoTrack());
+  const large = Buffer.alloc(16);
+  large.writeUInt32BE(1);
+  large.write("mdat", 4);
+  large.writeBigUInt64BE(5000000000n, 8);
+  const head = Buffer.concat([m.ftyp(), large, Buffer.alloc(1024)]);
+  const end = m.ftyp().length + 5000000000;
+  const size = end + moov.length;
+  const tail = Buffer.concat([Buffer.alloc(1024), moov]);
+  for (const variant of ["normal", "reversed", "validator", "address", "total", "offset", "length"]) {
+    const player = await binaryPlayer();
+    const first = () => player.read(url, head, "bytes 0-" + (head.length - 1) + "/" + size, "one");
+    const start = size - tail.length;
+    const last = () => player.read(variant === "address" ? url + "?different" : url, tail,
+      "bytes " + (start + (variant === "length" ? 2 : variant === "offset" ? -1 : 0)) + "-" +
+        (size - 1 - (variant === "offset" ? 1 : 0)) + "/" + (size + (variant === "total" ? 1 : 0)),
+      variant === "validator" ? "two" : "one");
+    const reversed = variant === "reversed";
+    await (reversed ? last() : first());
+    assert.equal(player.items().length, 0);
+    await (reversed ? first() : last());
+    assert.equal(player.items()[0]?.size, reversed || variant === "normal" ? size : undefined, variant);
+  }
+});
+
+test("inline video uses bounded checks and a local Blob only on click, never a background message", async () => {
+  for (const [body, type, ok] of [[file, "mp4", true], [m.webm(), "webm", true], [m.webm({ encrypted: true }), "webm"],
+    [m.webm(), "mp4"], [file.subarray(0, 512), "mp4"], [m.box("moov", m.audioTrack()), "mp4"]]) {
+    const video = new Video({});
+    video.currentSrc = "data:video/" + type + ";base64," + body.toString("base64");
+    const ui = await panel({ videos: [video], globals: { ...globals, atob, Blob } });
+    const links = [];
+    const create = ui.document.createElement;
+    ui.document.createElement = tag => tag !== "a" ? create(tag) : { click() { links.push(this.href); }, remove() {} };
+    ui.hover();
+    await sleep(18);
+    ui.tick();
+    assert.equal(links.length, 0);
+    ui.main.fire("click");
+    assert.equal(links.length, ok ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(ui.messages), /data:video|base64/);
+    if (ok) {
+      assert.match(links[0], /^blob:/);
+      assert.deepEqual(Buffer.from(await (await fetch(links[0])).arrayBuffer()), body);
+      URL.revokeObjectURL(links[0]);
+    }
+  }
+});
+
+test("long playlists keep opening segment ambiguity after the rolling cache fills", async () => {
+  const start = "https://cdn.example.org/common.ts";
+  const manifest = () => "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n" + start + "\n" +
+    Array.from({ length: 950 }, (_, i) => "#EXTINF:10,\n" + i + ".ts").join("\n") + "\n#EXT-X-ENDLIST";
+  const ui = await twoPlayers({ parts: [start], manifest });
+  assert.deepEqual(ui.downloads(), []);
+  assert.equal(ui.rows().length, 2);
+});
+
+test("a redirected child imports variables and identifies a redirected video request after the menu appears", async () => {
+  const a = new Video({}), b = new Video({}, 750);
+  const ui = await panel({ videos: [a, b], items: [item(master), item(other)], globals });
+  const child = new URL("playlist/index.m3u8", other).href;
+  const final = "https://edge.example.org/renamed/720.m3u8";
+  const segment = new URL("signed/1.m4s", final).href;
+  const api = attach(ui, src => {
+    if (src === other) return { type: "application/vnd.apple.mpegurl",
+      body: '#EXTM3U\n#EXT-X-DEFINE:NAME="sub",VALUE="signed"\n#EXT-X-STREAM-INF:BANDWIDTH=50\nplaylist/index.m3u8' };
+    if (src === child) return { type: "application/vnd.apple.mpegurl", final,
+      body: '#EXTM3U\n#EXT-X-DEFINE:IMPORT="sub"\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n{$sub}/1.m4s\n#EXT-X-ENDLIST' };
+    assert.equal(src, segment);
+    return { type: "video/mp4", final: "https://storage.example.org/opaque", body: "media" };
+  });
+  for (const src of [other, child]) {
+    await (await api.fetch(src)).text();
+    await sleep(20);
+  }
+  const stream = new api.MediaSource();
+  b.window = ui.window;
+  b.currentSrc = api.object(stream);
+  const buffer = stream.addSourceBuffer("video/mp4");
+  ui.hover(800, b);
+  buffer.appendBuffer(await (await api.fetch(segment)).arrayBuffer());
+  ui.main.fire("click");
+  assert.deepEqual(ui.downloads(), [other]);
+});
+
+test("changing only the private query on an HLS map keeps its boundary without posting the query", async () => {
+  const body = '#EXTM3U\n#EXT-X-MAP:URI="header?sig=private-a"\n#EXTINF:3,\na.m4s\n' +
+    '#EXT-X-MAP:URI="header?sig=private-b"\n#EXTINF:3,\nb.m4s\n#EXT-X-ENDLIST';
+  const ui = await panel({ globals });
+  const api = attach(ui, () => ({ body, type: "application/vnd.apple.mpegurl" }));
+  assert.equal(await (await api.fetch(master)).text(), body);
+  await sleep(20);
+  const compact = ui.messages.find(m => m.type === "player-playlist").text;
+  assert.doesNotMatch(compact, /private/);
+  assert.match(compact, /a\.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="header"/);
+});
+
+test("a player-owned open-ended 206 or long final range can supply the MP4 index without another GET", async () => {
+  const suffix = m.box("moov", m.videoTrack());
+  const movie = Buffer.concat([m.ftyp(), m.box("mdat", Buffer.alloc(800000)), suffix]);
+  for (const mode of ["full", "tail-first", "head-first"]) {
+    const player = await binaryPlayer();
+    const read = (start, end) => player.read(url, movie.subarray(start, end),
+      "bytes " + start + "-" + (end - 1) + "/" + movie.length, "movie");
+    const first = () => read(0, 4096);
+    const last = () => read(movie.length - 144000, movie.length);
+    if (mode === "full") await read(0, movie.length);
+    else if (mode === "tail-first") { await last(); await first(); }
+    else { await first(); await last(); }
+    assert.equal(player.items()[0]?.size, movie.length, mode);
+  }
+});
+
+test("a large MP4 index requested first keeps its header even when the end is only padding", async () => {
+  const moov = m.box("moov", m.videoTrack(), m.box("free", Buffer.alloc(160000)));
+  const body = Buffer.concat([m.ftyp(), m.box("mdat", Buffer.alloc(680000)), moov]);
+  const player = await binaryPlayer();
+  await player.read(url, moov, "bytes " + (body.length - moov.length) + "-" + (body.length - 1) + "/" + body.length);
+  assert.equal(player.items().length, 0);
+  await player.read(url, body.subarray(0, 4096), "bytes 0-4095/" + body.length);
+  assert.equal(player.items()[0]?.size, body.length);
 });

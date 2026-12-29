@@ -1,4 +1,4 @@
-//! Follow a sliding HLS playlist or a dynamic DASH presentation. Keep a single growing file per track
+//! Follow a sliding HLS playlist or a dynamic DASH presentation. Keep a local file per continuous section
 //! and append only fully received segments. An interrupted request never
 //! contributes a partial segment to the recording.
 use super::*;
@@ -14,6 +14,8 @@ struct RecordingTrack {
     next_tick: Option<u64>,
     window_ms: u64,
     init_digest: Option<[u8; 32]>,
+    active_map: Option<HlsSegment>,
+    section_ms: Vec<u64>,
     keys: HashMap<String, [u8; 16]>,
     updated: Instant,
 }
@@ -31,6 +33,8 @@ impl RecordingTrack {
             next_tick: None,
             window_ms: 0,
             init_digest: None,
+            active_map: None,
+            section_ms: Vec::new(),
             keys: HashMap::new(),
             updated: Instant::now(),
         })
@@ -127,25 +131,55 @@ impl RecordingTrack {
         Ok(())
     }
 
+    // Check the header in force at the actual start of this window. A
+    // change of a signed URL can still refer to the existing header.
+    async fn begin_segment(&mut self, index: usize, grabber: &HLSGrabber, client: &Client) -> Result<bool, BoxError> {
+        let map = self.playlist.map_at(index);
+        let boundary = (index == 0 && self.playlist.begins_section) || self.playlist.map_changes.contains_key(&index);
+        if !boundary && self.active_map.as_ref() == map {
+            return Ok(self.last.is_none());
+        }
+        let init = map.cloned().ok_or("The broadcast switched to a different media format.")?;
+        let bytes = self.fetch(grabber, client, &init).await?;
+        let digest = self.header_digest()?;
+        self.active_map = Some(init);
+        if self.last.is_some() {
+            if !boundary && self.init_digest == Some(digest) {
+                fs::remove_file(&self.scratch)?;
+                return Ok(false);
+            }
+            if self.playlist.dash.is_some() {
+                return Err("The broadcast switched to a different media format.".into());
+            }
+            let name = periods::section_name(self.stream, self.section_ms.len());
+            self.file = File::create_new(self.scratch.with_file_name(name))?;
+        }
+        self.init_digest = Some(digest);
+        self.append(grabber, bytes)?;
+        Ok(true)
+    }
+
     async fn consume(&mut self, grabber: &HLSGrabber, client: &Client) -> Result<(), BoxError> {
         let index = self.first_new()?;
-        if self.last.is_none() && !self.playlist.segments.is_empty() {
-            if let Some(init) = self.playlist.init.clone() {
-                let bytes = self.fetch(grabber, client, &init).await?;
-                self.init_digest = Some(self.header_digest()?);
-                self.append(grabber, bytes)?;
-            }
-        }
         for i in index..self.playlist.segments.len() {
+            let new_section = self.begin_segment(i, grabber, client).await?;
             let part = self.playlist.segments[i].clone();
             let bytes = self.fetch(grabber, client, &part).await?;
             self.append(grabber, bytes)?;
+            // Do not publish a trailing initialization with no media when
+            // the user stops or the next segment fails partway through.
+            if new_section {
+                self.section_ms.push(0);
+            }
+            let ms = self.playlist.durations_ms.get(i).copied().unwrap_or(0);
+            if let Some(duration) = self.section_ms.last_mut() {
+                *duration = duration.saturating_add(ms);
+            }
             self.last = Some(part);
             self.next = self.playlist.sequence.and_then(|first| first.checked_add(i as u64 + 1));
             self.next_tick = self.playlist.dash.as_ref().and_then(|w| w.starts.get(i + 1).copied().or(w.end));
             self.updated = Instant::now();
             if self.stream == Stream::Video {
-                let ms = self.playlist.durations_ms.get(i).copied().unwrap_or(0);
                 grabber.progress.recorded_ms.fetch_add(ms, Ordering::Relaxed);
                 grabber.progress.done_parts.fetch_add(1, Ordering::Relaxed);
             }
@@ -180,17 +214,6 @@ impl RecordingTrack {
     async fn update(&mut self, grabber: &HLSGrabber, client: &Client, next: MediaPlaylist) -> Result<(), BoxError> {
         if self.playlist.dash.as_ref().map(|w| &w.identity) != next.dash.as_ref().map(|w| &w.identity) || !next.period_ends.is_empty() {
             return Err("The live DASH period or track changed.".into());
-        }
-        if self.last.is_some() && next.init != self.playlist.init {
-            // Signed initialization URLs can change while the bytes stay the
-            // same. Verify the new header without appending a second copy.
-            let init = next.init.as_ref().ok_or("The broadcast switched to a different media format.")?;
-            self.fetch(grabber, client, init).await?;
-            let digest = self.header_digest()?;
-            fs::remove_file(&self.scratch)?;
-            if self.init_digest != Some(digest) {
-                return Err("The broadcast switched to a different media format.".into());
-            }
         }
         self.playlist = next;
         self.consume(grabber, client).await?;
@@ -351,8 +374,28 @@ impl HLSGrabber {
         if sound.is_some() && !has_audio {
             self.note("Recording ended before the first complete audio segment. Saved video only.".into());
         }
+        let video_ms = std::mem::take(&mut picture.section_ms);
+        let audio_ms = sound.as_mut().map(|track| std::mem::take(&mut track.section_ms)).unwrap_or_default();
         drop((picture, sound));
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
+        if video_ms.len() > 1 || audio_ms.len() > 1 {
+            let audio = has_audio.then_some(audio_ms.as_slice());
+            match self.join_sections(work.path(), &video_ms, audio, true).await {
+                Ok(path) => return Ok(path),
+                Err(e) if e.is::<DownloadStopped>() || *self.cancel_rx.borrow() => return Err(Box::new(DownloadStopped)),
+                Err(e) => self.note(format!("Could not join the recording. Saving complete sections separately. {e}")),
+            }
+            let mut first = None;
+            for (stream, count) in [(Stream::Video, video_ms.len()), (Stream::Audio, audio_ms.len())] {
+                for i in 0..count {
+                    let input = work.path().join(periods::section_name(stream, i));
+                    let path = self.keep_track(&input, stream == Stream::Audio)?;
+                    self.note(format!("Saved {}.", path.file_name().unwrap_or_default().to_string_lossy()));
+                    first.get_or_insert(path);
+                }
+            }
+            return first.ok_or_else(|| "Recording contained no complete sections.".into());
+        }
         self.finish_recording(work.path(), has_audio).await
     }
 }

@@ -28,8 +28,10 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   to its stream. Automatic detection never starts tab sharing or recording.
   The extension can match a Blob or media buffer to a player request using
   local object references and the player's selected source. It can check a
-  local Blob's header and index to see whether the browser can save it as
-  a complete file. It does not send these bytes through page events.
+  local Blob or inline Base64 video's header and index to see whether
+  the browser can save it as a complete file. Base64 video is decoded
+  locally in the frame. These bytes do not go through page events or
+  to the desktop app during detection.
   Temporary and inline frames use a web page address as the referrer.
 - browser resource timing entries. The extension watches new entries and
   checks recently buffered ones for late or preloaded playlists. It keeps
@@ -44,12 +46,18 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   URLs and license data from this event. It stores the resulting media
   entries in browser session storage when available. It does not save
   raw playlist bodies.
-- small samples of unnamed binary GET responses. The page reader checks
-  up to 64 KiB at the start and, for a complete player-owned buffer or
-  Blob, up to 64 KiB at an MP4 index. It reports addresses and a media type
-  only. The worker matches the response within 30 seconds against at most
-  32 recent candidates per tab. These temporary records stay in memory.
-- video fields from eligible JSON player GET responses, limited to 256 KiB
+- samples from eligible binary GET responses, including unnamed addresses
+  and endpoints such as `.php`, `.bin` and `.dat`. The page reader inspects
+  up to 64 KiB at the start and at a trailing MP4 index. It can match
+  separate ranges by address, size and an available ETag or modification
+  time. Up to eight pending entries per frame can hold an offset or
+  64 KiB of a suffix in memory. Entries expire on the next range check
+  after 30 seconds or on page hide. The event reports only addresses
+  and media type. The worker requires a matching browser response within
+  30 seconds and keeps at most 32 recent candidates per tab.
+- video fields from eligible player JSON responses to GET and POST,
+  including nested lesson and GraphQL responses. This check does not
+  read or replay POST bodies. The reader uses a 256 KiB limit
   for text and Fetch bodies. Structured XHR responses are inspected using
   a bounded set of player fields. Up to 16 source hints per frame can be
   reused for two minutes. Opening **Show media** also checks main-page and
@@ -68,6 +76,12 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   These let you choose the quality, audio language, chapters and subtitles
   or record a live broadcast. The Chrome Web Store version omits YouTube support.
 
+**Optional player recording.** Select **Record this player**, then
+**Start recording** to capture the chosen player's video and optional
+audio. This does not share the tab. The player recorder excludes
+protected playback, cameras and calls supplied as live media streams.
+It stops when the selected source changes.
+
 **Optional tab recording.** Choosing **Record a tab** opens a separate
 extension page. You select a browser tab in the browser's sharing picker.
 The preview shows everything visible in that tab. If enabled, tab audio
@@ -76,12 +90,19 @@ rejects window and screen shares and never requests your microphone or
 camera. A shared page can itself display sensitive information or play
 a call. Check the preview before recording.
 
-The recorder holds unsaved chunks locally until saving, discarding or
-closing the page. Recording stops at about 512 MiB or when sharing ends.
-The browser saves the WebM file using its download dialog. As with other
-local files, the desktop app can import the finished file according to
-your capture settings. Klippo does not upload recording data or store
-recordings in extension settings.
+Both recorders keep unsaved chunks in memory by default and stop at about
+512 MiB. If you choose **Write to disk while recording**, Klippo can
+write to a file you select at Start. When the browser has no supported
+file picker, the tab recorder can use temporary storage private to the
+extension until you save or discard the file. It removes the temporary
+copy after a successful download or discard. An interrupted session can
+leave a temporary file. Where the browser supports exclusive locks, the
+next temporary recording cleans up abandoned files.
+
+The desktop app can import a finished browser download according to
+your capture settings. Direct writes to a file you choose bypass that
+import. Klippo does not upload recordings or store them in settings.
+Closing the page before saving finishes can lose the recording.
 
 ## Where it goes
 

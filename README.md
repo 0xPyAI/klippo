@@ -18,7 +18,7 @@ Klippo is an independent, free project.
 
 [Standalone EXE](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe) · [EXE checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe.sha256) · [Browser extensions](extension/README.md) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4)
 
-[Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream) · [Record a tab](#record-a-browser-tab)
+[Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream) · [Record a player](#record-one-player) · [Record a tab](#record-a-browser-tab)
 
 ## What's new in Klippo 1.9.4
 
@@ -377,25 +377,44 @@ segments with a duration and an availability start time. Video and audio
 share a single manifest update. A finished manifest ends the recording.
 Changes of period, format or track can end it early.
 
+### Record one player
+
+In extension build `2026122903`, play a video you have permission to save.
+Hover over it and select the red circle beside **Download this video**.
+If there is no download link, the bar can show **Record this player**.
+Choose **Start recording** to save only that player's video and sound.
+The surrounding page, other players and browser notifications stay out
+of the WebM. Recording happens in real time.
+
+Keep the page open. Playback pauses also pause the recording. **Pause**
+lets you skip a portion manually. Select **Stop and save** to finish.
+If the player ends or changes source, Klippo finishes the current clip.
+For a silent clip, clear **Include player audio** before starting.
+If the browser blocks player capture, try [recording the tab](#record-a-browser-tab)
+for permitted content. Protected playback is unsupported.
+
 ### Record a browser tab
 
-In extension build `2026122902`, open **Klippo Integration > Record a tab**
-to save what plays in a browser tab. Use this only for content you have
-permission to record. The browser must support sharing a single tab and
-recording WebM. This option works independently of live playlist recording.
+Open **Klippo Integration > Record a tab** for a video you have permission
+to record. The browser must support sharing a single tab and encoding WebM.
 
 1. Click **Choose a tab**, select the video tab and enable tab audio in
    the browser picker. Clear **Include tab audio** first for a silent file.
-2. Check the preview, click **Start recording** and play the video. The
-   whole selected tab is visible in the recording, including notifications.
+2. Check the preview, click **Start recording** and play the video.
+   Everything visible in the shared tab is recorded, including notifications.
 3. Return to the recorder to pause, resume, discard or **Stop and save**.
-   Keep it open until the browser finishes saving the WebM. If you cancel
-   the save dialog, choose **Save again** to retry.
+   Keep it open until saving finishes. If you cancel the browser download,
+   choose **Save again** to retry.
 
-The recorder rejects window and desktop shares and never uses the microphone.
-It stops when sharing ends, the shared audio track ends or the next complete
-chunk takes the recording to about 512 MiB. Closing the recorder loses
-unsaved footage. See [tab recording limits](extension/README.md#record-a-tab).
+The tab recorder rejects window and desktop shares and never uses the
+microphone. It stops when sharing ends or a required track ends.
+
+**For long recordings**, select **Write to disk while recording** before
+starting either recorder, where available. Choose a WebM file when prompted.
+The tab recorder can also use temporary browser storage and ask where to
+save at the end. Disk mode goes beyond the **512 MiB** memory limit.
+Available storage, browser quotas and drive speed still matter. Stop and
+save before leaving the page. See [recording limits](extension/README.md#recording-storage).
 
 ### Private downloads
 
@@ -488,15 +507,19 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122902`. The 1.9.4 installer and its release ZIPs contain
-an earlier build. The browser changes below work with the 1.9.4 desktop
-app. **HLS variable imports, multi-period DASH and live DASH require
-a desktop app built from the updated source.** The extension marks live
-and multi-period DASH unavailable on older desktop builds.
+uses build `2026122903`. The **1.9.4 installer and release ZIPs** include
+an older extension. Reload the updated extension and refresh existing
+video tabs. The new browser controls work with the 1.9.4 desktop app.
+**HLS variable imports, HLS with changing initialization files, multi-period
+DASH and live DASH need the corresponding updated desktop build.**
 
 - HLS playlists can define names and values, read query parameters and
   import values into child playlists. Signed addresses use the final
-  playlist location after redirects.
+  playlist location after redirects. When the initialization file changes
+  during a lesson or live broadcast, Klippo keeps each header with the
+  segments it describes and uses **FFmpeg** to join compatible sections.
+  Range estimates count each header used by the transfer. If joining a
+  live recording fails, Klippo tries to keep the sections separately.
 - For a finished DASH video split across periods, Klippo selects compatible
   tracks for the whole video. It calculates transfer estimates using the
   duration and bitrate of each period. **FFmpeg** joins the local periods
@@ -513,7 +536,9 @@ and multi-period DASH unavailable on older desktop builds.
   open video tabs.
 - **Before playback**, open **Klippo Integration** and enable **Show media**.
   Klippo can find video links in page and iframe metadata, JSON player
-  settings and eligible player API responses. Choose **Check** beside
+  settings and eligible GET or POST player responses, including nested
+  lesson and GraphQL results. Klippo reads the response without replaying
+  a form or sending its body to the desktop app. Choose **Check** beside
   **From page** or **Embedded player**, review the result and choose
   **Download**. Checks omit cookies and refuse redirects. A check
   may fail if the site requires a session. Try playing the video instead.
@@ -523,16 +548,19 @@ and multi-period DASH unavailable on older desktop builds.
   playlist the page read to find qualities without requesting a one-use
   link again. The chosen media still needs a working download address.
 - On pages with several videos, hover over the one you want. The bar
-  uses the player, frame, observed sources and timing to identify its
-  streams. If several players could own a stream, review the choice
-  before sending it. **Show media** lists the whole tab.
-- The extension can identify unnamed MP4 and WebM responses using
-  media headers the player already received. It checks separate audio
-  against the video’s frame, name, duration and container to reduce
-  incorrect matches on pages with several lessons.
-- A complete, unprotected MP4 or WebM held in a page’s `blob:` URL
-  can be saved by the browser from the floating bar. A streaming buffer
-  still needs a matching playlist or [manual tab recording](#record-a-browser-tab).
+  matches observed segments to HLS variables and DASH templates or lists.
+  A shared intro or advertisement cannot decide which playlist to save.
+  If several players could own a stream, review the choice or play a
+  little longer. **Show media** lists the whole tab.
+- The extension checks MP4 and WebM headers in player responses, including
+  unnamed addresses and `.php`, `.bin` or `.dat` endpoints. It can recognize
+  large MP4 boxes and combine separate header and index observations for
+  the same file. Audio matching checks the frame, name, duration, container
+  and any conflicting lesson or asset IDs.
+- Choose **Save local video** for a complete, unprotected MP4 or WebM held
+  in a page's `blob:` URL or embedded as a Base64 `data:` URL (up to 64 MiB
+  decoded for inline files). Streaming buffers still require a matching
+  playlist or [player recording](#record-one-player).
 - Confirmed short clips use the minimum size set in **Web players**.
   The extension also recognizes playlists without a filename extension,
   resolves HLS quality and audio links after redirects and rechecks the
@@ -1130,10 +1158,12 @@ instead of doing them.
   ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
   retry and resume, popup controls, presets, player matching, local files,
-  metadata suggestions and tab recording with simulated sharing.
+  nested player responses, split MP4 ranges, player and tab recording,
+  canceled saves and disk writes beyond the memory limit.
 - The Rust media tests serve local HLS and DASH fixtures. With FFmpeg
   and FFprobe available, they verify audio and video across separate DASH
-  periods and decode a live recording after the final manifest update.
+  periods, across HLS initialization changes and after the final live
+  manifest update.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS, live recording and chapter export. The media tests use local synthetic

@@ -158,12 +158,12 @@ DRM-protected video remains unsupported.
 
 ### Embedded video detection
 
-Build `2026122902` adds player matching, source suggestions, local file
-saving and [tab recording](#record-a-tab). Update the entire extension
-folder, including `media_head.js`, `recorder.html` and `recorder.js`.
-The 1.9.4 desktop app can receive ordinary downloads. For HLS variable
-imports, live DASH or DASH split across periods, use a desktop app built
-from the matching source.
+Build `2026122903` adds safer player and audio matching, inline video
+saving, [player recording](#record-one-player) and [disk recording](#recording-storage).
+Update the entire extension folder, including `recording.js` and
+`player_recorder.js`. The 1.9.4 desktop app can receive ordinary downloads.
+For HLS variable imports, HLS with changing initialization files, live DASH
+or DASH split across periods, use a desktop app built from the matching source.
 In Brave, visit `brave://extensions/`, reload **Klippo Integration**
 and refresh any video tabs you had open.
 
@@ -176,7 +176,10 @@ and refresh any video tabs you had open.
   **Show media**. Klippo can list up to eight links from the main page
   and responding embedded players. It checks Open Graph, Twitter stream
   tags, JSON-LD `VideoObject.contentUrl`, JSON player settings and recent
-  player API responses. Select **Check** next to **From page** or
+  player API responses. This includes nested course and lesson fields,
+  GraphQL edges and nodes, and eligible JSON responses to GET and POST.
+  Only known media fields produce suggestions. Klippo never resubmits
+  the POST request. Select **Check** next to **From page** or
   **Embedded player**. Klippo rechecks the source frame and tests the
   address without cookies, a referrer or redirects. Then choose
   **Download** beside a confirmed video or quality.
@@ -185,15 +188,18 @@ and refresh any video tabs you had open.
 - **Several players.** The bar checks the frame and the selected source.
   It can associate a player's Blob or media buffer with observed requests,
   read an existing player's source and compare duration and resolution
-  across groups of qualities. If several players could own one
-  stream, check the choice before sending it. For the whole tab, turn on
+  across groups of qualities. It can follow HLS variable references,
+  DASH segment lists and common numbered or timed templates. A shared
+  intro or ad is ambiguous. Play into the main video for a unique match
+  or check the choices before sending one. For the whole tab, turn on
   **Show media** in the toolbar popup.
 - **Temporary addresses.** If the browser offers a video context menu,
   right-click the actual video and select **Download with Klippo**.
   For a `blob:` video the command asks that player for the detected stream.
-  For a complete MP4 or WebM Blob, the bar can instead say **Save local**.
-  Click it before leaving the page. Klippo checks the local file header
-  and saves through the owning page's browser download. Your capture
+  For a complete MP4 or WebM Blob or a Base64 `data:` video, choose
+  **Save local video** before leaving the page. Klippo checks the file
+  header and saves in the owning frame. Inline video is limited to
+  64 MiB decoded. The browser saves the original bytes. Your capture
   settings determine whether Klippo imports the finished file.
 - **Short clips.** Check the file types and minimum size under **Settings >
   General > Download panels > Web players**. Small background requests and
@@ -218,12 +224,15 @@ HLS tags before offering a generic `.m3u` list as video. It can reuse
 qualities, audio choices and timing from the player's original response.
 After redirects it resolves relative links from the final playlist address.
 
-For unnamed binary responses, the extension inspects up to 64 KiB of
-headers for MP4 or WebM. If the player already holds the complete file,
-Klippo can also inspect up to 64 KiB at a trailing MP4 index. This check
-requires a matching browser response in the same frame. It makes no
-extra request. A partial segment or a hidden player index can leave the
-file unidentified.
+For generic binary GET responses, Klippo checks unnamed addresses and
+common endpoints such as `.php`, `.bin` and `.dat`. It looks at up to
+64 KiB of the header and can also read a trailing MP4 index from a
+player-owned buffer, Blob or matching byte range. Extended 64-bit MP4
+box sizes are supported. Separate observations must match the signed
+address, file size and available validator in the same document. An
+initial browser response is required. No extra download is made.
+Missing ranges, inaccessible indexes and isolated fragments can leave
+a file unidentified.
 
 The page reader accepts up to 512 KiB of playlist data and stops reading
 a Fetch copy after 2.5 seconds. If the page reader cannot see a response,
@@ -245,7 +254,7 @@ and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/A
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122902`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
+`2026122903`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
 
@@ -393,6 +402,31 @@ missing after an update, [check the connection and extension version](#set-up-th
   [Live recordings](../README.md#record-a-live-stream) have no fixed size
   and cannot be resumed.
 
+### Record one player
+
+For a video you have permission to record, start playback and hover over
+the video. Select the red circle labeled **Record this player** beside
+the download button. If there is no downloadable stream, **Record this
+player** can appear directly on the bar.
+
+1. Leave **Include player audio** checked for sound. A missing track
+   prevents recording until you choose a silent recording or restore audio.
+2. For long videos, enable [disk mode](#recording-storage) when offered.
+   Choose **Start recording**. Only the selected player's video and
+   optional audio are encoded into a new WebM.
+3. **Pause** skips part of the video. **Resume** continues. Pausing
+   playback pauses the recorder automatically. A manual pause stays
+   paused when playback restarts.
+4. Choose **Stop and save** before navigating away. An ended player or a
+   change of source also ends the clip. With memory recording, check
+   your browser downloads and use **Save again** if needed before closing.
+
+The browser must allow capture from that player. Cross-origin restrictions,
+some embedded players and browser settings can prevent it. For permitted
+content you can try [recording the tab](#record-a-tab). The player recorder
+excludes device and call streams, encrypted playback and sites excluded in
+the panel settings. It never starts tab sharing.
+
 ### Record a tab
 
 For video you have permission to record, open **Klippo Integration >
@@ -402,21 +436,37 @@ start sharing automatically.
 1. Leave **Include tab audio** on for sound. Click **Choose a tab**, select
    the browser tab playing the video and enable tab audio in the browser
    picker. A silent recording requires clearing **Include tab audio** first.
-2. Confirm the preview and choose **Start recording**. The preview stays
-   muted to prevent echo. Everything shown in the shared tab is captured.
+2. Confirm the preview. For long sessions, enable [disk mode](#recording-storage)
+   if available. Choose **Start recording**. The preview stays muted
+   to prevent echo. Everything shown in the shared tab is captured.
 3. Use **Pause**, **Resume** or **Stop and save**. **Discard** asks before
    deleting unsaved video. Ending sharing also stops an active recording.
-4. Save the WebM file with the browser. Keep the recorder open until it
-   shows **Saved**. If a save is canceled or interrupted, **Save again**
-   retries using the same recording.
+4. Keep the recorder open until it says **Saved**. If the browser
+   download is canceled or interrupted, **Save again** retries it.
 
 The browser must provide a verifiable tab share and a WebM encoder.
 Some Firefox versions or system configurations only offer windows or
 screens. Klippo rejects these and never requests microphone input. The
 sound option requires a live tab audio track. A muted player can still
-produce silence. Sharing ends if a required track stops. Recordings stop
-at approximately 512 MiB, including the last chunk, and closing the
-recorder loses unsaved data. Protected playback is unsupported.
+produce silence. Sharing ends if a required track stops. Protected
+playback is unsupported.
+
+### Recording storage
+
+- **Memory mode** is the default. It stops at about 512 MiB, including
+  the last chunk, and saves through your browser.
+- **Write to disk while recording** removes that file size limit.
+  With a supported file picker, choose the output WebM at Start.
+  Klippo writes chunks in order and finalizes the file when you stop.
+  Direct writes bypass browser downloads and the desktop import queue.
+- If the picker is unavailable, **Record a tab** can use temporary
+  extension storage where supported. Save the WebM through the browser
+  when you stop. Leave enough free space for the temporary file and
+  final copy. This option never writes to the website's own storage.
+- Disk space, storage quotas and drive speed still apply. If more than
+  32 MiB of writes are waiting, recording stops to finish the queue.
+  A disk error can prevent saving. Keep the page open until saving
+  finishes. Closing it early can lose the recording.
 
 ## What the video button finds
 
@@ -447,6 +497,12 @@ saving the stream as MP4 can change the final size.
   become M4A. Other MPEG-TS codecs stay in `.ts`. Updated builds expand
   `#EXT-X-DEFINE` names, values and query parameters, including parent
   variables explicitly imported by a quality or audio playlist.
+  Starting with desktop build `2026122903`, a new `#EXT-X-MAP` or an
+  initialization section following a discontinuity can start a new
+  section. Each used header contributes to the byte-range estimate.
+  **FFmpeg** joins compatible sections on disk. A recording that cannot
+  be joined can leave separate files. Update the desktop app when the
+  extension marks a stream unavailable.
 - DASH manifests (`.mpd`) can offer both MP4 and WebM for a given height.
   Klippo pairs MP4 with compatible MP4 audio and WebM with WebM audio.
   A WebM preset falls back to MP4 if switching would lose the soundtrack.
@@ -459,7 +515,8 @@ saving the stream as MP4 can change the final size.
 - [Instagram Reels](#instagram-reels) can pair video and sound from different
   folders or servers when the tracks share a matching identifier.
 - For other split files, Klippo checks compatible containers, frame,
-  folder, track names and known durations. For example, `lesson-video.mp4`
+  folder, track names, duration and lesson or asset identifiers.
+  Rotating signatures are ignored when comparing IDs. For example, `lesson-video.mp4`
   and `lesson-audio.m4a` can match. Conflicting names, a duration
   difference over a second or several ambiguous tracks prevent an
   automatic match. A video with its own sound keeps it.
@@ -527,9 +584,10 @@ quality and separate audio, including when the player or tab changes.
 The [capture tests](tests/capture-methods.test.js) exercise closed
 components, worker playback, late resources, playlist reuse and page
 suggestions without contacting a real video host. The [additional tests](tests/additional-capture.test.js)
-cover unnamed responses, embedded metadata, local files and player
-ownership. The [recorder tests](tests/recorder.test.js) simulate the
-picker, encoder and browser downloads without sharing real tabs.
+cover binary endpoints, byte ranges, nested JSON, inline files and
+shared intros. The [player recorder tests](tests/player-recording.test.js)
+and [tab recorder tests](tests/recorder.test.js) simulate player tracks,
+file pickers, disk writes and interrupted saves without sharing real tabs.
 
 The default is Chromium. To exercise the Firefox background script, set
 `KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running

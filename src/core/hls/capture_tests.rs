@@ -225,3 +225,96 @@ async fn live_dash_records_video_and_audio_from_one_snapshot_and_finishes_playab
     check.args(["-v", "error", "-nostdin", "-xerror", "-i"]).arg(output).args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"]);
     tools::capture(&mut check, 512, 15, "check both tracks").await.unwrap();
 }
+
+#[test]
+fn map_changes_keep_media_sequence_and_measure_only_used_headers() {
+    let base = Url::parse("https://cdn.example.org/video.m3u8").unwrap();
+    let text = r#"#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:21
+#EXT-X-MAP:URI="unused"
+#EXT-X-MAP:URI="a",BYTERANGE="1024@0"
+#EXTINF:2,
+#EXT-X-BYTERANGE:200000@1024
+a
+#EXT-X-MAP:URI="a",BYTERANGE="1024@0"
+#EXTINF:3,
+#EXT-X-BYTERANGE:300000
+a
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="b",BYTERANGE="2048@0"
+#EXTINF:4,
+#EXT-X-BYTERANGE:600000@2048
+b
+#EXT-X-MAP:URI="trailing"
+#EXT-X-ENDLIST"#;
+    let p = media_playlist(text, &base).unwrap();
+    assert_eq!(p.sequence, Some(21));
+    assert_eq!(p.durations_ms, [2000, 3000, 4000]);
+    assert_eq!(p.segments.len(), 3);
+    assert_eq!(p.parts().map(|part| part.byte_range.unwrap()).collect::<Vec<_>>(),
+        [(0, 1024), (1024, 200000), (201024, 300000), (0, 2048), (2048, 600000)]);
+    assert_eq!(p.range_bytes(), Some(1103072));
+    assert_eq!(p.map_at(1).unwrap().url, "https://cdn.example.org/a");
+    assert_eq!(p.map_at(2).unwrap().url, "https://cdn.example.org/b");
+    let progress = TrackProgress::new(&p);
+    assert_eq!(progress.segments, 3);
+    assert_eq!(progress.init_indices, [0, 3]);
+    let no_size = text.replace(",BYTERANGE=\"1024@0\"", "");
+    assert_eq!(media_playlist(&no_size, &base).unwrap().range_bytes(), None);
+    let repeat = media_playlist(&text.replace("URI=\"b\",BYTERANGE=\"2048@0\"", "URI=\"a\",BYTERANGE=\"1024@0\""), &base).unwrap();
+    assert_eq!(repeat.parts().count(), 5, "a discontinuity can reset timestamps with the same init");
+}
+
+#[tokio::test]
+async fn hls_changed_headers_join_finished_and_live_video_with_one_continuous_audio_track() {
+    if tools::locate("", "ffmpeg").is_none() || tools::locate("", "ffprobe").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = HashMap::new();
+    for (init, chunk, source, seconds, codec) in [
+        ("/one.init", "/one.m4s", "color=c=red:s=96x64:r=10", "1", "libx264"),
+        ("/two.init", "/two.m4s", "color=c=blue:s=96x64:r=10", "1", "libx264"),
+        ("/a.init", "/a.m4s", "anullsrc=r=48000:cl=stereo", "2", "aac"),
+    ] {
+        let file = dir.path().join(format!("{}.mp4", &init[1..]));
+        let mut cmd = tools::command("", "ffmpeg").unwrap();
+        cmd.args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", source, "-t", seconds, "-threads", "1",
+            "-c", codec, "-movflags", "empty_moov+default_base_moof+frag_keyframe", "-n"]).arg(&file);
+        tools::capture(&mut cmd, 512, 15, "fragmented input").await.unwrap();
+        let data = fs::read(&file).unwrap();
+        let split = data.windows(4).position(|s| s == b"moof").unwrap() - 4;
+        files.insert(init, vec![data[..split].to_vec()]);
+        files.insert(chunk, vec![data[split..].to_vec()]);
+    }
+    let bytes: u64 = files.values().map(|v| v[0].len() as u64).sum();
+    let first = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:40\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"one.init\"\n#EXTINF:1,\none.m4s\n";
+    let last = format!("{first}#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"two.init\"\n#EXTINF:1,\ntwo.m4s\n#EXT-X-ENDLIST");
+    files.insert("/show.m3u8", vec![last.as_bytes().to_vec()]);
+    files.insert("/live.m3u8", vec![first.as_bytes().to_vec(), last.into_bytes()]);
+    // A window can slide past the first section while the header bytes
+    // stay identical. The discontinuity still resets the timestamps.
+    let slid = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"one.init\"\n#EXTINF:1,\ntwo.m4s\n#EXT-X-ENDLIST";
+    files.insert("/sliding.m3u8", vec![first.as_bytes().to_vec(), slid.as_bytes().to_vec()]);
+    files.insert("/a.m3u8", vec![b"#EXTM3U\n#EXT-X-MAP:URI=\"a.init\"\n#EXTINF:2,\na.m4s\n#EXT-X-ENDLIST".to_vec()]);
+    let (root, server) = serve(files).await;
+    for kind in ["show", "live", "sliding"] {
+        let mut job = HLSGrabber::new(&format!("{root}/{kind}.m3u8"), dir.path().join(format!("{kind}.mp4")), 2);
+        job.set_audio_url(Some(format!("{root}/a.m3u8")));
+        job.set_record_live(kind != "show");
+        let output = timeout(Duration::from_secs(12), job.run()).await.unwrap().unwrap();
+        assert!(job.take_notes().is_empty());
+        assert_eq!(job.progress.bytes.load(Ordering::Relaxed), bytes);
+        let mut probe = tools::command("", "ffprobe").unwrap();
+        probe.args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_type,duration,nb_read_frames", "-of", "json"]).arg(output);
+        let json: serde_json::Value = serde_json::from_slice(&tools::capture(&mut probe, 4096, 10, "FFprobe").await.unwrap()).unwrap();
+        for track in ["video", "audio"] {
+            let stream = json["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == track).unwrap();
+            assert!((stream["duration"].as_str().unwrap().parse::<f64>().unwrap() - 2.).abs() < 0.1, "{stream}");
+            if track == "video" {
+                assert_eq!(stream["nb_read_frames"], "20");
+            }
+        }
+    }
+    server.abort();
+}

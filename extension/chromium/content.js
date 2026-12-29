@@ -80,7 +80,30 @@
     .media-bar .main { min-height: 24px; padding: 3px 8px 3px 5px; gap: 5px; }
     .media-bar .main svg { width: 16px; height: 16px; }
     .media-bar .arrow { margin-left: 1px; }
-    .media-bar .close { flex: none; width: 25px; padding: 0; justify-content: center; font-size: 16px; line-height: 1; }
+    .media-bar .record { border-left: 1px solid var(--stroke); width: 26px; justify-content: center; flex: none; }
+    .media-bar .record::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #e33b53; }
+    .media-bar .record:hover::before { box-shadow: 0 0 0 3px #e33b532b; }
+    .wrap [hidden] { display: none !important; }
+    .capture { width: min(316px, 100vw - 24px); max-height: calc(100vh - 24px); overflow: auto; padding: 14px;
+               border-radius: 12px; box-sizing: border-box; background: var(--bg); border: 1px solid var(--stroke);
+               box-shadow: 0 6px 30px #09193540; }
+    .capture-head, .capture-actions, .capture label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .capture-head { justify-content: space-between; }
+    .capture[data-state="recording"] strong::before { content: ""; display: inline-block; width: 8px; height: 8px;
+               background: #e33b53; border-radius: 50%; margin-right: 6px; }
+    .clock { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+    .capture-info { margin-top: 6px; color: var(--muted); font-size: 12px; }
+    .capture[data-state="error"] .capture-info { color: var(--err); }
+    .capture-options { margin-top: 12px; display: grid; gap: 8px; }
+    .capture label { cursor: pointer; }
+    .capture input { accent-color: #2457e7; margin: 0; width: 15px; height: 15px; }
+    .capture-actions { justify-content: flex-end; margin-top: 12px; }
+    .capture-actions button { border-radius: 7px; background: var(--hover); padding: 7px 10px; font-weight: 600; }
+    .capture-actions button:hover { filter: brightness(.92); }
+    .capture-actions .dismiss { background: transparent; color: var(--muted); margin-right: auto; padding-inline: 4px; }
+    .capture-actions .primary { background: #2457e7; color: #fff; }
+    .capture[data-state="recording"] .primary, .capture[data-state="paused"] .primary { background: #b32338; }
+    .media-bar .close { order: 2; flex: none; width: 25px; padding: 0; justify-content: center; font-size: 16px; line-height: 1; }
     .mini .media-bar .main { padding-inline: 4px; gap: 4px; }
     .menu {
       position: absolute; top: calc(100% + 6px); width: min(342px, 100vw - 16px); overflow: auto;
@@ -170,7 +193,11 @@
   const close = el("button", "close", "×");
   close.title = "Hide for this video";
   close.setAttribute("aria-label", close.title);
-  bar.append(main, close);
+  const record = el("button", "record");
+  record.title = "Record this player";
+  record.setAttribute("aria-label", record.title);
+  record.hidden = true;
+  bar.append(main, close, record);
   const menu = el("div", "menu");
   menu.id = "streams";
   menu.setAttribute("role", "group");
@@ -218,7 +245,7 @@
     "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"]);
   const componentRoots = new WeakMap();
   function componentRoot(el) {
-    if (!el || el === host || el === linksHost) return null;
+    if (!el || el === host || el === linksHost || el.localName === "klippo-player-recorder") return null;
     const visible = el.shadowRoot || componentRoots.get(el);
     if (visible) return visible;
     const name = el.localName;
@@ -390,7 +417,10 @@
       // Dedicated handlers such as the YouTube player supply their own list.
       if (!source && (!mediaAddress(current) || playerAddress(current))) source = { key: "" };
     } else if (current && !/^blob:/i.test(current)) {
-      source = { key: "" }; // A data URL or device stream has no downloadable address.
+      source = { key: "" }; // Never forward a local address to the desktop app.
+      if (refresh && configReady && /^data:/i.test(current) && !blocked(video) && !siteMatches(panelCfg?.exceptions)) {
+        probeLocal(video, current);
+      }
     } else {
       const wrapper = video.closest?.("hls-video, dash-video, media-player, video-player, video-js") || video.getRootNode().host;
       for (let el = video; el; el = el === video ? wrapper : el.getRootNode?.().host) {
@@ -430,6 +460,8 @@
       const identity = playerOwner(video);
       if (identity?.key && items.some(i => inFrame(i) && matchesPlayer(i, identity.key))) {
         source = { key: identity.key, observed: true };
+      } else if (identity?.ambiguous && !source?.key) {
+        source = { ambiguous: true };
       }
       if (!identity?.stream && (identity?.blob || !source && !items.some(inFrame))) {
         probeLocal(video, current);
@@ -511,7 +543,7 @@
       }
       if (first && !siteMatches(panelCfg?.exceptions)) {
         for (const video of playerVideos()) {
-          if (video.readyState >= 1 && video.currentSrc?.startsWith("blob:")) playerSource(video, true);
+          if (video.readyState >= 1 && /^(?:blob|data):/i.test(video.currentSrc)) playerSource(video, true);
         }
       }
       if (first || resp?.panel) {
@@ -546,7 +578,7 @@
   }
 
   function probeLocal(video, url) {
-    if (typeof fetch !== "function" || video.readyState < 1 || localFiles.get(video)?.url === url) return;
+    if (typeof fetch !== "function" && !/^data:/i.test(url) || video.readyState < 1 || localFiles.get(video)?.url === url) return;
     const record = { url };
     localFiles.set(video, record);
     localVideo(url).then(file => {
@@ -563,10 +595,12 @@
   }
 
   function saveLocal(video, file) {
-    if (blocked(video) || file.url !== video.currentSrc || !file.url.startsWith("blob:") ||
+    if (blocked(video) || file.url !== video.currentSrc || (!file.inline && !file.url.startsWith("blob:")) ||
         localFiles.get(video)?.file !== file || siteMatches(panelCfg?.exceptions)) return;
     const link = document.createElement("a");
-    link.href = file.url;
+    const temporary = file.inline && URL.createObjectURL(file.inline(file.type));
+    if (temporary) setTimeout(() => URL.revokeObjectURL(temporary), 30000);
+    link.href = temporary || file.url;
     const name = (document.title || "Video").replace(/[\x00-\x1f\\/:*?"<>|]/g, "_").trim().slice(0, 120);
     link.download = (name || "Video") + "." + file.type;
     link.hidden = true;
@@ -585,6 +619,9 @@
     const source = playerSource(target);
     const file = localFiles.get(target)?.file;
     if (file && file.url === target.currentSrc && !blocked(target) && allowed(file)) return [file];
+    if (source?.ambiguous) {
+      return found.map(i => ({ ...i, confirm: true, note: i.note || "Shared video segment. Check the stream or play a little longer." }));
+    }
     if (source) {
       if (!source.key) return [];
       const matches = i => matchesPlayer(i, source.key);
@@ -612,9 +649,26 @@
     return found;
   }
 
+  const playerRecorder = createPlayerRecorder({
+    el, style,
+    permitted(video) {
+      if (!configReady || !alive() || blocked(video) || siteMatches(panelCfg?.exceptions)) return false;
+      const source = sources.get(video)?.source;
+      return !items.some(i => i.encrypted && inFrame(i) && (!source?.key || matchesPlayer(i, source.key)));
+    },
+    onChange() { closeMenu(); render(); schedule(); },
+  });
+
+  function recordable(list) {
+    // Do not unhide a player explicitly filtered by the user's settings.
+    return (list.length || !items.some(inFrame) && allowed({ type: "webm" })) && playerRecorder.available(target);
+  }
+
   function wanted(now) {
     if (panelCfg && siteMatches(panelCfg.exceptions)) return false;
-    if (!target || !target.isConnected || !choices().length) return false;
+    if (!target || !target.isConnected) return false;
+    const list = choices();
+    if (!list.length && !recordable(list)) return false;
     if (dismissed.has(target) && dismissed.get(target) === playerKey(target)) return false;
     if (!bigEnough(target.getBoundingClientRect())) return false;
     const usingKeyboard = root.activeElement?.matches(":focus-visible");
@@ -680,6 +734,8 @@
   function render() {
     const list = choices();
     const hasMenu = list.length > 0 && !singleDownload(list);
+    const canRecord = recordable(list);
+    record.hidden = !list.length || !canRecord;
     arrow.style.display = hasMenu ? "" : "none";
     if (hasMenu) {
       main.setAttribute("aria-controls", menu.id);
@@ -691,8 +747,9 @@
     }
     if (Date.now() >= statusUntil) {
       label.className = "";
-      label.textContent = target && target.tagName === "AUDIO" ? "Download this audio" : "Download this video";
-      main.title = list.length === 1 ? list[0].text : `${list.length} streams found`;
+      label.textContent = !list.length && canRecord ? record.title : target?.tagName === "AUDIO" ? "Download this audio" :
+        list[0]?.local ? "Save local video" : "Download this video";
+      main.title = !list.length && canRecord ? record.title : list.length === 1 ? list[0].text : `${list.length} streams found`;
       main.setAttribute("aria-label", hasMenu ? "Choose a download with Klippo" : label.textContent);
     }
     // Mini mode shows the text only for a status ("Sent to Klippo").
@@ -708,7 +765,7 @@
       row.streamKey = item.key;
       const description = el("span", "", item.text);
       row.append(description);
-      row.title = item.url;
+      row.title = item.local ? item.text : item.url;
       if (item.note) description.append(el("span", "note", item.note));
       if (item.disabled) {
         row.disabled = true;
@@ -788,9 +845,15 @@
     return list.length === 1 && !list[0].disabled && !list[0].videoOnly && !list[0].confirm;
   }
 
-  main.addEventListener("click", () => {
+  record.addEventListener("click", e => {
+    if (recordable(choices())) playerRecorder.open(target, e);
+  });
+  main.addEventListener("click", e => {
+    // A new segment can distinguish the player since the bar appeared.
+    if (target) playerSource(target, true);
     const list = choices();
-    if (singleDownload(list)) download(list[0]);
+    if (!list.length && recordable(list)) playerRecorder.open(target, e);
+    else if (singleDownload(list)) download(list[0]);
     else if (menuOpen) closeMenu();
     else if (list.length) openMenu();
   });

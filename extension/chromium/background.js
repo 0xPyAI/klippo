@@ -12,8 +12,9 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122902;
+const EXTENSION_BUILD = 2026122903;
 const DASH_CAPTURE_BUILD = 2026122902;
+const HLS_SECTIONS_BUILD = 2026122903;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -768,19 +769,30 @@ async function inspectPlaylist(tabId, key, original) {
   // Media playlist: length, container, live or encrypted.
   let duration = 0;
   let initBytes = 0, segmentBytes = 0, nextRange = null;
+  let activeMap, usedMap, boundary = false, sections = 0;
   const parts = tabSet(segmentFiles, tabId);
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const m = /^#EXTINF:([\d.]+)/.exec(l);
     if (m) duration += Number(m[1]);
     if (l.startsWith("#EXT-X-BYTERANGE:")) nextRange = byteRangeLength(l.slice(17).trim());
+    if (l === "#EXT-X-DISCONTINUITY") boundary = true;
     const map = l.startsWith("#EXT-X-MAP:") && attr(l.slice(11), "URI");
     const uri = map || (l && !l.startsWith("#") ? l : "");
     if (uri) {
-      // The downloader writes the initialization section once. Never report
-      // a partial sum when one of the media ranges is missing.
-      if (map) initBytes = byteRangeLength(attr(l.slice(11), "BYTERANGE"));
-      else {
+      // Only a map followed by a segment is used. Repeated declarations
+      // don't add bytes unless a discontinuity starts a fresh section.
+      if (map) {
+        const spec = attr(l.slice(11), "BYTERANGE");
+        activeMap = { url: mediaAddress(map, base) || map, spec };
+      } else {
+        if (activeMap && (boundary || activeMap.url !== usedMap?.url || activeMap.spec !== usedMap?.spec)) {
+          const length = byteRangeLength(activeMap.spec);
+          initBytes = initBytes !== null && length ? initBytes + length : null;
+          sections++;
+          usedMap = activeMap;
+        } else if (!activeMap && !sections) sections++;
+        boundary = false;
         segmentBytes = segmentBytes !== null && nextRange ? segmentBytes + nextRange : null;
         nextRange = null;
       }
@@ -802,6 +814,11 @@ async function inspectPlaylist(tabId, key, original) {
   if (!item) return;
   item.duration = live ? null : duration;
   item.rangeBytes = !live && segmentBytes && initBytes !== null ? validBytes(initBytes + segmentBytes) : null;
+  if (sections > 1 && !encrypted) {
+    item.hlsSections = true;
+    await loadConfig(false);
+    if (!current()) return;
+  }
   item.live = live;
   item.encrypted = !!item.encrypted || encrypted;
   item.fmp4 = fmp4;
@@ -1207,6 +1224,30 @@ function sameTrackFolder(a, b) {
   return !a.instagram && !b.instagram && folder(a.url) === folder(b.url);
 }
 
+// Compare identifiers for the asset, never the CDN signature, expiry,
+// language, quality or track ID. Repeated, conflicting IDs are ambiguous.
+function assetIds(url) {
+  const ids = new Map();
+  try {
+    for (const [name, value] of new URL(url).searchParams) {
+      const match = /^(lesson|asset|video|episode|clip|movie|content|media|reel|lecture|chapter|post)(?:id)?$/.exec(
+        name.toLowerCase().replace(/[-_]/g, ""));
+      if (!match || !value) continue;
+      const key = match[1];
+      ids.set(key, ids.has(key) && ids.get(key) !== value ? null : value);
+    }
+  } catch {}
+  return ids;
+}
+
+function compatibleIds(ids, url) {
+  const other = assetIds(url);
+  for (const [key, value] of other) {
+    if (!value || ids.has(key) && ids.get(key) !== value) return false;
+  }
+  return true;
+}
+
 function trackStem(url) {
   // Keep asset numbers and IDs. Strip only conventional rendition suffixes.
   return fileName(url).toLowerCase().replace(/\.[a-z0-9]{1,5}$/, "")
@@ -1221,26 +1262,36 @@ function pairedAudio(tabId, item) {
   const all = media.get(tabId) || [];
   const compatible = m => !m.hidden && !m.encrypted && m.kind === "file" &&
     (!item.duration || !m.duration || Math.abs(item.duration - m.duration) <= 1);
+  const ids = item.instagram ? new Map() : assetIds(item.url);
+  if (Array.from(ids.values()).includes(null)) return null;
   const audios = all.filter(m => {
     if (!compatible(m) || m.hasAudio === false || !isAudioFile(m)) return false;
     if (item.instagram) return sameReel(item, m);
-    if (!sameTrackFolder(item, m)) return false;
+    if (!sameTrackFolder(item, m) || !compatibleIds(ids, m.url)) return false;
     return /webm/.test(item.mime) === /webm/.test(m.mime || "");
   });
   if (item.instagram) return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
   if (!audios.length || item.hasAudio !== false) return null;
   const stem = trackStem(item.url);
   const named = stem && audios.filter(m => trackStem(m.url) === stem);
-  if (named?.length) return named.length === 1 ? named[0] : null;
-  if (audios.length !== 1) return null;
-  const audioStem = trackStem(audios[0].url);
+  const options = named?.length ? named : audios;
+  if (options.length !== 1) return null;
+  const audio = options[0];
+  const audioStem = trackStem(audio.url);
   // Matching lengths alone do not override two different asset names.
   // Generic labels such as track.m4a are common on single-video CDNs.
-  if (stem && audioStem && !/^(?:track|sound|main|default|original|stereo)$/.test(audioStem)) return null;
-  // A generic track in a folder shared by several videos is ambiguous.
-  const other = all.some(m => m !== item && compatible(m) && sameTrackFolder(m, item) &&
-    !isAudioFile(m) && m.hasAudio !== true && (!stem || trackStem(m.url) !== stem));
-  return other ? null : audios[0];
+  if (!named?.length && stem && audioStem && !/^(?:track|sound|main|default|original|stereo)$/.test(audioStem)) return null;
+  const audioIds = assetIds(audio.url);
+  const other = all.some(m => {
+    if (m === item || !compatible(m) || !sameTrackFolder(m, item) || isAudioFile(m) || m.hasAudio === true) return false;
+    // An explicit lesson ID can rule out a competing player. The same
+    // filename alone cannot make different lesson IDs share one track.
+    if (!compatibleIds(audioIds, m.url)) return false;
+    const sameName = stem && trackStem(m.url) === stem;
+    if (sameName) return !compatibleIds(ids, m.url);
+    return !named?.length;
+  });
+  return other ? null : audio;
 }
 
 function instagramVideoOnly(item, audioUrl) {
@@ -1302,15 +1353,24 @@ function mediaSize(item, tabId) {
   return { bytes, estimated: item.kind !== "file" || !!audioUrl || !item.size, audioUrl };
 }
 
+function hlsUpdateReason(item, tabId, audioUrl) {
+  if (item.kind !== "hls" || hostConfig.build >= HLS_SECTIONS_BUILD) return "";
+  if (item.hlsSections || audioUrl && media.get(tabId)?.some(a => a.url === audioUrl && a.hlsSections)) {
+    return "Update Klippo on this PC to join the sections of this HLS stream.";
+  }
+  return "";
+}
+
 /** What content.js and popup.js show for an item. */
 function describe(item, tabId) {
   const parts = [];
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
+  const unsupported = item.unsupported || hlsUpdateReason(item, tabId, audioUrl);
   const parent = item.parent && media.get(tabId)?.find(m => m.key === item.parent);
   const requestUrl = parent?.requestUrl || item.requestUrl;
   const parents = parent?.frames;
   const frames = parents && item.frames ? [...new Set([...parents, ...item.frames])] : parents || item.frames;
-  if (item.live) parts.push(item.encrypted || item.unsupported ? "LIVE" : "LIVE · Record");
+  if (item.live) parts.push(item.encrypted || unsupported ? "LIVE" : "LIVE · Record");
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
@@ -1335,12 +1395,12 @@ function describe(item, tabId) {
     ...(isAudioFile(item) || item.audioOnly ? { audioOnly: true } : {}),
     type: panelType(item),
     size: bytes,
-    disabled: !!item.encrypted || !!item.unsupported,
+    disabled: !!item.encrypted || !!unsupported,
     ...(item.encrypted && { encrypted: true }),
-    ...(item.unsupported && { unsupported: true }),
+    ...(unsupported && { unsupported: true }),
     ...(videoOnly && { videoOnly: true }),
     note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" :
-      videoOnly ? "Play the Reel with sound and look for “with audio”. This option saves video only." : item.unsupported || "",
+      videoOnly ? "Play the Reel with sound and look for “with audio”. This option saves video only." : unsupported || "",
   };
 }
 
@@ -2089,6 +2149,8 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
   }
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
+  const update = hlsUpdateReason(item, tabId, audioUrl);
+  if (update) return { ok: false, error: update };
   // A stream shown with sound may have lost its companion since the last repaint.
   if (!allowVideoOnly && instagramVideoOnly(item, audioUrl)) {
     return { ok: false, error: "Play the Reel with sound, or choose the video-only option." };
@@ -2105,7 +2167,9 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     }
     if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
     if (item.unsupported) return { ok: false, error: item.unsupported };
-    if (item.kind === "file" && audioUrl !== mediaSize(item, tabId).audioUrl) {
+    const changedRequirement = hlsUpdateReason(item, tabId, audioUrl);
+    if (changedRequirement) return { ok: false, error: changedRequirement };
+    if (audioUrl !== mediaSize(item, tabId).audioUrl) {
       return { ok: false, error: "The audio tracks changed. Choose the video again." };
     }
     resp = await sendToHost({

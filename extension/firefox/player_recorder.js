@@ -1,0 +1,337 @@
+// Runs only in the extension's isolated world. A real click in the closed
+// panel opens these controls. A second real click starts the selected player.
+function createPlayerRecorder({ el, style, permitted, onChange }) {
+  const output = globalThis.KlippoRecording;
+  let current, supported;
+
+  function available(video) {
+    if (!video?.isConnected || video.tagName !== "VIDEO" || video.readyState < 1 ||
+        !video.currentSrc || video.srcObject || video.mediaKeys ||
+        !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc) ||
+        typeof (video.captureStream || video.mozCaptureStream) !== "function") return false;
+    supported ??= !!output.mime(true);
+    return supported && permitted(video);
+  }
+
+  function open(video, event) {
+    if (!event?.isTrusted || current || !available(video)) return;
+    const source = video.currentSrc;
+    const host = el("klippo-player-recorder");
+    const panel = host.attachShadow({ mode: "closed" });
+    style(panel);
+    for (const [key, val] of Object.entries({
+      all: "initial", position: "fixed", "z-index": "2147483647", right: "12px", bottom: "12px",
+    })) host.style.setProperty(key, val, "important");
+    const box = el("div", "wrap capture");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", "Klippo player recording");
+    const title = el("strong", "", "Record this player");
+    const time = el("span", "clock");
+    const header = el("div", "capture-head");
+    header.append(title, time);
+    const message = el("div", "capture-info");
+    message.setAttribute("role", "status");
+    const actions = el("div", "capture-actions");
+    const opts = el("div", "capture-options");
+    function option(label, checked) {
+      const row = el("label", "");
+      const input = el("input", "");
+      input.type = "checkbox";
+      input.checked = checked;
+      row.append(input, el("span", "", label));
+      opts.append(row);
+      return input;
+    }
+    const sound = option("Include player audio", true);
+    const disk = output.destination() === "direct" && option("Write to disk while recording", false);
+    const primary = el("button", "primary");
+    const pause = el("button", "");
+    const dismiss = el("button", "dismiss");
+    actions.append(dismiss, pause, primary);
+    box.append(header, message, opts, actions);
+    panel.append(box);
+
+    let state, session;
+    const running = () => state === "recording" || state === "paused";
+    const selected = () => video.currentSrc === source && available(video);
+    const live = () => current === host;
+    const valid = s => live() && session === s;
+    function render(next, text) {
+      state = next;
+      box.setAttribute("data-state", state);
+      const setup = state === "ready", saved = state === "saved", retry = state === "retry";
+      title.textContent = setup ? "Record this player" : state === "recording" ? "Recording player" :
+        state === "paused" ? "Recording paused" : state === "opening" ? "Choose a file" :
+        retry ? "Your WebM is ready" : saved ? "Recording saved" : state === "error" ? "Recording stopped" : "Finishing…";
+      message.textContent = text;
+      opts.hidden = !setup;
+      pause.hidden = !running();
+      pause.textContent = state === "paused" ? "Resume" : "Pause";
+      primary.hidden = !(running() || setup || retry);
+      primary.textContent = setup ? "Start recording" : retry ? "Save again" : "Stop and save";
+      dismiss.textContent = running() ? "Discard" : setup || state === "opening" ? "Cancel" : "Close";
+      dismiss.hidden = state === "stopping";
+    }
+
+    function help() {
+      return "Only this video is recorded. " + (disk?.checked ?
+        "Pick a WebM file at Start and stop before leaving this page." :
+        "Memory mode stops at about 512 MiB." + (disk ? "" : " For longer sessions, use Record a tab with disk mode."));
+    }
+
+    function attach() {
+      const fs = document.fullscreenElement;
+      const parent = fs && fs.tagName !== "VIDEO" ? fs : document.documentElement;
+      if (host.parentNode !== parent) parent.append(host);
+    }
+
+    function release(s) {
+      clearInterval(s.timer);
+      for (const track of s.stream?.getTracks() || []) track.stop();
+      s.stream = null;
+    }
+
+    function cleanup() {
+      const s = session;
+      session = null;
+      if (!s) return;
+      try { if (s.rec && s.rec.state !== "inactive") s.rec.stop(); } catch {}
+      release(s);
+      s.disk?.dispose();
+      s.parts.length = 0;
+      if (s.url) setTimeout(() => URL.revokeObjectURL(s.url), 30000);
+    }
+
+    function close() {
+      if (!live()) return;
+      cleanup();
+      current = null;
+      for (const [target, name, fn] of listeners) target.removeEventListener(name, fn, true);
+      host.remove();
+      onChange();
+    }
+
+    function elapsed(s) {
+      return s.elapsed + (s.since == null ? 0 : performance.now() - s.since);
+    }
+
+    function tick(s) {
+      const seconds = Math.floor(elapsed(s) / 1000);
+      time.textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+        .map(n => String(n).padStart(2, "0")).join(":") + " · " + (s.bytes / 1048576).toFixed(1) + " MiB";
+    }
+
+    function save(s) {
+      const link = el("a", "");
+      link.href = s.url;
+      link.download = s.name;
+      link.hidden = true;
+      panel.append(link);
+      try { link.click(); }
+      finally { link.remove(); }
+    }
+
+    async function finish(s) {
+      if (!valid(s) || s.finishing) return;
+      s.finishing = true;
+      s.elapsed = elapsed(s);
+      s.since = null;
+      release(s);
+      tick(s);
+      render("stopping", "Finishing the WebM file. Keep this page open.");
+      if (!s.bytes) {
+        cleanup();
+        return render("error", "No frames were recorded. Play the video and try again.");
+      }
+      try {
+        if (s.disk) {
+          await s.disk.finish(s.elapsed);
+          if (!valid(s)) return;
+          cleanup();
+          return render("saved", s.reason || "The WebM file was saved to disk.");
+        }
+        let file = new Blob(s.parts, { type: "video/webm" });
+        s.parts.length = 0;
+        try { file = await globalThis.KlippoMediaHead.recordingDuration(file, s.elapsed); } catch {}
+        if (!valid(s)) return;
+        s.url = URL.createObjectURL(file);
+        render("retry", (s.reason ? s.reason + " " : "") + "Check browser downloads before closing. You can save this file again.");
+        save(s);
+      } catch {
+        if (!valid(s)) return;
+        if (s.url) return render("retry", "The browser did not save the file. Choose Save again.");
+        cleanup();
+        render("error", "The recording could not be saved. Check free space and file permissions.");
+      }
+    }
+
+    function stop(reason = "") {
+      const s = session;
+      if (!s || !running()) return;
+      s.reason = reason;
+      s.elapsed = elapsed(s);
+      s.since = null;
+      render("stopping", "Saving the last frames…");
+      clearInterval(s.timer);
+      if (s.rec.state !== "inactive") {
+        try { s.rec.stop(); } catch { finish(s); }
+      }
+    }
+
+    function pauseOrResume() {
+      const s = session;
+      if (!s || !running()) return;
+      try {
+        if (state === "paused") {
+          if (!selected()) return stop("The player changed.");
+          if (video.paused) return render("paused", "Play the video, then choose Resume.");
+          s.rec.resume();
+          s.since = performance.now();
+          render("recording", s.description);
+        } else {
+          s.rec.pause();
+          s.elapsed = elapsed(s);
+          s.since = null;
+          render("paused", "Resume to keep recording this player.");
+        }
+      } catch { stop("The player stopped unexpectedly."); }
+    }
+
+    function changed() {
+      if (!live()) return;
+      if (running()) stop("The selected video ended or changed.");
+      else if (state === "opening" || state === "ready") close();
+    }
+
+    function protectedVideo() {
+      if (!live() || !running() && state !== "opening" && state !== "ready") return;
+      cleanup();
+      render("error", "Protected playback cannot be recorded.");
+    }
+
+    function check(s) {
+      if (!valid(s) || !running()) return;
+      if (video.mediaKeys) return protectedVideo();
+      if (!selected() || !host.isConnected || video.ended) return changed();
+      if (s.stream.getTracks().some(t => t.readyState !== "live" || !video.paused && t.muted)) {
+        return stop("A required track is no longer available.");
+      }
+      tick(s);
+    }
+
+    async function start() {
+      if (state !== "ready" || !selected()) return close();
+      if (video.paused || video.ended || video.readyState < 2) return render("ready", "Play the video first, then choose Start recording.");
+      const s = session = { parts: [], elapsed: 0, bytes: 0, name: output.name(), sound: sound.checked };
+      render("opening", "Preparing your recording…");
+      let problem = "This browser cannot capture this player. Try Record a tab.";
+      try {
+        if (disk?.checked) {
+          problem = "Could not open a file. Check write access or turn off disk mode.";
+          const sink = await output.open(s.name, () => { if (valid(s)) stop("Disk writing failed."); });
+          if (!valid(s)) return sink.dispose();
+          s.disk = sink;
+        }
+        if (!selected() || video.paused || video.ended) return close();
+        problem = "This player does not allow video capture. Try Record a tab.";
+        s.stream = (video.captureStream || video.mozCaptureStream).call(video);
+        const usable = t => t.readyState === "live" && !t.muted;
+        if (!s.stream.getVideoTracks().some(usable)) throw Error();
+        if (s.sound) {
+          problem = "No player audio is available. Clear Include player audio to make a silent recording.";
+          if (!s.stream.getAudioTracks().some(usable)) throw Error();
+        } else {
+          for (const track of s.stream.getAudioTracks()) {
+            track.stop();
+            s.stream.removeTrack(track);
+          }
+        }
+        problem = "This browser could not start recording. Try Record a tab.";
+        const mimeType = output.mime(s.sound);
+        if (!mimeType) throw Error();
+        const rec = s.rec = new MediaRecorder(s.stream, { mimeType });
+        const end = () => { if (valid(s)) stop("The player's tracks changed."); };
+        const tracks = new Set(s.stream.getTracks());
+        for (const track of tracks) track.addEventListener("ended", end, { once: true });
+        // Chromium can dispatch the original addtrack events after
+        // captureStream() returns. Stop only if the membership changed.
+        const checkTracks = () => {
+          if (!valid(s) || !s.stream) return;
+          const now = s.stream.getTracks();
+          if (now.length !== tracks.size || now.some(track => !tracks.has(track))) end();
+        };
+        s.stream.addEventListener?.("addtrack", checkTracks);
+        s.stream.addEventListener?.("removetrack", checkTracks);
+        rec.ondataavailable = e => {
+          if (!valid(s) || !e.data?.size || s.finishing) return;
+          s.bytes += e.data.size;
+          if (s.disk) {
+            if (!s.disk.append(e.data)) stop("The drive fell behind. Recording stopped to finish pending writes.");
+          } else {
+            s.parts.push(e.data);
+            if (s.bytes >= output.memoryLimit) stop("Recording reached the 512 MiB memory limit.");
+          }
+          tick(s);
+        };
+        rec.onstop = () => finish(s);
+        rec.onerror = () => { if (valid(s)) stop("The recorder stopped early."); };
+        rec.start(1000);
+        s.since = performance.now();
+        s.description = (s.sound ? "Player audio on" : "Video only") + (s.disk ? " · Writing to disk" : " · 512 MiB memory limit");
+        s.timer = setInterval(() => check(s), 500);
+        tick(s);
+        render("recording", s.description);
+      } catch (error) {
+        if (!valid(s)) return;
+        cleanup();
+        render("ready", error?.name === "AbortError" ? "No file was chosen. Recording has not started." : problem);
+      }
+    }
+
+    const listeners = [
+      [video, "emptied", changed], [video, "ended", changed], [video, "encrypted", protectedVideo],
+      [video, "pause", () => {
+        if (state === "recording" && !video.ended) {
+          pauseOrResume();
+          if (state === "paused") session.autoResume = true;
+        }
+      }],
+      [video, "playing", () => {
+        if (state === "paused" && session.autoResume) {
+          session.autoResume = false;
+          pauseOrResume();
+        }
+      }],
+      [window, "pagehide", close], [document, "fullscreenchange", attach],
+      [window, "beforeunload", e => {
+        if (running() || state === "stopping") { e.preventDefault(); e.returnValue = true; }
+      }],
+    ];
+    for (const [target, name, fn] of listeners) target.addEventListener(name, fn, true);
+    for (const name of ["mousedown", "mouseup", "click", "pointerdown", "pointerup", "keydown"]) {
+      host.addEventListener(name, e => e.stopPropagation());
+    }
+    if (disk) disk.addEventListener("change", () => { if (state === "ready") render("ready", help()); });
+    primary.addEventListener("click", e => {
+      if (!e.isTrusted) return;
+      if (state === "ready") return start();
+      if (state === "retry") return save(session);
+      if (running()) stop();
+    });
+    pause.addEventListener("click", e => {
+      if (!e.isTrusted || !session) return;
+      session.autoResume = false;
+      pauseOrResume();
+    });
+    dismiss.addEventListener("click", e => {
+      if (e.isTrusted && state !== "stopping" && (!running() || window.confirm("Discard this unsaved recording?"))) close();
+    });
+    current = host;
+    render("ready", help());
+    attach();
+    primary.focus({ preventScroll: true });
+    onChange();
+  }
+
+  return { available: video => !current && available(video), open };
+}

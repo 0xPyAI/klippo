@@ -5,11 +5,19 @@
   const api = globalThis.browser ?? globalThis.chrome;
   const $ = id => document.getElementById(id);
   const preview = $("preview");
-  const limit = 512 * 1024 * 1024;
+  const recording = globalThis.KlippoRecording;
+  const destination = recording.destination();
+
+  function diskHint() {
+    $("diskHint").textContent = !destination ? "Memory recording stops at about 512 MiB. Disk mode is unavailable here." :
+      !$("disk").checked ? "Memory recording stops at about 512 MiB. Choose disk for longer sessions." :
+      destination === "direct" ? "Choose a WebM file at Start. The file is finalized when you stop." :
+      "Uses temporary extension storage until you save. Leave enough disk space for both copies.";
+  }
   const idle = "Choose a browser tab and enable tab audio in the sharing window. Klippo never uses your microphone.";
   const noAudio = "No tab audio was shared. Choose the tab again and enable audio in the sharing window, or clear Include tab audio for a silent recording.";
   const labels = {
-    idle: "Ready", choosing: "Choosing a tab", ready: "Preview", recording: "Recording",
+    idle: "Ready", choosing: "Choosing a tab", ready: "Preview", opening: "Preparing file", recording: "Recording",
     paused: "Paused", stopping: "Finishing", saving: "Saving", retry: "Unsaved", saved: "Saved", unavailable: "Unavailable",
   };
   let state = "idle", active = null;
@@ -24,6 +32,11 @@
     $("audioOption").hidden = $("choose").hidden = !start;
     $("audio").disabled = $("choose").disabled = state === "choosing";
     $("choose").textContent = state === "saved" ? "Record another tab" : "Choose a tab";
+    const setup = start || state === "ready";
+    $("diskOption").hidden = !destination || !setup;
+    $("diskHint").hidden = !setup;
+    $("disk").disabled = state === "choosing";
+    diskHint();
     $("start").hidden = state !== "ready";
     $("pause").hidden = $("stop").hidden = !running;
     $("pause").textContent = state === "paused" ? "Resume" : "Pause";
@@ -32,14 +45,14 @@
     $("discard").textContent = state === "ready" ? "Stop sharing" : "Discard";
     $("message").className = error ? "error" : "";
     $("message").textContent = message;
-    const live = state === "ready" || running;
+    const live = state === "ready" || state === "opening" || running;
     $("placeholder").hidden = live;
     preview.hidden = !live;
     $("emptyTitle").textContent = state === "saved" ? "Recording saved" :
       state === "retry" ? "Your recording is still here" :
       state === "saving" || state === "stopping" ? "Saving your recording" :
       state === "unavailable" ? "Tab recording is unavailable" : "Preview your tab here";
-    $("emptyHint").textContent = state === "saved" ? "Find the WebM file in your browser downloads." :
+    $("emptyHint").textContent = state === "saved" ? "Your WebM file is in the location you chose." :
       state === "unavailable" ? "Try a browser with tab sharing and WebM recording." :
       ["retry", "saving", "stopping"].includes(state) ? "Keep this tab open until the file is saved." :
       "You decide when recording starts.";
@@ -79,6 +92,7 @@
     release(s);
     s.parts.length = 0;
     s.file = null;
+    s.disk?.dispose();
     tick({ elapsed: 0, bytes: 0 });
     $("sound").textContent = "No tab shared";
     show("idle", message, error);
@@ -90,6 +104,7 @@
     if (status === "complete") {
       release(s);
       active = null;
+      s.disk?.dispose();
       show("saved", s.reason || "Your recording was saved on this device.");
     } else if (status === "interrupted") {
       release(s);
@@ -118,10 +133,25 @@
   }
 
   async function finished(s) {
-    if (s !== active || s.file) return;
+    if (s !== active || s.file || s.finishing) return;
+    s.finishing = true;
+    show("saving", "Finishing your recording. Keep this tab open.");
     freeze(s);
     release(s);
     if (!s.bytes) return discard("No video frames were recorded. Check playback and try again.", true);
+    if (s.disk) {
+      try {
+        s.file = await s.disk.finish(s.elapsed);
+        if (s !== active) return;
+        if (s.file) return save(s);
+        active = null;
+        s.disk.dispose();
+        show("saved", s.reason || "Your WebM file was saved directly to disk.");
+      } catch {
+        if (s === active) discard("Disk recording failed. The file was not saved. Check available space and write access.", true);
+      }
+      return;
+    }
     s.file = new Blob(s.parts, { type: "video/webm" });
     s.parts.length = 0;
     s.encoder = null;
@@ -133,7 +163,7 @@
 
   function stop(s, reason = "") {
     if (!s || s !== active) return;
-    if (state === "ready") return discard(reason || "Sharing stopped before recording began.");
+    if (state === "ready" || state === "opening") return discard(reason || "Sharing stopped before recording began.");
     if (!["recording", "paused"].includes(state)) return;
     s.reason = reason;
     show("stopping", reason || "Finishing the last part of the video…");
@@ -198,23 +228,42 @@
     }
   }
 
-  function start() {
+  async function start() {
     const s = active;
     if (!s || state !== "ready") return;
     const error = valid(s);
     if (error) return discard(error, true);
     try {
-      const mimeType = ["vp8", "vp9"].map(codec => "video/webm;codecs=" + codec + (s.audio ? ",opus" : ""))
-        .concat("video/webm").find(type => MediaRecorder.isTypeSupported(type));
+      const mimeType = recording.mime(s.audio);
       if (!mimeType) throw Error();
+      s.name = recording.name();
+      if (destination && $("disk").checked) {
+        show("opening", "Preparing the recording file…");
+        try {
+          const disk = await recording.open(s.name, () => stop(s, "Disk writing failed."));
+          if (active !== s) return disk.dispose();
+          s.disk = disk;
+        } catch (err) {
+          if (s !== active) return;
+          const canceled = err?.name === "AbortError";
+          show("ready", canceled ? "No file was chosen. Recording has not started." :
+            "Could not open the recording file. Check disk access or turn off disk mode.", !canceled);
+          return;
+        }
+        const problem = valid(s);
+        if (problem) return discard(problem, true);
+      }
       const encoder = s.encoder = new MediaRecorder(s.stream, { mimeType });
-      s.name = "Klippo " + new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-") + " UTC.webm";
       encoder.ondataavailable = event => {
         if (active !== s || !event.data?.size || s.file) return;
-        s.parts.push(event.data);
         s.bytes += event.data.size;
         tick(s);
-        if (s.bytes >= limit) stop(s, "Recording stopped at the 512 MB limit.");
+        if (s.disk) {
+          if (!s.disk.append(event.data)) stop(s, "The drive fell behind. Recording stopped to finish pending writes.");
+        } else {
+          s.parts.push(event.data);
+          if (s.bytes >= recording.memoryLimit) stop(s, "Recording stopped at the 512 MiB memory limit.");
+        }
       };
       encoder.onstop = () => finished(s);
       encoder.onerror = () => stop(s, "The encoder stopped early. Check the saved portion before closing.");
@@ -225,7 +274,7 @@
         if (problem) stop(s, "Sharing changed. Recording stopped.");
         else tick(s);
       }, 500);
-      show("recording", "Recording the selected tab. Stop and save when you're done.");
+      show("recording", s.disk ? "Writing to disk. Stop and save before closing this tab." : "Recording the selected tab. Stop and save when you're done.");
     } catch {
       discard("Could not start the WebM recorder. Try sharing a different tab or restarting your browser.", true);
     }
@@ -244,7 +293,7 @@
         if (valid(s)) return stop(s, "Sharing ended while paused.");
         s.encoder.resume();
         s.since = performance.now();
-        show("recording", "Recording the selected tab. Stop and save when you're done.");
+        show("recording", s.disk ? "Writing to disk. Stop and save before closing this tab." : "Recording the selected tab. Stop and save when you're done.");
       }
     } catch { stop(s, "The recorder stopped unexpectedly. Check the saved portion."); }
   }
@@ -254,6 +303,7 @@
   $("pause").addEventListener("click", pause);
   $("stop").addEventListener("click", () => stop(active));
   $("save").addEventListener("click", () => { if (state === "retry") save(active); });
+  $("disk").addEventListener("change", diskHint);
   $("audio").addEventListener("change", () => {
     if (!active) show("idle", $("audio").checked ? idle : "Your recording will be silent. Choose the tab you want to record.");
   });

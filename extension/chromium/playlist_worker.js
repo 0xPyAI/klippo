@@ -394,11 +394,13 @@ function noteBinaryResponse(details) {
       ![200, 206].includes(statusCode)) return;
   const h = headerMap(details.responseHeaders);
   const address = playerAddress(details.url);
-  if (!address || address.length > 8192 || extOf(address) || flaticonRequest(address) ||
+  const ext = extOf(address);
+  if (!address || address.length > 8192 || ext && !/^(?:bin|dat|php|asp|aspx|ashx|cgi|jsp|do|svc)$/.test(ext) ||
+      flaticonRequest(address) ||
       !OCTET_MIMES.has(mediaMime(h["content-type"])) || attachmentDisposition(h["content-disposition"]) ||
       hasRangeParams(address) || statusCode === 206 && !/^bytes 0-/i.test(h["content-range"] || "")) return;
   const size = responseSize(statusCode, h["content-range"], h["content-length"], h["content-encoding"], false);
-  if (size && size < MIN_FILE_SIZE) return;
+  if (statusCode === 206 && !size || size && size < MIN_FILE_SIZE) return;
   if (!binaryResponses.has(tabId)) binaryResponses.set(tabId, new Map());
   const candidates = binaryResponses.get(tabId);
   const key = frameId + ":" + address;

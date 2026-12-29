@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -76,6 +76,11 @@ pub fn decrypt_segment(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec
 pub struct MediaPlaylist {
     /// `#EXT-X-MAP` initialization section (fragmented MP4 streams).
     pub init: Option<HlsSegment>,
+    /// A new initialization section applies starting at this media segment.
+    /// Keep map entries out of the media sequence and duration arrays.
+    pub(crate) map_changes: BTreeMap<usize, HlsSegment>,
+    /// A sliding window may start exactly where timestamps were reset.
+    pub(crate) begins_section: bool,
     pub segments: Vec<HlsSegment>,
     /// The playlist is still growing.
     pub live: bool,
@@ -91,11 +96,23 @@ pub struct MediaPlaylist {
 }
 
 impl MediaPlaylist {
+    fn parts(&self) -> impl Iterator<Item = &HlsSegment> {
+        self.init.iter().chain(self.segments.iter().enumerate().flat_map(|(i, segment)| {
+            self.map_changes.get(&i).into_iter().chain(std::iter::once(segment))
+        }))
+    }
+
+    fn map_at(&self, index: usize) -> Option<&HlsSegment> {
+        self.map_changes.range(..=index).next_back().map(|(_, map)| map).or(self.init.as_ref())
+    }
+
+    fn has_sections(&self) -> bool {
+        !self.period_ends.is_empty() || !self.map_changes.is_empty()
+    }
+
     /// Only a playlist with a length for every part describes its total bytes.
     pub(crate) fn range_bytes(&self) -> Option<u64> {
-        self.init
-            .iter()
-            .chain(&self.segments)
+        self.parts()
             .try_fold(0u64, |sum, part| sum.checked_add(part.byte_range?.1))
             .filter(|&n| n > 0)
     }
@@ -106,7 +123,7 @@ impl MediaPlaylist {
 #[derive(Debug, Default)]
 struct TrackProgress {
     segments: u64,
-    has_init: bool,
+    init_indices: Vec<usize>,
     init_bytes: u64,
     done: u64,
     bytes: u64,
@@ -114,7 +131,14 @@ struct TrackProgress {
 
 impl TrackProgress {
     fn new(playlist: &MediaPlaylist) -> Self {
-        Self { segments: playlist.segments.len() as u64, has_init: playlist.init.is_some(), ..Self::default() }
+        let mut init_indices = Vec::new();
+        if playlist.init.is_some() {
+            init_indices.push(0);
+        }
+        for &index in playlist.map_changes.keys() {
+            init_indices.push(index + init_indices.len());
+        }
+        Self { segments: playlist.segments.len() as u64, init_indices, ..Self::default() }
     }
 
     fn estimate(&self) -> Option<u64> {
@@ -172,8 +196,8 @@ impl HlsProgress {
     fn finish_part(&self, stream: Stream, index: usize, bytes: u64) {
         let mut tracks = self.tracks.lock().unwrap();
         let track = &mut tracks[stream as usize];
-        if index == 0 && track.has_init {
-            track.init_bytes = bytes;
+        if track.init_indices.binary_search(&index).is_ok() {
+            track.init_bytes = track.init_bytes.saturating_add(bytes);
         } else {
             track.done += 1;
             track.bytes = track.bytes.saturating_add(bytes);
@@ -373,7 +397,7 @@ impl HLSGrabber {
         HlsControl { cancel_tx: self.cancel_tx.clone(), finish_tx: self.finish_tx.clone() }
     }
 
-    /// Used only when a DASH presentation needs separate files joined.
+    /// Joins streams with separate DASH periods or HLS initialization sections.
     pub fn set_ffmpeg(&mut self, configured: &str) {
         self.ffmpeg = configured.to_string();
     }
@@ -611,13 +635,14 @@ impl HLSGrabber {
             return Err(LIVE_STREAM.into());
         }
 
-        if !video.period_ends.is_empty() {
+        let sections = video.has_sections() || audio.as_ref().is_some_and(MediaPlaylist::has_sections);
+        if sections {
             self.check_periods(&video, audio.as_ref())?;
         }
         let mut parts: Vec<(Stream, usize, HlsSegment)> = Vec::new();
         for (stream, playlist) in [(Stream::Video, Some(&video)), (Stream::Audio, audio.as_ref())] {
             if let Some(p) = playlist {
-                for (i, part) in p.init.iter().chain(p.segments.iter()).enumerate() {
+                for (i, part) in p.parts().enumerate() {
                     parts.push((stream, i, part.clone()));
                 }
             }
@@ -717,7 +742,7 @@ impl HLSGrabber {
 
         let count = |s: Stream| parts.iter().filter(|(p, ..)| *p == s).count();
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
-        let (path, start) = if video.period_ends.is_empty() {
+        let (path, start) = if !sections {
             self.assemble(count(Stream::Video), count(Stream::Audio)).await?
         } else {
             (self.assemble_periods(&video, audio.as_ref()).await?, 0.)
@@ -1070,6 +1095,8 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
     let mut renditions: Vec<(bool, String, Track)> = Vec::new();
     let mut media = MediaPlaylist { source: base.to_string(), ..Default::default() };
     let mut segment_ms = 0;
+    let mut pending_map = None;
+    let mut discontinuity = false;
     let mut pending_range: Option<String> = None;
     let mut next_offset = 0u64;
     let mut sequence = 0u64;
@@ -1135,11 +1162,12 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
                 // SAMPLE-AES and key systems such as FairPlay are DRM.
                 return Err(format!("This HLS stream is DRM-protected ({}) and cannot be downloaded", method).into());
             }
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            discontinuity = true;
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
-            if let Some(uri) = attr_value(attrs, "URI") {
-                let byte_range = attr_value(attrs, "BYTERANGE").map(|r| parse_byte_range(&r, 0).ok_or("Invalid map range")).transpose()?;
-                media.init = Some(HlsSegment { url: base.join(&uri)?.to_string(), byte_range, key: key_for(&key, sequence) });
-            }
+            let uri = attr_value(attrs, "URI").filter(|s| !s.is_empty()).ok_or("The HLS initialization section has no address.")?;
+            let byte_range = attr_value(attrs, "BYTERANGE").map(|r| parse_byte_range(&r, 0).ok_or("Invalid map range")).transpose()?;
+            pending_map = Some(HlsSegment { url: base.join(&uri)?.to_string(), byte_range, key: key_for(&key, sequence) });
         } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             pending_range = Some(spec.to_string());
         } else if line.starts_with('#') {
@@ -1152,6 +1180,22 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
             if let Some((offset, len)) = byte_range {
                 next_offset = offset.checked_add(len).ok_or("Invalid segment range")?;
             }
+            let index = media.segments.len();
+            if discontinuity && pending_map.is_none() {
+                pending_map = media.map_at(index).cloned();
+            }
+            if let Some(map) = pending_map.take() {
+                if index == 0 {
+                    media.begins_section = discontinuity;
+                    media.init = Some(map);
+                } else if discontinuity || media.map_at(index) != Some(&map) {
+                    if media.map_changes.len() >= 4096 {
+                        return Err("This HLS playlist has too many initialization sections.".into());
+                    }
+                    media.map_changes.insert(index, map);
+                }
+            }
+            discontinuity = false;
             media.segments.push(HlsSegment { url, byte_range, key: key_for(&key, sequence) });
             media.durations_ms.push(std::mem::take(&mut segment_ms));
             sequence = sequence.checked_add(1).ok_or("Invalid segment sequence")?;

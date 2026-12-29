@@ -81,7 +81,7 @@ function player(src = master, left, name = "hls-video") {
 }
 
 async function panel({ players = [], videos = [], resources = [], items = [], config = {}, handle,
-  globals = {}, dom, metadata = [],
+  globals = {}, dom, metadata = [], now,
   frameId = 0, url = page, referrer = "", start = "complete" } = {}) {
   const document = new Element("document");
   const hosts = players.map(p => p.host);
@@ -129,6 +129,7 @@ async function panel({ players = [], videos = [], resources = [], items = [], co
     location: new URL(url), innerHeight: 900, innerWidth: 1600,
     requestAnimationFrame: fn => frames.push(fn), setTimeout() {},
     performance: {
+      now,
       getEntriesByName: (name, type) => type === "resource" ? resources.filter(r => r.name === name) : [],
       getEntriesByType: type => type === "resource" ? resources : [],
     },
@@ -148,7 +149,7 @@ async function panel({ players = [], videos = [], resources = [], items = [], co
       observers.get(parent)?.([{ addedNodes: [el] }]);
       tick();
     },
-    main: buttons.children[0], close: buttons.children[1], rows: () => menu.children.slice(1),
+    main: buttons.children[0], close: buttons.children[1], record: buttons.children[2], rows: () => menu.children.slice(1),
     visible: () => bar.style.display === "block",
     update(next) { receive({ type: "klippo-media", items: next }); tick(); },
     hover(x = 100, hit = document) {

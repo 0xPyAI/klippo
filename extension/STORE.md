@@ -31,15 +31,16 @@ scripts. Increase `version` in both manifests before each new upload.
    at least one screenshot (1280x800 or 640x400).
 3. Privacy tab:
    - Single purpose: "Saves browser downloads, videos and user-selected
-     tab recordings locally with Klippo."
+     player and tab recordings locally with Klippo."
    - Permission justifications: see the table below.
    - Remote code: "No, I am not using remote code."
    - Data usage: Authentication information (site cookies), Web history (page
      and download addresses), User activity (it reads network responses,
      link clicks with special keys, and clicks on magnet links), Website
      content (links, video addresses, page titles, video metadata and playlist
-     fields). Describe the optional browser tab preview, shared tab audio
-     and local WebM recording in the privacy disclosure. Verify the
+     fields). Describe player recording, optional browser tab preview,
+     audio, direct disk writes and temporary extension storage in the
+     privacy disclosure. Verify the
      responses against the exact package being submitted.
    - Privacy policy: https://github.com/0xPyAI/klippo/blob/master/PRIVACY.md
 4. Choose the visibility (public, or unlisted for people with the link) and
@@ -86,9 +87,9 @@ Long description:
 > into folders. The Klippo button lists the videos and streams on a page
 > (MP4, WebM, HLS and DASH) with quality and size when available. You can
 > record supported live HLS and DASH broadcasts with a compatible desktop
-> build. For permitted content, choose a browser tab, preview it and start
-> a local WebM recording with optional tab audio. Klippo skips DRM-protected
-> streams.
+> build. For permitted content, record one player or preview and share a
+> browser tab. Save the WebM locally with optional audio. Supported browsers
+> can write long recordings to disk. Klippo skips DRM-protected streams.
 >
 > The extension needs the Klippo program: https://github.com/0xPyAI/klippo
 > Klippo can inspect playlists and check a video link you select on its

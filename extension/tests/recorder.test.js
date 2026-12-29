@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const { dir } = require("./panel");
-const code = fs.readFileSync(path.join(dir, "recorder.js"), "utf8");
+const code = ["recording.js", "recorder.js"].map(name => fs.readFileSync(path.join(dir, name), "utf8")).join("\n");
 const html = fs.readFileSync(path.join(dir, "recorder.html"), "utf8");
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
@@ -26,9 +26,11 @@ class Track extends Events {
 }
 
 function fixture({ surface = "browser", audio = true, noSupport = false, failPicker, failStart, empty = false,
-  choose, confirm = true, state = "in_progress", failSave = false } = {}) {
+  choose, confirm = true, state = "in_progress", failSave = false, picker, temporary } = {}) {
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], new Events()]));
   const window = new Events();
+  window.top = window;
+  window.showSaveFilePicker = picker;
   window.confirm = () => confirm;
   const document = { getElementById: id => elements[id], body: { dataset: {} } };
   elements.audio.checked = true;
@@ -77,8 +79,9 @@ function fixture({ surface = "browser", audio = true, noSupport = false, failPic
     if (failPicker) throw { name: failPicker };
     return choose ? choose(stream) : stream;
   } } };
+  if (temporary) navigator.storage = temporary;
   vm.runInNewContext(code, {
-    navigator, window, document, browser, Blob, MediaRecorder, KlippoMediaHead: require(path.join(dir, "media_head.js")), performance: { now: () => now },
+    location: { protocol: "chrome-extension:" }, crypto: require("node:crypto").webcrypto, navigator, window, document, browser, Blob, MediaRecorder, KlippoMediaHead: require(path.join(dir, "media_head.js")), performance: { now: () => now },
     setInterval(fn) { tick = fn; return ++next; }, clearInterval() { tick = null; },
     URL: { createObjectURL(file) { blobs.push(file); return "blob:" + blobs.length; }, revokeObjectURL(id) { revoked.push(id); } },
   });
@@ -243,4 +246,163 @@ test("WebM duration is inserted once into a streaming header, preserving media b
     const invalid = new Blob([Buffer.from(raw, "hex")]);
     assert.equal(await recordingDuration(invalid, 5000), invalid);
   }
+});
+
+function filePicker({ cancel, fail, stalled, late } = {}) {
+  let flush;
+  const result = { bytes: 0, writes: [], opened: 0, closed: 0, aborted: 0, release() { flush?.(); } };
+  const writer = {
+    async write(chunk) {
+      if (fail === "write") throw Error("disk full");
+      if (stalled && !result.writes.length) await new Promise(done => { flush = done; });
+      if (chunk.type === "write") {
+        assert.equal(chunk.position, 0);
+        result.patch = chunk.data;
+      } else {
+        result.writes.push(chunk);
+        result.bytes += chunk.size;
+      }
+    },
+    async close() { if (fail === "close") throw Error("failed to close"); result.closed++; },
+    async abort() { result.aborted++; },
+  };
+  result.handle = {
+    async createWritable(options) {
+      assert.equal(options.mode, "exclusive");
+      return writer;
+    },
+    async getFile() { return new Blob(result.writes); },
+  };
+  result.picker = async options => {
+    result.opened++;
+    assert.match(options.suggestedName, /\.webm$/);
+    if (cancel) throw { name: "AbortError" };
+    if (late) await new Promise(done => { flush = done; });
+    return result.handle;
+  };
+  return result;
+}
+
+test("disk mode passes 512 MiB with ordered writes, no duplicate download and only a small WebM header patch", async () => {
+  const disk = filePicker();
+  const f = fixture(disk);
+  assert.equal(f.elements.diskOption.hidden, false);
+  f.elements.disk.checked = true;
+  await f.click("choose");
+  assert.equal(disk.opened, 0);
+  await f.click("start");
+  const rec = f.encoders[0];
+  const head = Buffer.from("1a45dfa3801853806701ffffffffffffff1549a966872ad7b1830f42401f43b6758180", "hex");
+  rec.data(new Blob([head]));
+  const chunk = new Blob([new Uint8Array(4 * 1024 * 1024)]);
+  for (let i = 0; i < 130; i++) {
+    rec.data(chunk);
+    await settle();
+    assert.equal(f.state(), "recording");
+  }
+  f.advance(25000);
+  f.click("stop");
+  await settle();
+  assert.equal(disk.opened, 1);
+  assert.equal(disk.closed, 1);
+  assert.equal(disk.aborted, 0);
+  assert.equal(disk.bytes, 520 * 1024 * 1024 + head.length + 11 + 4);
+  assert.equal(await disk.writes.at(-1).text(), "last");
+  const patched = new Uint8Array(await disk.patch.arrayBuffer());
+  assert.equal(require(path.join(dir, "media_head.js")).webmDetails(patched).duration, 25);
+  assert.equal(f.state(), "saved");
+  assert.equal(f.downloads.length, 0);
+  assert.equal(f.blobs.length, 0);
+});
+
+test("a canceled picker stays in preview, leaving mid-picker or discarding aborts the file", async () => {
+  const canceled = filePicker({ cancel: true });
+  const preview = fixture(canceled);
+  preview.elements.disk.checked = true;
+  await preview.start();
+  assert.equal(preview.state(), "ready");
+  assert.equal(preview.encoders.length, 0);
+  assert.equal(preview.video.readyState, "live");
+  preview.click("discard");
+  for (const late of [false, true]) {
+    const disk = filePicker({ late });
+    const f = fixture(disk);
+    f.elements.disk.checked = true;
+    await f.click("choose");
+    const started = f.click("start");
+    if (late) {
+      f.window.fire("pagehide");
+      disk.release();
+    } else {
+      await started;
+      f.click("discard");
+    }
+    await started;
+    await settle();
+    assert.equal(f.state(), "idle");
+    assert.equal(f.video.readyState, "ended");
+    assert.equal(disk.closed, 0);
+    assert.equal(disk.aborted, 1);
+    assert.equal(f.downloads.length, 0);
+  }
+});
+
+test("failed disk writes and close never claim success or attempt a second save", async () => {
+  for (const fail of ["write", "close"]) {
+    const disk = filePicker({ fail });
+    const f = fixture(disk);
+    f.elements.disk.checked = true;
+    await f.start();
+    f.encoders[0].data(new Blob(["one"]));
+    if (fail === "close") f.click("stop");
+    await settle();
+    assert.equal(f.state(), "idle");
+    assert.equal(disk.aborted, 1);
+    assert.equal(f.video.readyState, "ended");
+    assert.equal(f.downloads.length, 0);
+    assert.match(f.elements.message.textContent, /not saved/);
+  }
+});
+
+test("slow disk stops at a bounded backlog, drains each chunk and closes exactly once", async () => {
+  const disk = filePicker({ stalled: true });
+  const f = fixture(disk);
+  f.elements.disk.checked = true;
+  await f.start();
+  const chunk = new Blob([new Uint8Array(4 * 1024 * 1024)]);
+  for (let i = 0; i < 9; i++) f.encoders[0].data(chunk);
+  await settle();
+  assert.equal(f.state(), "saving");
+  assert.equal(disk.closed, 0);
+  disk.release();
+  await settle();
+  assert.equal(disk.bytes, 36 * 1024 * 1024 + 4);
+  assert.equal(disk.closed, 1);
+  assert.equal(f.state(), "saved");
+  assert.match(f.elements.message.textContent, /fell behind/);
+});
+
+test("temporary extension storage survives a canceled save and is removed after successful retry", async () => {
+  const disk = filePicker();
+  let name;
+  const removed = [];
+  const temporary = { async getDirectory() { return { async getDirectoryHandle() {
+    return { async getFileHandle(key) { name = key; return disk.handle; }, async removeEntry(key) { removed.push(key); } };
+  } }; } };
+  const f = fixture({ temporary, failSave: true });
+  f.elements.disk.checked = true;
+  await f.start();
+  f.encoders[0].data(new Blob(["first"]));
+  f.click("stop");
+  await settle();
+  assert.equal(f.state(), "retry");
+  assert.equal(await f.blobs[0].text(), "firstlast");
+  assert.deepEqual(removed, []);
+  f.click("save");
+  await settle();
+  f.change("complete");
+  await settle();
+  assert.equal(f.state(), "saved");
+  assert.match(name, /^session-.*\.webm$/);
+  assert.deepEqual(removed, [name]);
 });

@@ -40,6 +40,8 @@
   #size { border-left: 1px solid #485671; padding-left: 12px; }
   .controls { margin: 20px 0 14px; flex-wrap: wrap; justify-content: space-between; }
   .actions { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+  .options { display: grid; gap: 10px; }
+  #diskHint { max-width: 46ch; font-size: 13px; color: var(--muted); }
   label { gap: 8px; cursor: pointer; font-weight: 550; }
   input { padding: 0; margin: 0; width: 18px; height: 18px; accent-color: var(--action); }
   button { padding: 11px 20px; min-height: 44px; border: 0; border-radius: 9px; cursor: pointer; background: var(--action);
@@ -95,7 +97,11 @@
     </div>
   </div>
   <div class="controls">
-    <label id="audioOption"><input type="checkbox" id="audio" checked> Include tab audio</label>
+    <div class="options">
+      <label id="audioOption"><input type="checkbox" id="audio" checked> Include tab audio</label>
+      <label id="diskOption" hidden><input type="checkbox" id="disk" aria-describedby="diskHint"> Write to disk while recording</label>
+      <span id="diskHint"></span>
+    </div>
     <button id="discard" type="button" hidden>Discard</button>
     <div class="actions">
       <button id="choose" type="button">Choose a tab</button>
@@ -107,9 +113,10 @@
   </div>
   <p id="message" role="status">Choose a browser tab and enable tab audio in the sharing window. Klippo never uses your microphone.</p>
   <footer>Record only content you have permission to save. Protected video is unsupported.
-    Keep this tab open until the WebM file is saved. Recording stops automatically at about 512 MB.</footer>
+    Keep this tab open until the WebM file is saved. Closing it early can lose the recording.</footer>
 </main>
 <script src="media_head.js"></script>
+<script src="recording.js"></script>
 <script src="recorder.js"></script>
 </body>
 </html>

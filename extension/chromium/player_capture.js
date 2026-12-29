@@ -204,7 +204,7 @@ function playerOwner(video) {
     try {
       const info = JSON.parse(e.detail);
       const url = typeof info.url === "string" && playerAddress(info.url);
-      owner = { key: url ? mediaKey(url) : "", blob: info.kind === "blob", stream: info.kind === "stream" };
+      owner = { key: url ? mediaKey(url) : "", blob: info.kind === "blob", stream: info.kind === "stream", ambiguous: info.ambiguous === true };
     } catch {}
   }
   video.addEventListener("klippo-player-owner", receive, true);
@@ -213,16 +213,47 @@ function playerOwner(video) {
   return owner;
 }
 
-// Use range reads against the current document's Blob registry only. A
-// MediaSource URL, revoked Blob or local camera cannot supply a complete file.
+// Decode only the index ranges while the bar is visible. The complete
+// file is turned into a Blob on click, never sent through extension messages.
+function inlineVideo(url) {
+  const header = /^data:(video\/(?:mp4|webm)|application\/octet-stream)(?:;codecs=[^;]{1,120})?;base64,/i.exec(url.slice(0, 200));
+  if (!header || typeof atob !== "function") return;
+  const start = header[0].length;
+  const length = url.length - start;
+  const padding = url.endsWith("==") ? 2 : url.endsWith("=") ? 1 : 0;
+  if (!length || length > 4 * Math.ceil(64 * 1024 * 1024 / 3) || length % 4 === 1 ||
+      padding && length % 4 || /[^a-z0-9+/]/i.test(url.slice(start, url.length - padding))) return;
+  const size = Math.floor(length * 3 / 4) - padding;
+  if (size < 12 || size > 64 * 1024 * 1024) return;
+  function read(at, count) {
+    if (at < 0 || at >= size) return;
+    const first = Math.floor(at / 3);
+    const end = Math.ceil(Math.min(size, at + count) / 3);
+    const bytes = atob(url.slice(start + first * 4, start + end * 4));
+    const out = new Uint8Array(Math.min(count, size - at));
+    for (let i = 0; i < out.length; i++) out[i] = bytes.charCodeAt(i + at % 3);
+    return out;
+  }
+  function blob(type) {
+    const parts = [];
+    for (let i = 0; i < size; i += 196608) parts.push(read(i, 196608));
+    return new Blob(parts, { type: "video/" + type });
+  }
+  return { size, read, blob, mime: header[1].toLowerCase() };
+}
+
+// Only the current document's Blob registry or bounded inline video.
+// MediaSource URLs, revoked Blobs and cameras have no complete file.
 async function localVideo(url) {
   const info = globalThis.KlippoMediaHead;
-  if (!info || !url.startsWith("blob:") || !/^https?:$/.test(location.protocol) ||
-      url.length > 8192 || new URL(url).origin !== location.origin) return;
+  if (!info || !/^https?:$/.test(location.protocol)) return;
+  const inline = inlineVideo(url);
+  if (!inline && (!url.startsWith("blob:") || url.length > 8192 || new URL(url).origin !== location.origin)) return;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
-  let size, mime;
+  let size = inline?.size, mime;
   async function range(start) {
+    if (inline) return inline.read(start, info.HEAD_BYTES);
     const response = await fetch(url, { headers: { Range: "bytes=" + start + "-" + (start + info.HEAD_BYTES - 1) },
       signal: controller.signal, redirect: "error", credentials: "omit" });
     const header = response.headers.get("content-range");
@@ -253,9 +284,10 @@ async function localVideo(url) {
     if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) mime = "webm";
     else if (String.fromCharCode(...head.subarray(4, 8)) === "ftyp") mime = "mp4";
     else return;
+    if (inline && inline.mime.startsWith("video/") && inline.mime !== "video/" + mime) return;
     const details = await info.mediaHeadDetails(head, range, size, true);
     if (!details?.hasVideo || details.encrypted || details.segment) return;
-    return { local: true, url, key: url, type: mime, size, kind: "file",
+    return { local: true, inline: inline?.blob, url, key: inline ? "local-inline" : url, type: mime, size, kind: "file",
       text: "Save local " + mime.toUpperCase() + " · " + (size / 1048576).toFixed(2) + " MB" };
   } finally {
     clearTimeout(timer);

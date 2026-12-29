@@ -387,3 +387,91 @@ test("several silent videos cannot share an unidentified soundtrack or inherit a
     { kind: "file", key: root + "one.webm", url: root + "one.webm", mime: "audio/webm", duration: 15 });
   assert.doesNotMatch(row(one).text, /with audio/);
 });
+
+test("split tracks check lesson and asset IDs without comparing rotating signatures or track IDs", async () => {
+  for (const [query, match] of [["lessonId=A&sig=other&trackId=2", true], ["lesson_id=B", false],
+    ["LESSON-ID=A&asset_id=other", false], ["lesson=A&lesson=B", false]]) {
+    const { media, row, download } = session();
+    const v = root + "video.mp4?lessonId=A&assetId=12&sig=v&trackId=1";
+    const a = root + "audio.m4a?" + query;
+    media.push({ key: v, url: v, kind: "file", mime: "video/mp4", hasAudio: false, duration: 12, size: 800000, frames: [0] },
+      { key: a, url: a, kind: "file", mime: "audio/mp4", hasAudio: true, duration: 12, size: 100000, frames: [0] });
+    assert.equal(row(v).size, match ? 900000 : 800000, query);
+    assert.equal((await download(v)).audio_url === a, match, query);
+  }
+});
+
+test("changed HLS headers count once per used section, old desktop builds cannot discard the first header", async () => {
+  const text = '#EXTM3U\n#EXT-X-MAP:URI="unused"\n#EXT-X-MAP:URI="a.mp4",BYTERANGE="1024@0"\n' +
+    '#EXTINF:2,\n#EXT-X-BYTERANGE:200000@1024\na.mp4\n#EXT-X-MAP:BYTERANGE="1024@0",URI="./a.mp4"\n' +
+    '#EXTINF:3,\n#EXT-X-BYTERANGE:300000\na.mp4\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="b.mp4",BYTERANGE="2048@0"\n' +
+    '#EXTINF:4,\n#EXT-X-BYTERANGE:600000@2048\nb.mp4\n#EXT-X-MAP:URI="trailing"\n#EXT-X-ENDLIST';
+  for (const build of [2026122902, 2026122903]) {
+    const { playlist, row, download, bg } = session({ [video]: text }, { extension_build: build });
+    await playlist(video);
+    assert.equal(row(video).size, 1103072);
+    if (build < 2026122903) {
+      assert.equal(row(video).disabled, true);
+      assert.match(row(video).note, /Update Klippo/);
+      assert.equal((await bg.context.downloadMedia(1, video)).ok, false);
+    } else {
+      assert.equal(row(video).disabled, false);
+      assert.equal((await download(video)).media.estimate, 1103072);
+    }
+  }
+  const unknown = session({ [video]: text.replaceAll(',BYTERANGE="1024@0"', "") }, { extension_build: 2026122903 });
+  await unknown.playlist(video);
+  assert.equal(unknown.row(video).size, null);
+});
+
+test("changes during browser authorization cannot send stale tracks or a newly unsupported audio playlist", async () => {
+  for (const mode of ["file", "hls", "sections"]) {
+    const v = root + "video.mp4?lesson=A";
+    const a = root + "audio.m4a?lesson=A";
+    const entry = mode === "file"
+      ? { key: v, url: v, kind: "file", mime: "video/mp4", hasAudio: false, frames: [0], duration: 12 }
+      : { key: video, url: video, kind: "hls", audioUrl: audio };
+    const companion = mode === "file"
+      ? { key: a, url: a, kind: "file", mime: "audio/mp4", hasAudio: true, frames: [0], duration: 12 }
+      : { key: audio, url: audio, kind: "hls", audioOnly: true };
+    let changed = false, sent = 0;
+    const bg = loadBackground({ api: {
+      "cookies.getAll": async () => {
+        changed = true;
+        if (mode === "file") companion.url = root + "audio.m4a?lesson=B";
+        else if (mode === "hls") entry.audioUrl = root + "new.m3u8";
+        else companion.hlsSections = true;
+        return [];
+      },
+      "runtime.sendNativeMessage": async (_host, msg) => {
+        if (msg.action === "download") sent++;
+        return { status: "ok", extension_build: 2026122902 };
+      },
+    } });
+    bg.get("media").set(1, [entry, companion]);
+    assert.equal(bg.context.mediaSize(entry, 1).audioUrl, companion.url, mode);
+    const result = await bg.context.downloadMedia(1, entry.key);
+    assert.equal(changed, true, mode);
+    assert.equal(result.ok, false, mode);
+    assert.equal(sent, 0, mode);
+    assert.match(result.error, mode === "sections" ? /Update Klippo/ : /tracks changed/, mode);
+  }
+});
+
+test("same-folder players pair only their identified audio, even with equal durations and filenames", async () => {
+  for (const stem of ["", "lesson-"]) {
+    const { media, row, download } = session();
+    const track = (id, sound) => {
+      const url = root + stem + (sound ? "audio.m4a" : "video.mp4") + (id ? "?lesson=" + id : "");
+      return { key: url, url, kind: "file", mime: sound ? "audio/mp4" : "video/mp4", hasAudio: sound,
+        duration: 12, size: sound ? 100000 : 800000, frames: [0] };
+    };
+    const v1 = track("one", false), v2 = track("two", false);
+    const a1 = track("one", true), a2 = track("two", true);
+    media.push(v1, v2, track("", true));
+    for (const v of [v1, v2]) assert.doesNotMatch(row(v.url).text, /with audio/, v.url);
+    media.splice(2, 1, a2, a1);
+    assert.equal((await download(v1.url)).audio_url, a1.url);
+    assert.equal((await download(v2.url)).audio_url, a2.url);
+  }
+});
