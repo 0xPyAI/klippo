@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122907;
+const EXTENSION_BUILD = 2026122908;
 const DASH_ENCODING_BUILD = 2026122907;
 const CAPTURE_FORMATS_BUILD = 2026122906;
 const TRACK_SELECTION_BUILD = 2026122905;
@@ -486,6 +486,9 @@ function classify(details) {
   const mime = mediaMime(h["content-type"]);
   if (notMedia(mime) || mediaPart(details.url, mime)) return null;
   const ext = extOf(details.url);
+  // ASX can be served as video/x-ms-asf. Only its entries are videos.
+  if (["asx", "rss", "atom"].includes(ext) || mime === "video/x-ms-asx" ||
+      mime === "video/x-ms-asf" && ext === "xml") return null;
   const base = {
     key: mediaKey(details.url),
     url: mediaKey(details.url),
@@ -985,20 +988,45 @@ function preferredAudio(tracks, languages = hostConfig.audioLanguages || []) {
   return tracks.find(t => t.isDefault);
 }
 
-// Same order as Mpd::choose: language preference, otherwise the main role,
-// then a supported codec and the best bitrate within that group.
+// Match Mpd::choose even when a preferred language has several mixes.
 function chooseDashAudio(audios, languages = hostConfig.audioLanguages || []) {
-  const good = r => r.codecs.startsWith("mp4a") || r.codecs.startsWith("opus");
-  const best = list => list.sort((a, b) => good(b) - good(a) || b.bandwidth - a.bandwidth)[0];
-  for (const wanted of languages) {
-    const [lang, role] = wanted.toLowerCase().split(":");
-    const ranked = audios.filter(r => role === undefined || r.role === role)
-      .map(r => ({ audio: r, score: languageScore(r.lang || "und", lang) }));
-    const score = ranked.reduce((max, r) => Math.max(max, r.score), 0);
-    if (score) return best(ranked.filter(r => r.score === score).map(r => r.audio));
+  const mix = r => r.role === "main" ? 3 : !r.role ? 2 :
+    /^(?:commentary|description|descriptive|enhanced-audio-intelligibility)$/.test(r.role) ? 0 : 1;
+  const good = r => /^(?:mp4a|opus)/.test(r.codecs);
+  function best(wanted) {
+    const [lang, role] = wanted ? wanted.toLowerCase().split(":") : [];
+    let selected, score = 0;
+    for (const audio of audios) {
+      if (role !== undefined && audio.role !== role) continue;
+      const fit = wanted ? languageScore(audio.lang || "und", lang) : 1;
+      if (!fit) continue;
+      if (!selected || (mix(audio) - mix(selected) || fit - score || good(audio) - good(selected) ||
+          audio.bandwidth - selected.bandwidth) > 0) {
+        selected = audio;
+        score = fit;
+      }
+    }
+    return selected;
   }
-  const main = audios.filter(r => r.role === "main");
-  return best(main.length ? main : audios);
+  for (const wanted of languages) {
+    const chosen = wanted && best(wanted);
+    if (chosen) return chosen;
+  }
+  return best();
+}
+
+// Older desktop builds break a language tie on bitrate alone. Pin only
+// ambiguous mixes, in the same fragment syntax as the desktop picker.
+function dashDownloadUrl(item, tabId) {
+  if (item.kind !== "dash" || !item.parent) return item.url;
+  const parent = media.get(tabId)?.find(m => m.key === item.parent);
+  const choices = parent?.dashAudio?.[item.container];
+  if (!choices?.length || /(?:^|&)audio=/.test(item.url.split("#")[1] || "")) return item.url;
+  const selected = chooseDashAudio(choices, audioLanguages(tabId));
+  if (!selected || !choices.some(t => t.role !== selected.role)) return item.url;
+  const lang = selected.lang || "und", role = selected.role || "";
+  if (!/^[a-z0-9_-]{1,48}$/i.test(lang) || !/^[a-z0-9_-]{0,64}$/i.test(role)) return item.url;
+  return item.url + (item.url.includes("#") ? "&" : "#") + "audio=" + lang + ":" + role;
 }
 
 /** Keep the best bitrate for each camera, encoding and container, with its audio. */
@@ -2379,7 +2407,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     resp = await sendToHost({
       action: "download",
       force: true,
-      url: item.url,
+      url: dashDownloadUrl(item, tabId),
       referer: mediaAddress(item.referer) || mediaAddress(frameUrl) || mediaAddress(tab?.url),
       private: privateTab,
       cookies,

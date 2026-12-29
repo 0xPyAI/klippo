@@ -391,7 +391,9 @@ pub(super) fn smooth_path(url: &Url) -> bool {
 
 pub fn page_or_manifest(address: &str) -> bool {
     web_url(address).is_some_and(|u| {
-        matches!(url_type(&u).as_str(), "" | "html" | "htm" | "shtml" | "php" | "aspx" | "jsp" | "asp" | "m3u8" | "mpd" | "m3u" | "ism" | "ismc" | "smil" | "xspf")
+        let ext = url_type(&u);
+        matches!(ext.as_str(), "" | "html" | "htm" | "shtml" | "php" | "aspx" | "jsp" | "asp" |
+            "m3u8" | "mpd" | "m3u" | "ism" | "ismc" | "xml") || super::xml::playlist_type(&ext, "")
     })
 }
 
@@ -638,8 +640,8 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         .trim()
         .to_ascii_lowercase();
     let html = mime.contains("html");
-    let manifest = manifest_type(&mime) || matches!(ext.as_str(), "m3u" | "m3u8" | "mpd" | "ism" | "ismc" | "smil" | "xspf") ||
-        matches!(mime.as_str(), "application/xspf+xml" | "application/smil+xml") ||
+    let xml_playlist = super::xml::playlist_type(&ext, &mime);
+    let manifest = manifest_type(&mime) || matches!(ext.as_str(), "m3u" | "m3u8" | "mpd" | "ism" | "ismc") || xml_playlist ||
         smooth_path(&base);
     if !manifest && !html {
         if mime.starts_with("video/") || mime.starts_with("audio/") || media_extension(&ext) {
@@ -677,9 +679,7 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         m3u(text, &base)
     } else if text.starts_with("#EXTM3U") {
         vec![inspect_hls(text, &base, &prefs.audio_languages, &mut scopes, None)?]
-    } else if matches!(dash::document_element(text), Some("smil" | "playlist")) ||
-        !html && (matches!(ext.as_str(), "smil" | "xspf") || matches!(mime.as_str(), "application/xspf+xml" | "application/smil+xml"))
-    {
+    } else if dash::document_element(text).is_some_and(super::xml::playlist_root) || !html && xml_playlist {
         super::xml::playlist(text, &base)?
     } else if mime == "application/xml" {
         return Ok(vec![]);
@@ -786,6 +786,33 @@ mod tests {
         assert!(items[1].variants.iter().any(|v| v.height == 720 && v.url.ends_with("/hd.mp4")));
         assert_eq!(items[2].variants[0].ext, "webm");
         assert!(items[3].variants[0].url.ends_with("/graph.mp4"));
+    }
+
+    #[test]
+    fn embedded_and_encoded_player_sources_are_scoped_to_video_fields() {
+        let base = Url::parse("https://media.example.org/show").unwrap();
+        let (items, _) = html::parse(r#"
+          <video data-stream-url="stream.m3u8" data-file="saved.mp4" data-source="lazy.webm"></video>
+          <video-js data-config='{"request":{"files":{"progressive":[{"url":"hi.mp4?sig=a%2Bb"}]}}}'></video-js>
+          <video data-options='{"playerConfig":"{\"sources\":[{\"src\":\"signed.mp4?key=x%2By\"}],\"poster\":\"bad.mp4\"}"}'></video>
+          <video data-sources='{"sourcesByQuality":{"720p":{"file":"lesson.mp4"}}}'></video>
+          <object type="video/mp4" data="first.blob"></object>
+          <embed type="video/webm" src="second.php">
+          <a download type="video/mp4" href="dl.raw">Save</a>
+          <link rel="alternate" type="video/mp4" href="alternate">
+          <link rel="preload" as="fetch" type="application/vnd.apple.mpegurl" href="adaptive">
+          <link rel="alternate" type="image/png" href="wrong.mp4">
+          <object type="text/html" data="bad.mp4"></object>
+          <video data-file="bad.mp4" data-drm></video>
+          <video data-source='{"url":"bad.mp4?x=1"}junk'></video>
+          <video data-options='{"drm":true,"sources":["locked.mp4"]}'></video>
+          <div data-config='{"sources":["bad.mp4"]}'></div>"#, &base);
+        let mut names: Vec<_> = items.iter().flat_map(|i| &i.variants)
+            .map(|c| c.url.strip_prefix("https://media.example.org/").unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["adaptive", "alternate", "dl.raw", "first.blob", "hi.mp4?sig=a%2Bb",
+            "lazy.webm", "lesson.mp4", "saved.mp4", "second.php", "signed.mp4?key=x%2By", "stream.m3u8"]);
+        assert_eq!(items[3].variants[0].height, 720);
     }
 
     #[test]
@@ -1021,6 +1048,45 @@ main-camera.m3u8"#;
         assert!(live.live);
         assert!(live.playlist_position.is_none());
         assert_eq!((live.duration, live.estimate), (0, None));
+    }
+
+    #[tokio::test]
+    async fn find_videos_lists_feed_entries_instead_of_the_xml_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let target = request.lines().next().unwrap();
+                let (mime, body) = match target {
+                    "GET /feed HTTP/1.1" => ("application/rss+xml", r#"<rss><channel><item><title>First</title>
+                        <enclosure length="600000" type="video/mp4" url="clip.mp4?sig=a%2Bb"/></item></channel></rss>"#),
+                    "GET /show.atom HTTP/1.1" => ("application/octet-stream", r#"<feed xmlns="http://www.w3.org/2005/Atom">
+                        <entry><link rel="enclosure" type="video/mp4" href="clip.mp4?sig=a%2Bb"/></entry></feed>"#),
+                    "GET /mrss.xml HTTP/1.1" => ("application/xml", r#"<rss xmlns:media="http://search.yahoo.com/mrss/">
+                        <channel><item><media:content medium="video" fileSize="600000" url="clip.mp4?sig=a%2Bb"/></item></channel></rss>"#),
+                    "GET /index.asx HTTP/1.1" => ("video/x-ms-asf", r#"<ASX><ENTRY><REF HREF="clip.mp4?sig=a%2Bb"/></ENTRY></ASX>"#),
+                    "HEAD /clip.mp4?sig=a%2Bb HTTP/1.1" => {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 600000\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n").await.unwrap();
+                        continue;
+                    }
+                    other => panic!("unexpected request {other}"),
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        for path in ["feed", "show.atom", "mrss.xml", "index.asx"] {
+            let items = inspect(&format!("{base}/{path}"), &RequestOptions::default(), &super::super::Preferences::default(), true).await.unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].variants[0].url, format!("{base}/clip.mp4?sig=a%2Bb"));
+            assert_eq!(items[0].metadata(0).estimate, Some(600000));
+        }
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     }
 
     #[tokio::test]

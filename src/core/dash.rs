@@ -213,8 +213,16 @@ impl Representation {
         self.mime.ends_with("/webm")
     }
 
-    fn audio_rank(&self) -> (bool, u64) {
-        (self.codecs.starts_with("mp4a") || self.codecs.starts_with("opus"), self.bandwidth)
+    fn audio_rank(&self) -> (u8, bool, u64) {
+        // A language preference alone does not request the commentary
+        // or descriptive mix. Rank roles before codec and bitrate.
+        let role = match self.role.to_ascii_lowercase().as_str() {
+            "main" => 3,
+            "" => 2,
+            "commentary" | "description" | "descriptive" | "enhanced-audio-intelligibility" => 0,
+            _ => 1,
+        };
+        (role, self.codecs.starts_with("mp4a") || self.codecs.starts_with("opus"), self.bandwidth)
     }
 
     fn audio_lang(&self) -> &str {
@@ -750,10 +758,13 @@ impl Mpd {
                     let score = tracks::score(&Track { lang: r.audio_lang().into(), ..Default::default() }, lang);
                     (score > 0).then_some((score, r))
                 })
-                .max_by_key(|(score, r)| (*score, r.audio_rank()))
+                .max_by_key(|(score, r)| {
+                    let (role, codec, bandwidth) = r.audio_rank();
+                    (role, *score, codec, bandwidth)
+                })
                 .map(|(_, r)| r)
         });
-        let audio = wanted.or_else(|| audios.into_iter().max_by_key(|r| (r.role.eq_ignore_ascii_case("main"), r.audio_rank())));
+        let audio = wanted.or_else(|| audios.into_iter().max_by_key(|r| r.audio_rank()));
         Ok((video, audio))
     }
 
@@ -971,6 +982,30 @@ mod tests {
             let (_, audio) = mpd.choose(None, std::slice::from_ref(&track.url)).unwrap();
             assert_eq!(audio.unwrap().bandwidth, rate);
             assert_eq!(track.download_estimate, Some(800000 + rate));
+        }
+    }
+
+    #[test]
+    fn language_alone_keeps_the_main_dash_mix_before_codec_or_rate() {
+        let base = Url::parse("https://media.example/title.mpd").unwrap();
+        let xml = r#"<MPD mediaPresentationDuration="PT10S"><Period>
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="800000" height="720"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role value="commentary"/>
+            <Representation id="director" codecs="mp4a.40.2" bandwidth="192000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role value="main"/>
+            <Representation id="film" codecs="ac-3" bandwidth="128000"/></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4" lang="en"><Role value="description"/>
+            <Representation id="ad" codecs="mp4a.40.2" bandwidth="256000"/></AdaptationSet>
+        </Period></MPD>"#;
+        for text in [xml.to_string(), xml.replace(r#"<Role value="main"/>"#, ""),
+            xml.replace(r#"lang="en"><Role value="main""#, r#"lang="en-GB"><Role value="main""#)] {
+            let mpd = parse(&text, &base).unwrap();
+            for (wish, id) in [("en", "film"), ("it", "film"), ("en:commentary", "director"), ("en:description", "ad")] {
+                assert_eq!(mpd.choose(None, &[wish.to_string()]).unwrap().1.unwrap().id, id);
+            }
+            let tracks = mpd.tracks_for(None, &["en".into()]);
+            assert_eq!(tracks.selected_audio, Some(1));
+            assert_eq!(tracks.audio[1].download_estimate, Some(1_160_000));
         }
     }
 

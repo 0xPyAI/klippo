@@ -96,6 +96,10 @@ function playlistSignature(text) {
 
 // Explicit video sources used in page metadata. Never treat player pages,
 // inline documents, credentials, or individual transport segments as files.
+function genericMediaPath(ext) {
+  return !ext || /^(?:php|asp|aspx|ashx|cgi|jsp|do|svc|bin|dat|blob|raw|file|asset|media|data|srv)$/.test(ext);
+}
+
 function pageVideoKind(url, type) {
   const mime = mediaMime(type);
   if (notMedia(mime) || /^(?:image|audio)\//.test(mime) || mediaPart(url, mime)) return "";
@@ -103,7 +107,7 @@ function pageVideoKind(url, type) {
   if (stream) return stream;
   const ext = extOf(url);
   if (/^(mp4|m4v|webm|mkv|mov|flv|avi|wmv|3gp|ogv|mpg|mpeg)$/.test(ext)) return "file";
-  if ((!ext || /^(?:php|asp|aspx|ashx|cgi|jsp|do|svc|bin|dat)$/.test(ext)) &&
+  if (genericMediaPath(ext) &&
       /^video\/(mp4|webm|ogg|quicktime|x-matroska)$/.test(mime)) return "file";
   return "";
 }

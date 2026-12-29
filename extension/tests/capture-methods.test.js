@@ -960,14 +960,14 @@ test("pre-play video attributes and local JSON-LD graph links stay scoped to unp
   assert.deepEqual(ui.reports(), []);
 });
 
-async function playerMenu(body, build = 2026122906) {
+async function playerMenu(body, build = 2026122906, languages = []) {
   const smooth = body.startsWith("<SmoothStreamingMedia");
   const dash = body.startsWith("<MPD");
   const type = smooth ? "application/vnd.ms-sstr+xml" : dash ? "application/dash+xml" : hlsMime;
   const url = smooth ? "https://cdn.example.org/lesson.ism/Manifest" : dash ? "https://cdn.example.org/lesson.mpd" : master;
   const app = setup({ api: { "runtime.sendNativeMessage": async (_, msg) => {
     if (msg.action === "download") app.downloads.push(msg);
-    return { status: "ok", extension_build: build };
+    return { status: "ok", extension_build: build, audio_languages: languages };
   } } });
   const ui = await panel({ videos: [new Video({})], handle: app.handle,
     resources: [{ ...loaded(url, type), initiatorType: "xmlhttprequest" }] });
@@ -1222,4 +1222,35 @@ test("the latest DASH response wins a burst and replaces even restored worker ro
   await update(restarted, 480);
   assert.deepEqual(restarted.rows().map(r => r.height), [480]);
   assert.equal((await restarted.bg.context.downloadMedia(tab.id, app.rows()[0].key)).ok, false);
+});
+
+test("an ordinary language preference never picks the higher-bitrate DASH commentary, including older desktops", async () => {
+  const body = '<MPD mediaPresentationDuration="PT8S"><Period>' +
+    '<AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>' +
+    ["commentary", "main", "description"].map((role, index) =>
+      '<AdaptationSet mimeType="audio/mp4" lang="en"><Role value="' + role + '"/>' +
+      '<Representation codecs="mp4a" bandwidth="' + [192000, 128000, 256000][index] + '"/></AdaptationSet>').join("") +
+    '</Period></MPD>';
+  for (const [langs, role, rate] of [[[], "main", 128000], [["en"], "main", 128000],
+    [["en:commentary"], "commentary", 192000], [["en:description"], "description", 256000]]) {
+    const { items, sent } = await playerMenu(body, 2026122502, langs);
+    assert.equal(items[0]?.size, 800000 + rate);
+    assert.equal(sent?.url, "https://cdn.example.org/lesson.mpd#height=720&audio=en:" + role);
+    assert.equal(sent?.media.estimate, items[0].size);
+  }
+  const plain = await playerMenu(body.replace('<Role value="main"/>', ""), 2026122908, ["en"]);
+  assert.equal(plain.items[0]?.size, 928000);
+  assert.match(plain.sent.url, /&audio=en:$/);
+  const regional = await playerMenu(body.replace('lang="en"><Role value="main"', 'lang="en-GB"><Role value="main"'), 2026122908, ["en"]);
+  assert.equal(regional.items[0]?.size, 928000);
+  assert.match(regional.sent.url, /&audio=en-GB:main$/i);
+});
+
+test("an invalid ASX player document is never itself a video row", async () => {
+  const app = setup();
+  for (const file of ["list.asx", "list.xml"]) {
+    app.headers("https://cdn.example.org/" + file, "video/x-ms-asf");
+  }
+  await settled();
+  assert.deepEqual(app.rows(), []);
 });

@@ -448,16 +448,18 @@ function binaryPlayer() {
     const bridge = attach(ui, () => reply);
     return {
       items: () => plain(bg.context.visibleItems(7)),
-      async read(src, body, range, etag, extra) {
+      async read(src, body, range, etag, extra, consume, wire = body) {
         const headers = { ...(range && { "content-range": range }), ...(etag && { etag }), ...extra };
         const status = range ? 206 : 200;
-        reply = { body, status, headers };
+        reply = { body: wire, status, headers: { "content-length": String(body.length), ...headers } };
         const received = { method: "GET", url: src, requestId: "observe", type: "xmlhttprequest", tabId: 7,
           frameId: 0, documentId: "primary", statusCode: status, documentUrl: page,
           responseHeaders: Object.entries({ "content-type": octet, "content-length": String(body.length), ...headers })
             .map(([name, value]) => ({ name, value })) };
         for (const listener of bg.listeners["webRequest.onHeadersReceived"]) listener(received);
-        assert.deepEqual(Buffer.from(await (await bridge.fetch(src)).arrayBuffer()), body);
+        const response = await bridge.fetch(src);
+        const output = consume ? await consume(response, bridge) : await response.arrayBuffer();
+        assert.deepEqual(Buffer.from(output), body);
         await sleep(20);
       },
     };
@@ -1256,4 +1258,349 @@ test("an aborted pipe keeps native errors, and cloning an envelope never invokes
   const copy = api.clone({ get bytes() { calls++; return 42; } });
   assert.equal(calls, 1);
   assert.equal(copy.bytes, 42);
+});
+
+test("streaming fragmented movies validate split headers without consuming, reordering or replaying the input", async () => {
+  const full = completeFragments({ index: true });
+  const split = bytes => {
+    let offset = 0, n = 0;
+    return new ReadableStream({ pull(controller) {
+      if (offset === bytes.length) return controller.close();
+      const end = Math.min(bytes.length, offset + (offset < 550 || offset > 350000 && offset < 350600 ? ++n % 9 + 1 : 1023));
+      controller.enqueue(Uint8Array.from(bytes.subarray(offset, end)));
+      offset = end;
+    } });
+  };
+  const reader = async r => {
+    const chunks = [], input = r.body.getReader();
+    for (;;) {
+      const part = await input.read();
+      if (part.done) break;
+      chunks.push(Buffer.from(part.value));
+    }
+    return Buffer.concat(chunks);
+  };
+  const modes = {
+    reader,
+    async iterator(r) {
+      const chunks = [];
+      for await (const data of r.body) chunks.push(Buffer.from(data));
+      return Buffer.concat(chunks);
+    },
+    async pipe(r) {
+      const chunks = [];
+      await r.body.pipeTo(new WritableStream({ write(chunk) { chunks.push(Buffer.from(chunk)); } }));
+      return Buffer.concat(chunks);
+    },
+    async tee(r, api) {
+      const [a, b] = r.body.tee();
+      b.cancel().catch(() => {});
+      return new api.Response(a).arrayBuffer();
+    },
+    rewrap: (r, api) => new api.Response(r.body).arrayBuffer(),
+    transform: (r, api) => new api.Response(r.body.pipeThrough(new TransformStream())).arrayBuffer(),
+  };
+  for (const [mode, consume] of Object.entries(modes)) {
+    const player = await binaryPlayer();
+    await player.read(url + ".raw?mode=" + mode, full, null, null, null, consume, split(full));
+    assert.deepEqual(player.items().map(row => row.size), [full.length], mode);
+  }
+  const player = await binaryPlayer();
+  for (const [i, data] of [completeFragments({ second: 4 }), completeFragments({ codec: "encv" }),
+    completeFragments({ video: false }), full.subarray(0, -12), Buffer.concat([full, m.box("pssh")])].entries()) {
+    await player.read(url + i + ".blob", data, null, null, null, reader, split(data));
+  }
+  const chunked = await binaryPlayer();
+  await chunked.read(url + "whole.raw", full, null, null, { "content-length": "" }, reader, split(full));
+  assert.equal(chunked.items()[0]?.url, url + "whole.raw");
+  await player.read(url + "partial.raw", full.subarray(0, -4), null, null, { "content-length": "" }, reader);
+  await player.read(url + "false.file", full, null, null, { "content-length": String(full.length - 1) }, reader);
+  await player.read(url + "range.media", full, "bytes 0-" + (full.length - 1) + "/" + (full.length + 100), null, null, reader);
+  assert.deepEqual(player.items(), []);
+});
+
+test("generic player suffixes still require verified video, and stream fragments stay hidden", async () => {
+  const accepted = ["bin", "raw", "blob", "file", "srv", "asset", "media", "data"];
+  const app = await binaryPlayer();
+  for (const ext of [...accepted, "ts", "m4s", "key", "jpg"]) {
+    const src = url + "." + ext;
+    await app.read(src, file);
+    await app.read(src + "?invalid", Buffer.alloc(file.length));
+  }
+  assert.deepEqual(app.items().map(row => row.url).sort(), accepted.map(ext => url + "." + ext).sort());
+});
+
+test("encoded player settings expose the exact signed video address through Check, never the envelope", async () => {
+  const endpoint = "https://cdn.example.org/player/config";
+  const group = { sources: [{ src: master, type: "application/vnd.apple.mpegurl" }], account: "never-share" };
+  for (const [mime, body, method = "GET"] of [
+    ["application/json", JSON.stringify({ playerConfig: JSON.stringify(group) })],
+    ["application/json", JSON.stringify({ player: { sources: JSON.stringify(group.sources) } })],
+    ["application/json", JSON.stringify(JSON.stringify({ videoPlayer: group }))],
+    ["text/plain", ")]}',\n" + JSON.stringify({ data: { lessonPlayback: group } })],
+    [octet, "for (;;);" + JSON.stringify({ request: { files: { progressive: group.sources } } })],
+    ["text/plain", JSON.stringify({ playbackSources: group.sources }), "POST"],
+    [octet, JSON.stringify({ player: { sourcesByQuality: { "720p": group.sources } } })],
+    ["application/json", JSON.stringify({ playlistItems: [{ video_versions: [{ url: master }] }] })],
+    ["application/json", JSON.stringify({ resource_type: "video", secure_url: master })],
+    ["application/json", JSON.stringify({ type: "video", html: '<video controls><source src="' + master.replace("&", "&amp;") + '"></video>' })],
+    ["application/json", JSON.stringify({ player: { src: "data:application/json;base64," + Buffer.from(JSON.stringify(group)).toString("base64") } })],
+  ]) {
+    const ui = await panel({ globals });
+    const api = attach(ui, () => ({ type: mime, body }));
+    assert.equal(await (await api.fetch(endpoint, { method })).text(), body);
+    await sleep(15);
+    const values = hints(ui);
+    assert.deepEqual(values.map(i => i.url), [master], body);
+    const requests = [];
+    const bg = loadBackground({
+      api: { "tabs.get": async () => tab, "tabs.sendMessage": async () => ({ page, hints: values }) },
+      fetch: async src => { requests.push(src); return new Response("expired", { status: 403 }); },
+    });
+    const ask = msg => bg.context.handleMessage({ ...msg, tabId: tab.id }, {});
+    const [hint] = (await ask({ type: "page-suggestions" })).items;
+    assert.equal(hint.url, master);
+    assert.deepEqual(requests, []);
+    assert.equal((await ask({ type: "check-page-video", key: hint.key, page })).ok, false);
+    assert.deepEqual(requests, [master]);
+    assert.doesNotMatch(JSON.stringify([values, ui.messages]), /never-share|%7B|%5B/i);
+  }
+});
+
+test("malformed and protected settings, unrelated APIs and unrecognized wrappers stay private", async () => {
+  const ui = await panel({ globals });
+  let body;
+  const api = attach(ui, () => ({ type: "text/plain", body }));
+  for (const [path, payload] of [
+    ["/player/config", { playerConfig: '{"src":"' + master + '","private":"never-share"' }],
+    ["/player/config", { player: { sources: JSON.stringify({ drm: true, src: master }) } }],
+    ["/player/config", { player: { file: "%7B%22src%22:%22" + master } }],
+    ["/player/config", { playerConfig: { key_systems: ["widevine"], sources: [master] } }],
+    ["/player/config", { account: { playerConfig: { file: master } }, request: { url: master } }],
+    ["/player/config", { resource_type: "image", secure_url: master }],
+    ["/oembed", { type: "video", html: '<iframe src="' + master + '"></iframe>' }],
+    ["/oembed", { type: "video", html: '<video data-drm="yes" src="' + master + '"></video>' }],
+    ["/oembed", { type: "video", html: '<script>alert(1)</script><video src="' + master + '"></video>' }],
+    ["/profile/video", { player: { file: master } }],
+    ["/player/config", { data: "not a url.mp4", sourceConfig: "ignored.mp4" }],
+    ["/player/config", { player: { src: "javascript:alert(1)" } }],
+    ["/player/config", { player: { file: master }, padding: "x".repeat(262145) }],
+  ]) {
+    body = JSON.stringify(payload);
+    assert.equal(await (await api.fetch("https://cdn.example.org" + path)).text(), body);
+    await sleep(10);
+    assert.deepEqual(hints(ui), [], path);
+  }
+  assert.deepEqual(ui.downloads(), []);
+});
+
+test("lazy players, typed objects and media links are scoped and ignore unrelated HTML and encrypted elements", async () => {
+  const make = (name, attrs) => Object.assign(new Element(name), attrs);
+  const players = [make("video", { "data-stream-url": master, "data-file": "/video.mp4", "data-source": "/extra.webm" }),
+    make("video-js", { "data-sources": '[{"src":"/setup.mp4"}]' }),
+    make("video", { "data-config": '{"sources":[{"src":"/setting.mp4"}]}' }),
+    make("media-player", { "data-options": '{"sources":[{"src":"/options.mp4"}]}' }),
+    make("video", { "data-file": "/protected.mp4", closest: () => ({}) })];
+  const links = [make("embed", { type: "video/mp4", src: "/clip.php" }), make("object", { type: "video/webm", data: "/web" }),
+    make("a", { type: "video/mp4", href: "/save.asset" }), make("link", { type: "video/mp4", href: "/alt.mp4" }),
+    make("link", { type: "application/vnd.apple.mpegurl", href: "/stream" }),
+    make("object", { type: "text/html", data: "/not.mp4" }), make("embed", { type: "image/png", src: "/cover.mp4" })];
+  const ui = await panel({ globals });
+  attach(ui, () => { throw Error("no fetch"); });
+  const check = (items, targets) => {
+    ui.document.querySelectorAll = selector => selector.startsWith("object[") ? items === links ? items : [] :
+      selector.startsWith("video,") || selector.startsWith('script[type="application/json"') ? items === players ? items : [] : [];
+    assert.deepEqual(hints(ui).map(h => h.url).sort(), targets.map(t => new URL(t, page).href).sort());
+  };
+  check(players, [master, "/video.mp4", "/extra.webm", "/setup.mp4", "/setting.mp4", "/options.mp4"]);
+  check(links, ["/clip.php", "/web", "/save.asset", "/alt.mp4", "/stream"]);
+  assert.deepEqual(ui.downloads(), []);
+});
+
+test("iframe messages must be genuine, same-origin, direct relatives and scoped to player sources", async () => {
+  const ui = await panel({ globals });
+  const win = ui.window, origin = new URL(page).origin;
+  const frame = { parent: win, document: { baseURI: origin + "/embed/" } };
+  win.parent = { document: { baseURI: origin + "/parent/" } };
+  attach(ui, () => { throw Error("No requests"); });
+  const message = (data, fields) => win.fire("message", win, { isTrusted: true, origin, source: frame, data, ...fields });
+  const data = { type: "next", payload: { data: { getLesson: { videoPlayer: { sources: [{ file: "lesson.m3u8" }] } } } },
+    auth: "never-share" };
+  for (const fields of [{ isTrusted: false }, { source: win }, { source: null }, { source: { parent: {} } },
+    { origin: "https://elsewhere.example" }, { origin: "null" }]) message(data, fields);
+  message({ type: "chat", player: { file: other } });
+  message({ type: "player", poster: other, tracking: { src: other } });
+  message({ player: { drm: true, file: other } });
+  message({ src: other });
+  message(" ".repeat(262145) + JSON.stringify(data));
+  assert.deepEqual(hints(ui), []);
+  message(data);
+  message({ event: "video:source", payload: { file: "event.mp4" } });
+  message(JSON.stringify({ type: "playback", payload: { src: "parent.mp4" } }), { source: win.parent });
+  assert.deepEqual(hints(ui).map(h => h.url), [origin + "/embed/lesson.m3u8", origin + "/embed/event.mp4", origin + "/parent/parent.mp4"]);
+  assert.doesNotMatch(JSON.stringify(ui.messages), /never-share/);
+  assert.deepEqual(ui.downloads(), []);
+  win.fire("pagehide");
+  assert.deepEqual(hints(ui), []);
+});
+
+test("Socket.IO accepts inbound player events and named namespaces without chat or binary packets", async () => {
+  const ui = await panel({ globals });
+  attach(ui, () => { throw Error("No requests"); });
+  const socket = new ui.window.WebSocket("wss://cdn.example.org/socket.io/?EIO=4&token=never-share");
+  const packet = JSON.stringify(["playback", { player: { sources: [master] } }]);
+  const emit = data => socket.fire("message", socket, { data });
+  for (const invalid of ["43" + packet, "451-" + packet, "42/chat,1" + packet, "42" + packet.replace("playback", "message"),
+    "42" + packet.replace("playback", "auth"), packet, Buffer.from(packet), JSON.stringify({ player: { sources: [other] } }),
+    '42["playback",{"drm":true,"file":"blocked.mp4"}]', '42["video",{},"also.mp4"]']) emit(invalid);
+  assert.deepEqual(hints(ui), []);
+  emit("42" + packet);
+  emit('42/player,72["video:source",{"sources":[{"url":"/second.mp4"}]}]');
+  emit('42["manifest","/master.mpd"]');
+  socket.close();
+  emit('42["video",{"url":"/late.mp4"}]');
+  assert.deepEqual(hints(ui).map(h => h.url), [master, "https://cdn.example.org/second.mp4", "https://cdn.example.org/master.mpd"]);
+  assert.deepEqual(ui.downloads(), []);
+  assert.doesNotMatch(JSON.stringify(ui.messages), /never-share/);
+});
+
+test("Cache and CacheStorage expose named same-origin hits as manual suggestions without additional lookups", async () => {
+  const ui = await panel({ globals });
+  const origin = new URL(page).origin, calls = [];
+  let last;
+  function request(target, multiple) {
+    calls.push(target);
+    if (!target) return Promise.resolve([]);
+    if (target.includes("miss")) return Promise.resolve(undefined);
+    const manifest = target.endsWith(".m3u8");
+    const protectedBody = target.includes("protected") ? '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="key"\n' : "";
+    const body = manifest ? "#EXTM3U\n" + protectedBody + "#EXT-X-TARGETDURATION:6\n#EXTINF:6,\npart.ts\n#EXT-X-ENDLIST" :
+      JSON.stringify({ player: { sources: [target + ".mp4"] }, token: "never-share" });
+    const response = new Response(body, { headers: { "content-type": manifest ? "application/vnd.apple.mpegurl" : "application/json" } });
+    if (!target.includes("synthetic")) Object.defineProperty(response, "url", { value: new URL(target, page).href });
+    last = Promise.resolve(multiple ? [response] : response);
+    return last;
+  }
+  ui.window.Cache = class { match(k) { return request(k); } matchAll(k) { return request(k, true); } };
+  ui.window.CacheStorage = class { match(k) { return request(k); } };
+  const cache = new ui.window.Cache(), storage = new ui.window.CacheStorage();
+  attach(ui, () => { throw Error("No requests"); });
+  for (const [api, target] of [[cache, "/player/a"], [storage, "/player/b"], [cache, "/local.m3u8"],
+    [cache, "/player/synthetic"], [cache, "/protected.m3u8"], [cache, "/profile/video"], [cache, "/account/unrelated"],
+    [cache, "https://external.example/player/a"]]) {
+    const promise = api.match(target);
+    assert.equal(promise, last);
+    const result = await promise;
+    assert.equal(result.bodyUsed, false);
+    assert.ok((await result.text()).length > 10);
+    await settle();
+  }
+  assert.deepEqual(await cache.matchAll(), []);
+  assert.equal(await cache.match("/player/miss"), undefined);
+  const [entry] = await cache.matchAll("/player/c");
+  assert.ok((await entry.text()).includes("never-share"));
+  await sleep(30);
+  assert.equal(calls.length, 11);
+  assert.deepEqual(hints(ui).map(h => h.url).sort(),
+    ["/player/a.mp4", "/player/b.mp4", "/local.m3u8", "/player/synthetic.mp4", "/player/c.mp4"].map(p => origin + p).sort());
+  assert.deepEqual(ui.downloads(), []);
+  assert.doesNotMatch(JSON.stringify(ui.messages), /never-share|local\.m3u8/);
+});
+
+test("RSS, Media RSS, Atom and ASX only offer video entries without treating feed documents as downloads", async () => {
+  const ui = await panel({ globals });
+  const root = "https://cdn.example.org/shows/";
+  let reply;
+  const api = attach(ui, () => reply);
+  const rss = '<rss xmlns:m="http://search.yahoo.com/mrss/"><channel><item><enclosure type="video/mp4" url="first.mp4?x=1&amp;z=2"/>' +
+    '<m:group xml:base="../film/"><m:content medium="video" url="second.mp4"/><m:content medium="audio" url="ignored.mp4"/></m:group>' +
+    '<m:thumbnail url="cover.mp4"/><m:content xmlns:m="https://wrong.example/" url="ignored.mp4"/>' +
+    '<enclosure type="audio/mp4" url="ignored.mp4"/>' +
+    '<description><![CDATA[<enclosure url="ignored.mp4"/>]]></description></item></channel></rss>';
+  const atom = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><link rel="alternate" href="other.mp4"/>' +
+    '<link rel="enclosure" type="video/webm" href="movie.blob"/></entry></feed>';
+  const asx = '<ASX version="3.0"><BASE HREF="catalog/"/><ENTRY><REF HREF="lesson.wmv"/></ENTRY><ENTRYREF HREF="ignored.mp4"/></ASX>';
+  for (const [type, body] of [["application/rss+xml", rss], ["application/atom+xml", atom], ["video/x-ms-asf", asx],
+    ["text/xml", '<!DOCTYPE rss [<!ENTITY name "bad">]>' + rss.replace("first", "bad")],
+    ["application/xml", rss.replace("<channel>", "<channel><DRM/>").replace("first", "unsafe")],
+    ["application/xml", atom.replace("www.w3.org", "fake.example").replace("movie", "fake")]]) {
+    reply = { type, body };
+    assert.equal(await (await api.fetch(root + "index.xml")).text(), body);
+    await sleep(15);
+  }
+  const doc = api.xhr;
+  doc.open("GET", root + "video.atom");
+  doc.responseType = "document";
+  doc.finish({ documentElement: { localName: "feed", outerHTML: atom.replace("movie.blob", "video.webm") } }, "application/atom+xml");
+  assert.deepEqual(hints(ui).map(h => h.url).sort(), [root + "first.mp4?x=1&z=2", "https://cdn.example.org/film/second.mp4",
+    root + "movie.blob", root + "catalog/lesson.wmv", root + "video.webm"].sort());
+  assert.deepEqual(ui.downloads(), []);
+  assert.equal(ui.reports().length, 0);
+});
+
+test("inline DASH preserves the selected mix from Show media through Check and download for opaque endpoints", async () => {
+  const video = "https://cdn.example.org/play/123?sig=a%2Bb&seq=4";
+  const audio = (path, role, rate, lang = "en") => '<AdaptationSet mimeType="audio/mp4" lang="' + lang + '">' +
+    '<Role value="' + role + '"/><Representation codecs="mp4a.40.2" bandwidth="' + rate + '"><BaseURL>' +
+    path + '.php?seq=4&amp;lang=' + lang + '</BaseURL></Representation></AdaptationSet>';
+  const xml = '<MPD><BaseURL>https://cdn.example.org/tracks/</BaseURL><Period><AdaptationSet mimeType="video/mp4">' +
+    '<Representation><BaseURL><![CDATA[' + video + ']]></BaseURL></Representation></AdaptationSet>' +
+    audio("director", "commentary", 192000) + audio("main", "main", 128000) + audio("ad", "description", 256000) +
+    audio("dub", "dub", 320000, "fr") + "</Period></MPD>";
+  const ui = await panel({ globals });
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { dash: xml } }) }));
+  await (await api.fetch("https://cdn.example.org/player/config")).text();
+  await sleep(25);
+  const suggestions = hints(ui);
+  assert.equal(suggestions[0].url, video);
+  assert.equal(suggestions[0].audio, "https://cdn.example.org/tracks/main.php?seq=4&lang=en");
+  const body = track => Buffer.concat([m.ftyp(), m.box("moov", track), m.box("mdat", Buffer.alloc(400000))]);
+  const picture = body(m.videoTrack()), sound = body(m.audioTrack());
+  for (const [wish, choice] of [["en", "main"], ["en:commentary", "director"], ["en:description", "ad"], ["fr", "dub"]]) {
+    const requests = [], sent = [];
+    const bg = loadBackground({ api: {
+      "tabs.get": async () => tab,
+      "tabs.sendMessage": async () => ({ page, hints: suggestions }),
+      "runtime.sendNativeMessage": async (_, req) => {
+        if (req.action === "download") sent.push(req);
+        return { status: "ok", extension_build: 2026122502, audio_languages: ["en"],
+          site_presets: { [new URL(page).hostname]: { languages: wish } } };
+      },
+    }, fetch: async (src, opts) => {
+      requests.push(src);
+      assert.equal(opts.credentials, "omit");
+      assert.equal(opts.redirect, "error");
+      const data = src === video ? picture : sound;
+      return new Response(data, { headers: { "content-type": octet, "content-length": String(data.length) } });
+    } });
+    const ask = data => bg.context.handleMessage({ ...data, tabId: tab.id }, {});
+    const [hint] = (await ask({ type: "page-suggestions" })).items;
+    const selected = "https://cdn.example.org/tracks/" + choice + ".php?seq=4&lang=" + wish.split(":")[0];
+    assert.equal(hint?.audio, selected);
+    assert.deepEqual(requests, []);
+    assert.equal((await ask({ type: "check-page-video", key: hint.key, page })).ok, true);
+    assert.deepEqual(requests, [video, selected]);
+    const [row] = bg.context.visibleItems(tab.id);
+    assert.equal(row.size, picture.length + sound.length);
+    await bg.context.downloadMedia(tab.id, row.key);
+    assert.equal(sent[0]?.url, video);
+    assert.equal(sent[0]?.audio_url, selected);
+    assert.equal(sent[0]?.media.estimate, row.size);
+  }
+});
+
+test("inline DASH honors extensionless Location links and rejects untyped, protected and fragment addresses", async () => {
+  const ui = await panel({ globals });
+  let xml;
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { dash: xml } }) }));
+  const wrap = path => '<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation height="720"><BaseURL>' +
+    path + '</BaseURL></Representation></AdaptationSet></Period></MPD>';
+  for (xml of [wrap("/part.m4s"), wrap("/video").replace('mimeType="video/mp4"', 'contentType="video"'),
+    wrap("/secret.php").replace("<Period>", "<Period><ContentProtection/>"), wrap("/cover.jpg"),
+    wrap("https://name:pass@cdn.example.org/play"), wrap("<![CDATA[<x>]]>"),
+    wrap("/video.bin").replace("<Period>", "<Location><![CDATA[/playback?type=mpd&n=2]]></Location><Period>")]) {
+    await (await api.fetch("https://cdn.example.org/player/list")).text();
+    await sleep(12);
+  }
+  assert.deepEqual(hints(ui).map(h => [h.url, h.kind]), [["https://cdn.example.org/playback?type=mpd&n=2", "dash"]]);
 });

@@ -22,11 +22,12 @@ fn source(v: &mut Video, base: &Url, attrs: &Attrs, audio: bool) {
     if protected_element(attrs) { return; }
     let mime = get(attrs, "type").to_ascii_lowercase();
     let fields = ["src", "data-src", "data-lazy-src", "data-original", "data-video-src", "data-video-url",
+        "data-stream-url", "data-file", "data-source",
         "data-hls", "data-hls-url", "data-dash", "data-dash-url", "data-mp4"];
     for field in fields {
         if v.variants.len() >= 128 { return; }
         let value = get(attrs, field);
-        if value.is_empty() || value.starts_with(['#', '{', '[', '<']) || value.contains(['\n', '\r']) { continue; }
+        if value.is_empty() || value.starts_with(['#', '{', '[', '<', '"']) || value.contains(['\n', '\r']) { continue; }
         let Some(url) = related(base, value).filter(|u| u != base) else { continue };
         let declared_stream = matches!(field, "data-hls" | "data-hls-url" | "data-dash" | "data-dash-url");
         if !audio && field != "src" {
@@ -52,13 +53,11 @@ fn source(v: &mut Video, base: &Url, attrs: &Attrs, audio: bool) {
         choice.bytes = get(attrs, "data-size").parse().ok();
     }
     if !audio {
-        for field in ["data-setup", "data-player-config", "data-plyr-config", "data-sources"] {
+        for field in ["data-setup", "data-player-config", "data-plyr-config", "data-sources", "data-config", "data-options", "data-source"] {
             let text = get(attrs, field);
             if text.is_empty() || text.len() > 256 * 1024 { continue; }
             let Ok(data) = serde_json::from_str::<Value>(text) else { continue };
-            if protected(&data) { continue; }
-            let entries = if field == "data-sources" { &data } else { &data["sources"] };
-            configured(v, base, entries, 0, 0);
+            configured(v, base, &data, 0, 0);
         }
     }
 }
@@ -66,15 +65,24 @@ fn source(v: &mut Video, base: &Url, attrs: &Attrs, audio: bool) {
 // Only inspect sources explicitly attached to a player. Keys such as
 // "poster" and "tracking" cannot turn a general object into a media list.
 fn configured(v: &mut Video, base: &Url, data: &Value, height: u32, depth: u8) {
-    if depth > 4 || v.variants.len() >= 128 || protected(data) { return; }
+    if depth > 8 || v.variants.len() >= 128 || protected(data) { return; }
+    if let Some(text) = data.as_str().map(str::trim_start).filter(|s| s.starts_with(['{', '[', '"'])) {
+        if text.len() <= 256 * 1024 {
+            if let Ok(decoded) = serde_json::from_str::<Value>(text) {
+                configured(v, base, &decoded, height, depth + 1);
+            }
+        }
+        return;
+    }
     if let Some(list) = data.as_array() {
         for item in list.iter().take(32) { configured(v, base, item, height, depth + 1); }
         return;
     }
-    let url = data.as_str().or_else(|| ["src", "file", "url"].iter().find_map(|k| data[*k].as_str()));
+    let url = data.as_str().or_else(|| ["src", "file", "url", "contentUrl", "videoUrl", "video_url", "playbackUrl", "playback_url"]
+        .iter().find_map(|k| data[*k].as_str()));
     if let Some(value) = url {
         if value.starts_with('#') || value.contains(['\n', '\r']) { return; }
-        let kind = data["type"].as_str().or_else(|| data["mimeType"].as_str()).unwrap_or_default();
+        let kind = ["type", "mimeType", "mime"].iter().find_map(|key| data[*key].as_str()).unwrap_or_default();
         let mime = match kind {
             "mp4" => "video/mp4",
             "webm" => "video/webm",
@@ -87,12 +95,29 @@ fn configured(v: &mut Video, base: &Url, data: &Value, height: u32, depth: u8) {
         if let Some(choice) = v.variants.get_mut(before) {
             choice.height = data["height"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(height);
         }
-    } else if let Some(entries) = data.as_object() {
+    }
+    if let Some(entries) = data.as_object() {
         for (name, child) in entries.iter().take(48) {
             let key = name.to_ascii_lowercase();
-            let height = key.trim_end_matches('p').parse::<u32>().ok().filter(|h| (16..=8640).contains(h));
-            if height.is_some() || matches!(key.as_str(), "auto" | "sd" | "hd" | "fhd" | "uhd" | "low" | "medium" | "high" | "original") {
-                configured(v, base, child, height.unwrap_or(0), depth + 1);
+            let quality = key.trim_end_matches('p').parse::<u32>().ok().filter(|h| (16..=8640).contains(h));
+            if quality.is_some() || matches!(key.as_str(),
+                "auto" | "sd" | "hd" | "fhd" | "uhd" | "low" | "medium" | "high" | "original" |
+                "player" | "playerconfig" | "videoplayer" | "lessonplayback" | "playback" | "video" | "request" |
+                "files" | "sources" | "source" | "sourcesbyquality" | "playbacksources" | "videosources" |
+                "playlistitems" | "video_versions" | "formats" | "renditions" | "variants" | "progressive")
+            {
+                configured(v, base, child, quality.unwrap_or(height), depth + 1);
+            } else if matches!(key.as_str(), "hls" | "dash" | "mp4") {
+                if let Some(value) = child.as_str() {
+                    let mime = match key.as_str() {
+                        "hls" => "application/vnd.apple.mpegurl",
+                        "dash" => "application/dash+xml",
+                        _ => "video/mp4",
+                    };
+                    declared(v, base, value, mime, false);
+                } else {
+                    configured(v, base, child, height, depth + 1);
+                }
             }
         }
     }
@@ -134,14 +159,16 @@ fn typed(data: &Value, kind: &str) -> bool {
 }
 
 fn protected(data: &Value) -> bool {
-    ["drm", "encrypted", "has_drm", "licenseUrl", "keySystems"].iter()
+    ["drm", "encrypted", "has_drm", "licenseUrl", "license_url", "keySystems", "key_systems", "contentProtection"].iter()
         .any(|key| data.get(*key).is_some_and(|v| !v.is_null() && v != false && v != ""))
 }
 
 // Only declarations pointing at actual media are considered. A .php URL
 // needs an explicit video type and still goes through the normal URL checks.
 pub(super) fn declared(v: &mut Video, base: &Url, address: &str, mime: &str, direct: bool) {
-    if v.variants.len() >= 128 {
+    let address = address.trim();
+    if v.variants.len() >= 128 || address.starts_with(['{', '[', '"', '\'', '<', '#']) || address.contains(['\r', '\n', '"'])
+        || address.get(..3).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "%7b" | "%5b" | "%22")) {
         return;
     }
     let Some(url) = related(base, address).filter(|u| u != base) else { return };
@@ -149,7 +176,8 @@ pub(super) fn declared(v: &mut Video, base: &Url, address: &str, mime: &str, dir
     let mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let stream = super::discover::manifest_type(&mime) || super::discover::smooth_path(&url) || ext == "ismc";
     let video = matches!(mime.as_str(), "video/mp4" | "video/webm" | "video/ogg" | "video/quicktime" | "video/x-matroska");
-    let opaque = matches!(ext.as_str(), "" | "php" | "asp" | "aspx" | "ashx" | "cgi" | "jsp" | "do" | "svc" | "bin" | "dat");
+    let opaque = matches!(ext.as_str(), "" | "php" | "asp" | "aspx" | "ashx" | "cgi" | "jsp" | "do" | "svc" | "bin" | "dat"
+        | "raw" | "blob" | "file" | "asset" | "media" | "data" | "srv");
     // Preserve direct extensionless VideoObject sources even when
     // the page omits the optional encodingFormat.
     let explicit = direct && mime.is_empty() && ext.is_empty();
@@ -280,13 +308,19 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
                 scopes.clear();
             }
         }
-        let preload = tag == "link" && get(&attrs, "as").eq_ignore_ascii_case("video")
-            && get(&attrs, "rel").split_whitespace().any(|s| s.eq_ignore_ascii_case("preload"));
+        let rel = |name: &str| get(&attrs, "rel").split_whitespace().any(|s| s.eq_ignore_ascii_case(name));
+        let preload = tag == "link" && get(&attrs, "as").eq_ignore_ascii_case("video") && rel("preload");
+        let mime = get(&attrs, "type").to_ascii_lowercase();
+        let embedded = (mime.starts_with("video/") || super::discover::manifest_type(&mime)) &&
+            (matches!(tag.as_str(), "object" | "embed") ||
+                tag == "a" && attrs.iter().any(|(k, _)| k == "download") ||
+                tag == "link" && (rel("alternate") || rel("preload") && get(&attrs, "as").eq_ignore_ascii_case("fetch")));
         let content = video_scope && get(&attrs, "itemprop").split_whitespace().any(|s| s.eq_ignore_ascii_case("contentUrl"));
-        if (preload || content) && hints.len() < MAX_ENTRIES {
+        if (preload || content || embedded) && !protected_element(&attrs) && hints.len() < MAX_ENTRIES {
             let link = match tag.as_str() {
                 "link" | "a" => get(&attrs, "href"),
-                "video" | "source" => get(&attrs, "src"),
+                "video" | "source" | "embed" => get(&attrs, "src"),
+                "object" => get(&attrs, "data"),
                 "meta" => get(&attrs, "content"),
                 _ => "",
             };
@@ -370,7 +404,7 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
                     source(&mut videos[i], &origin, &attrs, audio);
                 }
             }
-            "a" if videos.len() < MAX_ENTRIES => {
+            "a" if videos.len() < MAX_ENTRIES && !protected_element(&attrs) => {
                 if let Some(url) = related(&origin, get(&attrs, "href")).filter(|u| media_extension(&url_type(u))) {
                     let mut v = Video::for_page(base);
                     v.info.title = title(&url);

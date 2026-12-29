@@ -402,7 +402,7 @@ end it early with a warning.
 
 ### Record one player
 
-In extension build `2026122907`, play a video you have permission to save.
+In extension build `2026122908`, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
@@ -538,7 +538,7 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122907`. The **1.9.4 installer and release ZIPs** include
+uses build `2026122908`. The **1.9.4 installer and release ZIPs** include
 an older extension. Reload the updated extension and refresh existing
 video tabs. The new browser controls work with the 1.9.4 desktop app.
 **HLS variable imports, changing initialization files and advanced DASH
@@ -550,6 +550,10 @@ DASH camera selection, mirror fallback and numbered segment limits.
 Build `2026122906` adds Smooth Streaming, HLS backup servers and mixed
 MP4/WebM tracks. Build `2026122907` adds more video detection methods
 and distinguishes DASH encodings at the same resolution.
+Build `2026122908` adds video feeds, more embedded players and checks for
+streamed MP4 files. When several DASH soundtracks match the requested
+language, Klippo prefers the main mix over higher-bitrate commentary
+or audio description. An explicit choice such as `en:commentary` still wins.
 The desktop changes are available in source. Reloading the extension
 alone leaves the installed desktop app unchanged. A disabled choice with
 **Update Klippo** needs a newer desktop build.
@@ -582,10 +586,12 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   be saved as MP4, including live broadcasts with explicit chunk times.
   Protected streams, unsupported codecs and inconsistent timelines are
   unavailable. The desktop reads the manifest again to assemble the file.
-- **SMIL and XSPF.** Paste a playlist into **Find videos** to see linked
-  video files and streams. SMIL switches group alternate qualities. XSPF
-  can supply track titles and durations. Only accessible HTTP or HTTPS
-  sources can be saved.
+- **Video feeds and playlists.** Paste an RSS, Media RSS, Atom, ASX,
+  SMIL or XSPF link into **Find videos** in the updated desktop source.
+  Klippo lists video enclosures and groups alternate qualities from
+  the same entry or SMIL switch. XSPF can supply titles and durations.
+  Artwork, podcast audio and links to article pages are skipped.
+  The media must be accessible over HTTP or HTTPS.
 
 - When an HLS master offers multiple camera angles, choose the camera by
   name and quality. Klippo keeps the associated audio group. If the player
@@ -629,14 +635,22 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   **Find videos** and the extension also read nested JSON-LD video
   encodings, references within the same JSON-LD graph, VideoObject
   microdata, lazy player attributes, quality maps and video preloads.
-  The extension checks video fields on clip, reel, asset and playback
-  endpoints. It samples incoming player updates over WebSocket and
-  EventSource, as well as newline-delimited JSON and JSON text sequences.
-  It can suggest HTTP links from SMIL, XSPF and inline HLS or DASH
+  Look for sources declared on video players, typed objects, embeds
+  and video download links. The extension reads standalone video tags
+  in oEmbed replies and decodes nested settings before extracting the
+  signed media URL.
+  The extension also recognizes incoming WebSocket and Socket.IO player
+  events, EventSource updates, newline-delimited JSON, JSON text sequences
+  and messages exchanged by a page and a direct same-origin iframe.
+  It can suggest sources from same-origin Cache API lookups made by
+  the player. It never searches the browser cache on its own.
+  It can suggest HTTP links from the video feeds above and inline HLS or DASH
   playlists supplied as text, encoded data or a Blob. An inline DASH
   manifest can point to another manifest or to whole MP4 or WebM files
-  in one static period. A **Video + audio** suggestion checks both
-  same-origin tracks before offering the download. For finished single-file HLS, Klippo can
+  in one static period. Signed links in CDATA and typed files without
+  a standard extension are supported. A **Video + audio** suggestion
+  checks both same-origin tracks before offering the download.
+  For finished single-file HLS, Klippo can
   confirm an MP4 when the initialization and media ranges cover the
   file from byte zero to its reported end. Separate fragments without
   a retrievable playlist or complete file may need [player recording](#record-one-player).
@@ -663,11 +677,14 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   If several players could own a stream, review the choice or play a
   little longer. **Show media** lists the whole tab.
 - The extension checks player responses at unnamed addresses and
-  `.php`, `.bin` or `.dat` endpoints. It recognizes video in MP4, MOV,
+  endpoints such as `.php`, `.bin`, `.dat`, `.blob`, `.raw`, `.file`,
+  `.asset`, `.media`, `.data` and `.srv`. It recognizes video in MP4, MOV,
   WebM, Matroska, AVI, FLV, WMV and MPEG program streams. With a known
   length, it can recognize complete 188-byte TS and 192-byte M2TS files.
-  When a player reads a whole fragmented MP4 into a buffer or Blob,
-  Klippo checks the video track, fragment sequence and media boxes.
+  Klippo checks a complete fragmented MP4 as the player reads a buffer,
+  Blob or stream, including readers, iterators, split streams, pipes
+  and wrapped responses. It checks the video track and fragment order
+  without downloading another copy.
   An isolated initialization file or media fragment is excluded.
   Other MP4 layouts include
   leading padding, large indexes and a final media box that runs to
@@ -1279,7 +1296,8 @@ instead of doing them.
   ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
   retry and resume, popup controls, presets, player matching, local files,
-  multipart and streamed lesson responses, inline HLS pairs, XML documents,
+  multipart and streamed lesson responses, inline HLS pairs, video feeds,
+  iframe messages, Socket.IO, Cache API hits and DASH soundtrack selection,
   camera selection, signed link renewal, legacy containers, split MP4 ranges,
   worker, canvas and tab recording,
   canceled saves and disk writes beyond the memory limit.
@@ -1340,7 +1358,7 @@ src/
     parts.rs              temporary directory for stream parts
     dash.rs               DASH representations and segments
     dash/smooth.rs        Smooth Streaming track and chunk reader
-    video/xml.rs          SMIL and XSPF video links
+    video/xml.rs          SMIL, XSPF, ASX and video feed links
     ts.rs                 joins TS video with separate TS or packed AAC/AC-3/E-AC-3 audio
     youtube.rs            YouTube SABR stream download (UMP parts, resume)
     mkvmux.rs             joins WebM / Matroska streams (VP9, Opus) into one WebM with cues

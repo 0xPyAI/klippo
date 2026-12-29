@@ -68,12 +68,16 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   stay in the page. For up to 32 playlists, the page reader can compare
   consecutive initialization declarations to detect a header change.
 - samples from eligible binary GET responses, including unnamed addresses
-  and endpoints such as `.php`, `.bin` and `.dat`. The page reader inspects
+  and endpoints such as `.php`, `.bin`, `.dat`, `.blob`, `.raw`, `.file`,
+  `.asset`, `.media`, `.data` and `.srv`. The page reader inspects
   up to 64 KiB at the start and at a trailing MP4 index. When a leading
   MP4 index or padding box declares a larger size, the reader can extend
   its initial sample up to 4 MiB. For a fragmented MP4 already read
   by a player, Klippo can inspect up to 4 MiB of box headers and index
-  data in that buffer or Blob, skipping media payloads. It can match
+  data in that buffer, Blob or stream, skipping media payloads. A stream
+  check follows chunks the player reads, including through a pipe or
+  wrapped response. At most four such checks run per frame for up to
+  30 seconds each. They make no extra network requests. It can match
   separate ranges by address, size and an available ETag or modification
   time. Up to eight pending entries per frame can hold an offset or
   64 KiB of a suffix in memory. Entries expire on the next range check
@@ -89,20 +93,37 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   ten seconds and attaches temporary listeners to at most four native
   EventSource or WebSocket connections per frame for up to ten seconds.
   Player, GraphQL, lesson and similar WebSocket routes can supply
-  incoming text messages. The reader skips outgoing and binary messages
+  incoming text messages, including named Socket.IO video events.
+  The reader skips outgoing and binary messages
   and excludes chat, inbox, notification and account routes. It never
   opens another player connection or reads or replays POST bodies. Text and
   Fetch responses have a 256 KiB limit. Native event messages have a
-  combined limit of 262,144 characters per stream. Structured XHR responses are inspected using
-  a bounded set of player fields. Up to 16 source hints per frame can be
+  combined limit of 262,144 characters per stream. Structured XHR replies
+  and nested JSON settings are inspected using a bounded set of player fields.
+  Standalone video tags in oEmbed responses are read as text only.
+- incoming player settings sent by `postMessage` between same-origin
+  parents and direct child frames. Each frame processes up to 24 eligible
+  messages per ten seconds, with a combined text limit of 262,144
+  characters. The reader keeps only recognized media hints.
+- named same-origin Cache API matches already requested by the page.
+  Klippo examines copies of eligible responses up to 256 KiB for player
+  settings and video feeds or 512 KiB for playlists. It never opens,
+  enumerates, reads unrelated entries from or writes to a cache.
+  A cache hit can only supply a suggestion for manual checking.
+
+  Up to 16 source hints per frame can be
   reused for two minutes. Opening **Show media** also checks main-page and
   embedded player metadata, including Open Graph, Twitter stream, JSON-LD,
   VideoObject microdata, lazy player attributes, video preloads and embedded
-  JSON settings. SMIL, XSPF, inline HLS and inline DASH can supply media
+  JSON settings. Video enclosures in RSS, Media RSS, Atom and ASX, as
+  well as SMIL, XSPF, inline HLS and inline DASH can supply media
   links, including complete video and audio file addresses.
   Selected addresses, media types, the byte count of a single-file
-  playlist and a separate HLS or DASH audio link can pass through local page
-  events visible to scripts in that frame.
+  playlist and separate HLS or DASH audio links can pass through local
+  page events visible to scripts in that frame. Inline DASH suggestions
+  can include up to 16 audio choices with their languages, roles,
+  container, codecs and bitrates. The worker applies your saved preference
+  and only checks the chosen pair.
   Raw JSON bodies are not stored. **Check** verifies a suggestion without
   cookies, a referrer or redirects. A **Video + audio** check requests
   both tracks on the same origin. A check may read up to 4 MiB of a media response

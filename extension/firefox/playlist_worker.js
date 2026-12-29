@@ -298,17 +298,28 @@ async function pageSuggestions(tabId) {
         const format = MEDIA_EXTS[ext] ? ext : MIME_EXTS[mediaMime(hint.mime)];
         const label = kind === "hls" ? "HLS" : smoothAddress(url, hint.mime) ? "Smooth Streaming" : kind === "dash" ? "DASH" : format?.toUpperCase() || "Video";
         const dashFile = kind === "file" && hint.dashFile === true;
-        if (dashFile && (!/^(?:mp4|m4v|webm)$/.test(ext) || hasRangeParams(url) || hint.fullBytes ||
-            hint.audio && (typeof hint.audio !== "string" || hint.audio.length > 8192 ||
-              !/^(?:mp4|m4a|webm)$/.test(extOf(hint.audio)) || hasRangeParams(hint.audio)))) continue;
-        const audio = (kind === "hls" || dashFile) && typeof hint.audio === "string" && hint.audio.length <= 8192 && playerAddress(hint.audio);
-        if (hint.audio && (!audio || audio === url || audio === data.page || audio === page || flaticonRequest(audio) ||
+        const webm = dashFile && (ext === "webm" || genericMediaPath(ext) && mediaMime(hint.mime) === "video/webm");
+        if (dashFile && ((!/^(?:mp4|m4v|webm)$/.test(ext) && !genericMediaPath(ext)) || hasRangeParams(url) || hint.fullBytes)) continue;
+        let companion = hint.audio;
+        if (dashFile && companion && Array.isArray(hint.audioChoices) && hint.audioChoices.length <= 16) {
+          const tracks = hint.audioChoices.filter(t => typeof t?.url === "string" && t.url.length > 0 && t.url.length <= 8192 &&
+            typeof t.lang === "string" && t.lang.length <= 48 && typeof t.role === "string" && t.role.length <= 64 &&
+            typeof t.codecs === "string" && t.codecs.length <= 64 && Number.isSafeInteger(t.bandwidth) && t.bandwidth >= 0);
+          if (tracks.length) {
+            await loadAudioPreferences(tabId);
+            companion = chooseDashAudio(tracks, audioLanguages(tabId)).url;
+          }
+        }
+        const audio = (kind === "hls" || dashFile) && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion);
+        if (dashFile && audio && (hasRangeParams(audio) || !genericMediaPath(extOf(audio)) &&
+            !(webm ? extOf(audio) === "webm" : /^(?:m4a|mp4)$/.test(extOf(audio))))) continue;
+        if (companion && (!audio || audio === url || audio === data.page || audio === page || flaticonRequest(audio) ||
             mediaPart(audio, "") || !safeSuggestion(audio, page, data.page) || new URL(audio).origin !== new URL(url).origin)) continue;
-        const identity = (frameId ? "frame:" + frameId + ":" + data.id + ":" : "page:") + url + (dashFile ? "\ndash" : "");
+        const identity = (frameId ? "frame:" + frameId + ":" + data.id + ":" : "page:") + url + (dashFile ? webm ? "\ndash-webm" : "\ndash" : "");
         const whole = kind === "file" && Number.isSafeInteger(hint.fullBytes) && hint.fullBytes > 0;
         const key = audio ? identity + "\n" + audio : whole ? identity + "\n" + hint.fullBytes : identity;
         found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true, ...(audio && { audio }),
-          ...(dashFile && { dashFile }), ...(whole && { fullBytes: hint.fullBytes }),
+          ...(dashFile && { dashFile, webm }), ...(whole && { fullBytes: hint.fullBytes }),
           text: label + (audio ? " · Video + audio" : "") + (frameId ? " · Embedded player" : " · From page"),
           note: audio ? "Check both tracks before downloading." : "Listed by this page. Check it before downloading." });
         if (found.length === 8) return found;
@@ -433,7 +444,7 @@ async function checkPageVideo(msg, sender) {
       if (hint.dashFile) {
         if (!size || !details?.hasVideo || details.encrypted || details.hasAudio == null) return unavailable;
         const webm = head[0] === 0x1a;
-        if (webm !== (extOf(url) === "webm")) return unavailable;
+        if (webm !== hint.webm) return unavailable;
         entry.duration = details.duration;
         entry.codec = details.videoCodec;
         if (details.height) entry.quality = details.height + "p";
@@ -464,7 +475,7 @@ async function checkPageVideo(msg, sender) {
       }
       if (hint.fullBytes && (hint.fullBytes !== size || details?.hasVideo !== true || details.encrypted)) return unavailable;
       if (!await current()) return expired;
-      if (!existing()) await addMedia(tabId, { ...entry, kind: "file", size, mime: known ? mime : MEDIA_EXTS[extOf(url)] || "video/mp4",
+      if (!existing()) await addMedia(tabId, { ...entry, kind: "file", size, mime: known ? mime : hint.webm ? "video/webm" : MEDIA_EXTS[extOf(url)] || "video/mp4",
         encrypted: !!details?.encrypted, hasVideo: details?.hasVideo, hasAudio: details?.hasAudio }, true);
     }
     return result();
@@ -720,7 +731,7 @@ function noteBinaryResponse(details) {
   const h = headerMap(details.responseHeaders);
   const address = playerAddress(details.url);
   const ext = extOf(address);
-  if (!address || address.length > 8192 || ext && !/^(?:bin|dat|php|asp|aspx|ashx|cgi|jsp|do|svc|m2ts)$/.test(ext) ||
+  if (!address || address.length > 8192 || !genericMediaPath(ext) && ext !== "m2ts" ||
       flaticonRequest(address) ||
       !OCTET_MIMES.has(mediaMime(h["content-type"])) || attachmentDisposition(h["content-disposition"]) ||
       hasRangeParams(address) || statusCode === 206 && !/^bytes 0-/i.test(h["content-range"] || "")) return;

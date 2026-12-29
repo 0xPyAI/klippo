@@ -158,8 +158,10 @@ DRM-protected video remains unsupported.
 
 ### Embedded video detection
 
-Build `2026122907` detects more video sources before playback and
-distinguishes cameras, frame rates and color ranges at the same resolution.
+Build `2026122908` detects more embedded video, video feeds and streamed
+MP4 files. It prefers the main DASH soundtrack when multiple mixes match
+your language. It also distinguishes cameras, frame rates and color ranges
+at the same resolution.
 It includes [player recording](#record-one-player) for worker-backed
 videos and [selected canvases](#record-a-canvas).
 Update the entire extension folder, including `recording.js` and
@@ -172,7 +174,9 @@ numbered segment limits and camera selection. Desktop build
 `2026122906` adds Smooth Streaming, HLS backup paths, explicit embedded
 audio selection and mixed-container DASH. Desktop build `2026122907`
 supports precise DASH encoding selection and video identified by codec
-when the type and height are missing. On an older host the
+when the type and height are missing. Desktop build `2026122908` adds
+video feed support to **Find videos** and applies the same DASH audio
+preferences to links opened directly in Klippo. On an older host the
 extension can disable a choice that would save the wrong track or file.
 In Brave, visit `brave://extensions/`, reload **Klippo Integration**
 and refresh any video tabs you had open.
@@ -188,10 +192,17 @@ and refresh any video tabs you had open.
   tags, VideoObject microdata, explicit video preloads, JSON-LD
   `contentUrl`, nested encodings and references within one JSON-LD graph.
   Klippo checks lazy sources on video players, `data-hls`, `data-dash`,
-  `data-mp4`, player settings and sources grouped by quality such as
-  `720p`. A player can declare a MIME type such as `video/mp4` for an
-  address ending in `.php`.
-  Klippo checks JSON player settings and eligible GET and POST replies.
+  `data-mp4`, `data-stream-url`, `data-file`, `data-source` and quality
+  maps such as `720p`. It checks typed objects, embeds, video download
+  links, alternate links and fetch preloads. A player can declare
+  `video/mp4` for an address ending in `.php`.
+  Klippo reads JSON player settings in `data-config`, `data-options`
+  and `data-sources` and eligible GET and POST replies. It can decode
+  nested JSON strings, common anti-XSSI prefixes and settings served as
+  plain text. Recognized fields include `request.files.progressive`,
+  `playbackSources`, `video_versions` and `sourcesByQuality`. For an
+  oEmbed video response, Klippo can read a standalone video tag and its
+  source links without running or inserting the supplied HTML.
   This includes lesson fields, GraphQL edges, nodes, `videoPlayer`,
   `getLesson`, `getVideo`, `lessonById` and incremental results.
   Fetch can supply multipart GraphQL, server-sent events (SSE), NDJSON
@@ -202,7 +213,8 @@ and refresh any video tabs you had open.
   connections it samples up to 24 incoming text messages, 262,144
   characters or ten seconds, whichever comes first, across at most
   four active player connections per frame. WebSocket detection uses
-  structured video fields from a channel opened by the player. It skips
+  structured video fields from a channel opened by the player, including
+  Socket.IO text events such as `playback` and `video:source`. It skips
   outgoing messages, binary frames and chat or notification routes.
   A long response, an unknown field or a missing part can leave a video
   undetected until playback.
@@ -213,6 +225,17 @@ and refresh any video tabs you had open.
   **Download** beside a confirmed video or quality.
   If the site requires sign-in, play the video to let Klippo detect it.
   Suggestions do not start downloads or appear in one-click presets.
+- **Embedded messages and cached videos.** The extension recognizes
+  player settings sent by `postMessage` between a parent and its direct
+  same-origin frame. It also checks the results of named same-origin
+  Cache API lookups the page makes for player settings and playlists.
+  It never searches or changes cache contents. Open **Show media** and
+  select **Check**. A cache-only address can fail if the server no
+  longer serves the file.
+- **Video feeds.** In an RSS, Media RSS, Atom or ASX reply, Klippo looks
+  for video enclosures, media entries and ASX file references. It skips
+  article links, artwork and audio-only items. The desktop source also
+  accepts these playlist links in **Find videos**.
 - **Inline playlists.** Klippo can suggest video links from SMIL and
   XSPF responses and from HLS masters in player settings, a script,
   a `data:` address or a playlist Blob. A **Video + audio** suggestion
@@ -226,7 +249,12 @@ and refresh any video tabs you had open.
 - **Inline DASH.** An MPD in a script, a player setting, a `data:` URL or a
   playlist Blob can supply a manifest address through `Location`. For
   a single static period, Klippo can also list whole MP4 or WebM files
-  declared with `BaseURL`. Select **Check** to verify the video header
+  declared with `BaseURL`. Addresses can use CDATA or point to a
+  typed file at an extensionless, `.php` or binary endpoint. When several
+  tracks match a language, the main soundtrack takes priority over
+  commentary or audio description, even if its bitrate is lower.
+  You can request a specific mix with `en:commentary` or `en:description`.
+  Select **Check** to verify the video header
   and media payload. For separate sound it checks a matching same-origin
   audio file of the same container family. A protected, missing or
   mismatched track prevents the pair from being offered. A segmented
@@ -298,7 +326,8 @@ to the extension. Network playlist updates omit the contents of DASH
 a complete file address as a suggestion.
 
 For generic binary GET responses, Klippo checks unnamed addresses and
-common endpoints such as `.php`, `.bin` and `.dat`. It starts with up to
+common endpoints such as `.php`, `.bin`, `.dat`, `.blob`, `.raw`, `.file`,
+`.asset`, `.media`, `.data` and `.srv`. It starts with up to
 64 KiB of the header. For a declared leading MP4 index or padding box,
 it can inspect up to 4 MiB in at most five extensions of that sample.
 It can also read a trailing MP4 index from a player-owned buffer,
@@ -309,9 +338,13 @@ It distinguishes WebM from Matroska and looks for video in AVI, FLV,
 MPEG program streams, WMV, 188-byte TS and 192-byte M2TS. The transport
 stream check requires a complete response with a known length, a program
 map and video packets. WMV needs a matching ASF file header, video stream
-and data object. A complete fragmented MP4 in a player-owned buffer or
-Blob needs a video index, matching track IDs and ordered media fragments.
-Klippo skips the media payload while walking the boxes. It requires
+and data object. A complete fragmented MP4 in a player-owned buffer,
+Blob or stream needs a video index, matching track IDs and ordered
+media fragments. This includes readers, async iterators, pipes, split
+streams and new responses wrapped around those streams. Klippo skips
+the media payload while checking up to 4 MiB of headers and indexes.
+The stream must finish within the 30-second browser response window
+and match the declared length when one is available. Klippo requires
 multiple video fragments or a closing fragment index. Partial responses,
 standalone initialization files and known playlist fragments are excluded
 from this fragmented MP4 check.
@@ -342,7 +375,7 @@ and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/A
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122907`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
+`2026122908`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
 
@@ -735,7 +768,8 @@ The [capture tests](tests/capture-methods.test.js) exercise closed
 components, worker playback, late resources, playlist reuse and page
 suggestions without contacting a real video host. The [additional tests](tests/additional-capture.test.js)
 cover binary video signatures and audio-only controls, padded MP4 and MOV,
-byte ranges, streaming JSON, WebSocket events, paired HLS and inline DASH,
+byte ranges, streaming JSON, iframe messages, WebSocket and Socket.IO
+events, Cache API hits, video feeds, paired HLS and inline DASH soundtracks,
 fragmented MP4, WMV, M2TS, buffer transfers, cloned responses, Blob and
 stream readers, DASH quality changes, previews, mirrors and shared intros. The [player recorder tests](tests/player-recording.test.js)
 and [tab recorder tests](tests/recorder.test.js) simulate canvas selection,

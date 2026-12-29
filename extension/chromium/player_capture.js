@@ -98,9 +98,9 @@ function observePlayerResources(notify) {
 function pageVideoHints() {
   const hints = new Map();
   const base = document.baseURI || location.href;
-  function add(value, type = "", companion, fullBytes, inline) {
+  function add(value, type = "", companion, fullBytes, inline, choices) {
     if (typeof value !== "string" || typeof type !== "string" || !value.trim() ||
-        value.length > 8192 || hints.size >= 8) return;
+        value.length > 8192 || hints.size >= 8 || /^\s*(?:["'{\[<]|%7b|%5b|%22)/i.test(value)) return;
     const url = playerAddress(value, base);
     if (!url || url === mediaAddress(location.href) || hints.has(url) && !companion && !inline) return;
     const kind = pageVideoKind(url, type);
@@ -109,7 +109,9 @@ function pageVideoHints() {
     const audio = (kind === "hls" || dashFile) && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion, base);
     if (companion && (!audio || audio === url)) return;
     const bounded = kind === "file" && Number.isSafeInteger(fullBytes) && fullBytes > 0;
-    hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }), ...(dashFile && { dashFile }) });
+    const audioChoices = dashFile && audio && Array.isArray(choices) && choices.slice(0, 16);
+    hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }),
+      ...(dashFile && { dashFile }), ...(audioChoices && { audioChoices }) });
   }
   let meta;
   const elements = document.querySelectorAll('meta[property^="og:video" i], meta[name^="og:video" i], meta[name^="twitter:player:stream" i], meta[property^="twitter:player:stream" i]');
@@ -130,6 +132,15 @@ function pageVideoHints() {
   for (let i = 0; i < Math.min(links.length, 32); i++) {
     add(links[i].getAttribute("href"), links[i].getAttribute("type") || "");
   }
+  // An embed, download anchor or alternate link must explicitly declare
+  // video or a streaming playlist. Generic links and objects stay out.
+  const embeds = document.querySelectorAll('object[data][type], embed[src][type], a[download][href][type], link[rel~="alternate" i][href][type], link[rel~="preload" i][as="fetch" i][href][type]');
+  for (let i = 0; i < Math.min(embeds.length, 48); i++) {
+    const el = embeds[i], mime = mediaMime(el.getAttribute("type"));
+    if (el.closest?.("[data-drm], [data-license-url], [data-encrypted]") ||
+        !/^video\//.test(mime) && !HLS_MIMES.has(mime) && !/^application\/(?:dash\+xml|vnd\.ms-sstr\+xml)$/.test(mime)) continue;
+    add(el.getAttribute(el.localName === "object" ? "data" : el.localName === "embed" ? "src" : "href"), mime);
+  }
   const fields = document.querySelectorAll('[itemprop~="contentUrl" i]');
   for (let i = 0; i < Math.min(fields.length, 64); i++) {
     const field = fields[i];
@@ -149,7 +160,7 @@ function pageVideoHints() {
     if (el.mediaKeys || el.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
     const declared = el.getAttribute("type") || (el.localName === "hls-video" ? manifestMime("hls") :
       el.localName === "dash-video" ? manifestMime("dash") : "");
-    for (const key of ["src", "data-src", "data-lazy-src", "data-original", "data-video-src", "data-video-url"]) {
+    for (const key of ["src", "data-src", "data-lazy-src", "data-original", "data-video-src", "data-video-url", "data-stream-url", "data-file", "data-source"]) {
       add(el.getAttribute(key), declared);
     }
     for (const [key, mime] of [["data-hls", manifestMime("hls")], ["data-hls-url", manifestMime("hls")],
@@ -210,7 +221,7 @@ function pageVideoHints() {
       if (e.target !== window || typeof e.detail !== "string" || e.detail.length > 150000) return;
       try {
         const list = JSON.parse(e.detail);
-        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime, item?.audio, item?.fullBytes, item?.dashFile);
+        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime, item?.audio, item?.fullBytes, item?.dashFile, item?.audioChoices);
       } catch {}
     }
     window.addEventListener("klippo-config-list", receive, true);
