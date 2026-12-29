@@ -458,15 +458,25 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122802`. It works with the 1.9.4 desktop app. The ZIPs
+uses build `2026122901`. It works with the 1.9.4 desktop app. The ZIPs
 on the 1.9.4 release page and in that installer contain an earlier build.
 
 - **Download this video** follows [Chart Academy lessons](extension/README.md#chart-academy-and-hls-video-players)
   and [other embedded players](extension/README.md#embedded-video-detection),
-  including videos inside nested web components, players added after page
-  load and frames created by a website. It can match a playlist declared
-  on a player, its wrapper or a source tag once the browser has loaded it.
-  Reload the updated extension and refresh open video tabs.
+  including players added after page load, frames created by a website
+  and nested open or closed components where the browser allows access.
+  For players that run in a web worker, Klippo can match the video to a
+  playlist the browser detected. Reload the updated extension and refresh
+  open video tabs.
+- **Before playback**, open **Klippo Integration** and enable **Show media**.
+  If the page lists a video in its metadata, choose **Check** beside
+  **From page**. Review the results and choose **Download**. A check
+  may fail if the site requires a session. Try playing the video instead.
+- Klippo checks for late and preloaded playlists. It recognizes HLS in
+  `.m3u` responses and can identify HLS and DASH by their contents even
+  when the filename or server type gives no clue. It can reuse the
+  playlist the page read to find qualities without requesting a one-use
+  link again. The chosen media still needs a working download address.
 - On pages with several videos, hover over the one you want. The bar
   matches files, HLS qualities and static DASH streams to that player
   when possible. If several players could own the stream, review the

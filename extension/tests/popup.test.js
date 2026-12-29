@@ -33,7 +33,7 @@ function element() {
   };
 }
 
-async function popup({ url, incognito = false, site, visible = false, items = [], send = () => ({ ok: true }), save = async () => {}, activity = { recent: [] }, build = 2, bundled = 2 } = {}) {
+async function popup({ url, incognito = false, site, visible = false, items = [], suggestions = [], send = () => ({ ok: true }), save = async () => {}, activity = { recent: [] }, build = 2, bundled = 2 } = {}) {
   const doc = element();
   doc.getElementById = doc.querySelector;
   doc.createElement = element;
@@ -47,6 +47,7 @@ async function popup({ url, incognito = false, site, visible = false, items = []
       onMessage: { addListener: (handler) => { listener = handler; } },
       async sendMessage(msg) {
         if (msg.type === "get-media") return { items, site };
+        if (msg.type === "page-suggestions") return { items: suggestions };
         if (msg.type === "status") return { enabled: true, build, host: { ok: true, build: bundled } };
         if (msg.type === "capture-diagnostics") return activity;
         return send(msg);
@@ -241,4 +242,36 @@ test("an Instagram preset offers one-click video only after sound is matched", a
   assert.equal(el("quick").hidden, true);
   await el("list").children[0].querySelector("button").click();
   assert.equal(sent[0].videoOnly, true);
+});
+
+test("From page suggestions require a check and never become one-click downloads", async () => {
+  const hint = { hint: true, text: "MP4 · From page", key: "page:" + movie.url, url: movie.url, page: "https://example.org/" };
+  const calls = [];
+  const { el, window } = await popup({
+    visible: true, suggestions: [hint], site: { host: "example.org", preset: { quality: "Best" } },
+    send(msg) { calls.push(msg.type); return { ok: true, items: [movie] }; },
+  });
+  const button = () => el("list").children[0].querySelector("button");
+  assert.equal(el("quick").hidden, true);
+  assert.equal(button().querySelector("span").textContent, "Check");
+  assert.equal(el("list").children[0].querySelector(".sub").textContent, "media.example.org");
+  assert.deepEqual(calls, []);
+  await button().click();
+  assert.equal(button().querySelector("span").textContent, "Download");
+  assert.equal(window.closed, undefined);
+  await button().click();
+  assert.equal(window.closed, true);
+  assert.deepEqual(calls, ["check-page-video", "download-media"]);
+});
+
+test("a missed metadata check can be retried and a real stream replaces its hint", async () => {
+  const hint = { hint: true, text: "HLS · From page", url: movie.url, key: "page:" + movie.url };
+  const { el, update } = await popup({ visible: true, suggestions: [hint], send: () => ({ ok: false, error: "Play it first" }) });
+  const row = el("list").children[0];
+  await row.querySelector("button").click();
+  assert.equal(row.querySelector(".error").textContent, "Play it first");
+  assert.equal(row.querySelector("button").querySelector("span").textContent, "Retry");
+  update([{ ...movie, url: sound.url, masterUrl: movie.url }]);
+  assert.equal(el("list").children.length, 1);
+  assert.equal(el("list").children[0].querySelector("strong").textContent, movie.text);
 });

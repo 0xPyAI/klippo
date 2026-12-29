@@ -37,8 +37,9 @@ scripts. Increase `version` in both manifests before each new upload.
    - Data usage: Authentication information (site cookies), Web history (page
      and download addresses), User activity (it reads network responses,
      link clicks with special keys, and clicks on magnet links), Website
-     content (links, video addresses, page titles, form fields). Then confirm the three statements (no sale,
-     no use for other purposes, no credit decisions).
+     content (links, video addresses, page titles, video metadata and playlist
+     fields). Then confirm the three statements (no sale, no use for other
+     purposes, no credit decisions).
    - Privacy policy: https://github.com/0xPyAI/klippo/blob/master/PRIVACY.md
 4. Choose the visibility (public, or unlisted for people with the link) and
    submit for review.
@@ -86,7 +87,9 @@ Long description:
 > record supported live HLS broadcasts. Klippo skips DRM-protected streams.
 >
 > The extension needs the Klippo program: https://github.com/0xPyAI/klippo
-> Data goes only to Klippo on your computer, never to a server.
+> Klippo can inspect playlists and check a video link you select on its
+> media host. Downloads go to Klippo on your computer. The extension has
+> no advertising or analytics.
 
 ## Permission justifications
 
@@ -99,4 +102,4 @@ Long description:
 | `storage` | Keeps the extension's settings and the list of videos found in each tab. |
 | `webRequest` | Reads the responses of pages to find video and audio streams and file downloads to offer in Klippo. |
 | `proxy` | Reads the browser's proxy setting, so that Klippo downloads through the same proxy. |
-| Host permission `<all_urls>` and the content script | Downloads and videos can come from any site: the extension reads that site's responses and cookies, and shows the video button on the page. |
+| Host permission `<all_urls>` and the content scripts | Show the video button on embedded players, match observed media requests, reuse playlist details from eligible page responses, and check video links you select from page metadata. |

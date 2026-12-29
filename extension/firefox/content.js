@@ -201,7 +201,7 @@
 
   // ---- what to show ----
 
-  // Web components can place the video several open roots deep. Discover them
+  // Web components can place the video several shadow roots deep. Discover them
   // on page restoration, a new stream or pointer entry, never in the frame loop.
   const watchedRoots = new WeakSet();
   const shadowVideos = new Set();
@@ -210,11 +210,35 @@
   const encrypted = new WeakMap();
   let frameId = window === window.top ? 0 : null;
 
+  // Chromium exposes a special extension method. Firefox exposes a property.
+  // Limit the extra lookup to possible component hosts. Leave native controls
+  // (input, video, etc.) and Klippo's own closed panels alone.
+  const rootHosts = new Set(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"]);
+  const componentRoots = new WeakMap();
+  function componentRoot(el) {
+    if (!el || el === host || el === linksHost) return null;
+    const visible = el.shadowRoot || componentRoots.get(el);
+    if (visible) return visible;
+    const name = el.localName;
+    if (!name || (!name.includes("-") && !rootHosts.has(name))) return null;
+    if (typeof HTMLElement !== "undefined" && !(el instanceof HTMLElement)) return null;
+    try {
+      const tree = el.openOrClosedShadowRoot ?? api.dom?.openOrClosedShadowRoot?.(el);
+      if (tree && tree.host === el && typeof tree.querySelectorAll === "function") {
+        componentRoots.set(el, tree);
+        return tree;
+      }
+    } catch {} // Restricted frames and older browsers still get regular detection.
+    return null;
+  }
+
   function discover(scope = document) {
     const found = [];
     const roots = new Set([scope]);
     function visit(el) {
-      if (el.shadowRoot && el !== host && el !== linksHost) roots.add(el.shadowRoot);
+      const shadow = componentRoot(el);
+      if (shadow) roots.add(shadow);
       if (!(el instanceof HTMLMediaElement)) return;
       found.push(el);
       if (el.tagName === "VIDEO" && el.getRootNode().host && !remembered.has(el)) {
@@ -223,7 +247,7 @@
       }
     }
     for (const tree of roots) {
-      if (tree.host?.shadowRoot === tree && !watchedRoots.has(tree)) {
+      if (tree.host && componentRoot(tree.host) === tree && !watchedRoots.has(tree)) {
         watchMedia(tree);
         watchInsertions(tree);
         watchedRoots.add(tree);
@@ -242,7 +266,7 @@
       for (const record of records) {
         for (const el of record.addedNodes) {
           if (!el.isConnected || el === host || el === linksHost) continue;
-          if (el.shadowRoot || el.childElementCount || el instanceof HTMLMediaElement) added.add(el);
+          if (el instanceof HTMLMediaElement || el.childElementCount || componentRoot(el)) added.add(el);
         }
       }
       for (const el of added) {
@@ -278,32 +302,39 @@
     return !item.frames || (frameId !== null && item.frames.includes(frameId));
   }
 
+  // Dedicated workers can attach a MediaSourceHandle to srcObject. Only
+  // match an observed playlist for those players. WebRTC, camera streams,
+  // local files and unknown object types must never inherit a tab's streams.
+  function workerPlayer(video) {
+    const value = video.srcObject;
+    if (!value) return false;
+    if (typeof MediaStream !== "undefined" && value instanceof MediaStream) return false;
+    return typeof MediaSourceHandle !== "undefined" ? value instanceof MediaSourceHandle :
+      Object.prototype.toString.call(value) === "[object MediaSourceHandle]";
+  }
+
   function blocked(video) {
-    return video.mediaKeys || video.srcObject || (encrypted.has(video) && encrypted.get(video) === video.currentSrc);
+    return video.mediaKeys || (video.srcObject && !workerPlayer(video)) ||
+      (encrypted.has(video) && encrypted.get(video) === video.currentSrc);
   }
 
   function usableEntry(entry) {
-    if (!entry || !["fetch", "xmlhttprequest", "video", "audio"].includes(entry.initiatorType)) return false;
+    if (!entry || !["fetch", "xmlhttprequest", "video", "audio", "link"].includes(entry.initiatorType)) return false;
     // Cross-origin entries can omit status. Reject explicit errors and login pages.
     return !(entry.responseStatus >= 300) && !notMedia(mediaMime(entry.contentType));
   }
 
-  // Only consider a resource without a declared source when a single blob
-  // player and one unambiguous manifest are present in this frame.
+  // Match an undeclared blob or worker only when this frame has one
+  // player and a single identifiable manifest.
   function soleManifest(video) {
-    if (!/^blob:/i.test(video.currentSrc) || video.readyState < 1 || blocked(video) ||
+    if ((!/^blob:/i.test(video.currentSrc) && !workerPlayer(video)) || video.readyState < 1 || blocked(video) ||
         playerVideos().length !== 1 || items.some(inFrame)) return null;
-    const entries = performance.getEntriesByType("resource");
-    const seen = new Set();
     let found = null;
-    for (let i = entries.length - 1; i >= Math.max(0, entries.length - 256); i--) {
-      const entry = entries[i];
-      if (seen.has(entry.name)) continue;
-      seen.add(entry.name);
+    for (const entry of resources.playlists()) {
       if (!usableEntry(entry)) continue;
       const url = playerAddress(entry.name);
       if (!url) continue;
-      const kind = manifestKind(url, mediaMime(entry.contentType));
+      const kind = resourcePlaylistKind(url, mediaMime(entry.contentType));
       if (!kind) continue;
       if (found) return null;
       found = { key: mediaKey(url), mime: manifestMime(kind), observed: true };
@@ -311,17 +342,21 @@
     return found;
   }
 
+  function matchesPlayer(item, key) {
+    return item.url === key || item.masterUrl === key || item.requestUrl === key;
+  }
+
   function sourceInfo(video, value, type, native = false) {
     const url = playerAddress(value, video.baseURI);
     if (!url) return null;
     const key = mediaKey(url);
-    const entry = performance.getEntriesByName(url, "resource").at(-1);
+    const entry = resources.latest(url, !!manifestKind(url, mediaMime(type)));
     const mime = mediaMime(entry?.contentType);
     if (mediaPart(url, mime) || notMedia(mime)) return null;
     if (entry?.responseStatus >= 300) return null;
     const observed = usableEntry(entry) || (native && video.currentSrc === value);
-    const kind = manifestKind(url, mime) || manifestKind(url, mediaMime(type));
-    const known = items.some(i => inFrame(i) && (i.url === key || i.masterUrl === key));
+    const kind = (entry && resourcePlaylistKind(url, mime)) || manifestKind(url, mediaMime(type));
+    const known = items.some(i => inFrame(i) && matchesPlayer(i, key));
     // A source tag can describe an unused alternative. Only the native
     // currentSrc or evidence of actual playback can activate a fallback.
     if (!native && !known && !(observed && kind)) return null;
@@ -341,9 +376,10 @@
   // An unresolved declaration must not inherit an unrelated player’s results.
   function playerSource(video, refresh = false) {
     if (!video) return null;
-    const current = video.currentSrc || video.src || "";
+    const current = video.srcObject ? "" : video.currentSrc || video.src || "";
     const cached = sources.get(video);
-    if (!refresh && cached?.current === current && (!cached.owner || cached.raw === declaredAddress(cached.owner, current))) {
+    if (!refresh && cached?.current === current && cached.object === video.srcObject &&
+        (!cached.owner || cached.raw === declaredAddress(cached.owner, current))) {
       return cached.source;
     }
     let tags = [...video.querySelectorAll("source[src], source[data-src]")].filter(t => declaredAddress(t, current));
@@ -357,7 +393,7 @@
     } else {
       const wrapper = video.closest?.("hls-video, dash-video, media-player, video-player, video-js") || video.getRootNode().host;
       for (let el = video; el; el = el === video ? wrapper : el.getRootNode?.().host) {
-        const src = declaredAddress(el, current);
+        const src = el === video && video.srcObject ? el.getAttribute("data-src") : declaredAddress(el, current);
         if (src) {
           owner = el;
           raw = src;
@@ -389,12 +425,12 @@
       if (!source && (owner || tags.length)) source = { key: "" };
       if (!source && refresh) source = soleManifest(video);
     }
-    sources.set(video, { current, source, owner, raw });
+    sources.set(video, { current, object: video.srcObject, source, owner, raw });
     return source;
   }
 
   function playerKey(video) {
-    return playerSource(video)?.key || video?.currentSrc || "";
+    return playerSource(video)?.key || video?.srcObject || video?.currentSrc || "";
   }
 
   function bigEnough(rect) {
@@ -490,13 +526,13 @@
   }
 
   function choices() {
-    if (!target || target.srcObject) return [];
-    const local = items.filter(inFrame);
+    if (!target || (target.srcObject && !workerPlayer(target))) return [];
+    const local = items.filter(i => inFrame(i) && (!target.srcObject || i.kind === "hls" || i.kind === "dash"));
     const found = local.filter(i => allowed(i) && (!blocked(target) || i.disabled));
     const source = playerSource(target);
     if (source) {
       if (!source.key) return [];
-      const matches = i => i.url === source.key || i.masterUrl === source.key;
+      const matches = i => matchesPlayer(i, source.key);
       if (local.some(matches)) return found.filter(matches);
       if (!source.direct || blocked(target)) return [];
       const own = { key: source.key, url: source.key, text: "This video", fromElement: true,
@@ -702,7 +738,7 @@
     if (blocked(video)) return;
     const source = playerSource(video, refresh);
     if (!source?.key || reported.get(video) === source.key) return;
-    const alreadyListed = items.some(i => inFrame(i) && (i.url === source.key || i.masterUrl === source.key));
+    const alreadyListed = items.some(i => inFrame(i) && matchesPlayer(i, source.key));
     if (!source.direct && !source.observed && !alreadyListed) return;
     reported.set(video, source.key);
     if (!source.direct && alreadyListed) return;
@@ -717,6 +753,21 @@
     });
   }
 
+  // A preload or a late fetch can complete after the last play event. A
+  // single animation frame coalesces a batch of network notifications.
+  const resources = observePlayerResources(() => {
+    if (!alive()) return;
+    for (const video of playerVideos()) {
+      if (video.readyState >= 1 && (video.srcObject || /^blob:/i.test(video.currentSrc))) report(video, true);
+    }
+    if (target) {
+      render();
+      schedule();
+    }
+  });
+
+  listenForPlaylists(resources, send);
+
   // A player can be mounted after the stream list arrived. A control or
   // overlay can receive the pointer instead of the player underneath.
   document.addEventListener("pointerover", e => {
@@ -727,7 +778,8 @@
       for (const el of document.elementsFromPoint?.(e.clientX, e.clientY) || []) elements.add(el);
     }
     for (const el of elements) {
-      if (el.shadowRoot) discover(el.shadowRoot);
+      const tree = componentRoot(el);
+      if (tree && !watchedRoots.has(tree)) discover(tree);
     }
   }, { capture: true, passive: true });
 
@@ -744,8 +796,9 @@
   if (document.documentElement) document.documentElement.addEventListener("mouseleave", () => (pointer = null));
 
   function onMedia(e) {
+    const tree = componentRoot(e.target);
     const media = e.target instanceof HTMLMediaElement ? e.target :
-      e.target?.shadowRoot && discover(e.target.shadowRoot).find(m => m.tagName === "VIDEO");
+      tree && discover(tree).find(m => m.tagName === "VIDEO");
     if (!media) return;
     if (e.type === "encrypted") {
       encrypted.set(media, media.currentSrc);
@@ -770,15 +823,17 @@
     schedule();
   }
 
-  function watchMedia(root) {
-    for (const type of ["play", "loadedmetadata", "encrypted", "emptied"]) root.addEventListener(type, onMedia, true);
-  }
-  watchMedia(document);
   let clickedVideo;
-  document.addEventListener("contextmenu", e => {
+  function rememberClick(e) {
     const video = e.composedPath().find(el => el instanceof HTMLMediaElement && el.tagName === "VIDEO");
     clickedVideo = video && { ref: new WeakRef(video), key: playerKey(video), time: Date.now() };
-  }, true);
+  }
+
+  function watchMedia(root) {
+    for (const type of ["play", "loadedmetadata", "encrypted", "emptied"]) root.addEventListener(type, onMedia, true);
+    root.addEventListener("contextmenu", rememberClick, true);
+  }
+  watchMedia(document);
 
   function downloadClickedVideo() {
     const video = clickedVideo?.ref.deref();
@@ -964,6 +1019,11 @@
     if (msg && msg.type === "klippo-media" && Array.isArray(msg.items)) {
       receivedUpdate = true;
       setItems(msg.items);
+    }
+    if (msg?.type === "klippo-page-videos" && window === window.top) {
+      const skip = !/^https?:/i.test(location.href) || [...playerVideos()].some(blocked) ||
+        siteMatches(panelCfg?.exceptions) || /(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname);
+      sendResponse({ page: mediaAddress(location.href), hints: skip ? [] : pageVideoHints() });
     }
     if (msg?.type === "klippo-player-download") {
       downloadClickedVideo();

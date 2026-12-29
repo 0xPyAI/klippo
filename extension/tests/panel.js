@@ -73,6 +73,7 @@ function player(src = master, left, name = "hls-video") {
 }
 
 async function panel({ players = [], videos = [], resources = [], items = [], config = {}, handle,
+  globals = {}, dom, metadata = [],
   frameId = 0, url = page, referrer = "", start = "complete" } = {}) {
   const document = new Element("document");
   const hosts = players.map(p => p.host);
@@ -87,13 +88,16 @@ async function panel({ players = [], videos = [], resources = [], items = [], co
   document.createElementNS = (_, name) => new Element(name);
   document.elementsFromPoint = () => hosts;
   document.referrer = referrer;
+  document.baseURI = url;
   document.readyState = start;
   document.getElementsByTagName = tag => tag === "video" ? videos : {
     get length() { return hosts.filter(h => h.localName === tag).length; },
     *[Symbol.iterator]() { yield* hosts.filter(h => h.localName === tag); },
   };
   document.querySelectorAll = selector => selector === "*" ? hosts.concat(videos)
-    : hosts.concat(videos).filter(v => selector.includes(v.localName));
+    : selector.startsWith("script[") || selector.startsWith("meta[")
+      ? metadata.filter(v => selector.startsWith(v.localName + "["))
+      : hosts.concat(videos).filter(v => selector.includes(v.localName));
   const runtime = {
     id: "klippo",
     onMessage: { addListener(fn) { receive = fn; } },
@@ -113,7 +117,7 @@ async function panel({ players = [], videos = [], resources = [], items = [], co
   }
   const context = vm.createContext({
     MutationObserver,
-    document, window, chrome: { runtime }, HTMLMediaElement: Video, URL,
+    ...globals, document, window, chrome: { runtime, dom }, HTMLMediaElement: Video, URL,
     location: new URL(url), innerHeight: 900, innerWidth: 1600,
     requestAnimationFrame: fn => frames.push(fn), setTimeout() {},
     performance: {

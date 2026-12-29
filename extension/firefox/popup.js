@@ -11,6 +11,7 @@ let siteHost = "";
 let sitePreference = null;
 let quickKey = null;
 let latestItems = [];
+let suggestions = [];
 let receivedUpdate = false;
 
 async function send(message) {
@@ -28,7 +29,8 @@ function showError(message) {
 
 function describeButton(row) {
   const { item, button, sending, error } = row;
-  const action = sending ? "Sending…" : item.disabled ? "Unavailable" : error ? "Retry" : "Download";
+  const action = sending ? (item.hint ? "Checking…" : "Sending…") :
+    item.disabled ? "Unavailable" : error ? "Retry" : item.hint ? "Check" : "Download";
   button.disabled = sending || !!item.disabled;
   button.querySelector("span").textContent = action;
   button.setAttribute("aria-label", action + " " + item.text);
@@ -45,6 +47,18 @@ function createRow(item) {
     row.sending = true;
     row.error = "";
     describeButton(row);
+    if (row.item.hint) {
+      const result = await send({ type: "check-page-video", tabId, key: row.item.key, page: row.item.page });
+      row.sending = false;
+      if (result?.ok && Array.isArray(result.items)) {
+        suggestions = suggestions.filter(i => i.key !== row.item.key);
+        render(result.items);
+      } else {
+        row.error = result?.error || "Play the video on the page to check it.";
+        describeButton(row);
+      }
+      return;
+    }
     const response = await send({ type: "download-media", tabId, key: row.item.key, videoOnly: row.item.videoOnly });
     if (response?.ok) {
       window.close();
@@ -60,6 +74,8 @@ function createRow(item) {
 function render(items) {
   latestItems = items;
   const first = items[0];
+  const seen = new Set(items.flatMap(i => [i.url, i.masterUrl, i.requestUrl]));
+  items = items.concat(suggestions.filter(i => !seen.has(i.url)));
   const preset = sitePreference?.preset;
   const audioOnly = first?.audioOnly || first?.text?.startsWith("Audio only");
   quickKey = preset && first && !first.disabled && !first.videoOnly && (preset.quality === "Audio") === !!audioOnly ? first.key : null;
@@ -98,6 +114,13 @@ function render(items) {
   byId("empty").hidden = items.length > 0;
   // Moving an existing node with insertBefore can blur its button.
   if (focused && focused !== document.activeElement && list.contains(focused)) focused.focus({ preventScroll: true });
+}
+
+async function loadSuggestions() {
+  if (tabId === null || !showMediaBox.checked) return;
+  const response = await send({ type: "page-suggestions", tabId });
+  suggestions = Array.isArray(response?.items) ? response.items.filter(i => i.hint) : [];
+  render(latestItems);
 }
 
 async function loadMedia() {
@@ -269,6 +292,7 @@ showMediaBox.addEventListener("change", async () => {
   byId("media").hidden = !showMediaBox.checked;
   try {
     await api.storage.local.set({ showMedia: showMediaBox.checked });
+    if (showMediaBox.checked) await loadSuggestions();
   } catch {
     showMediaBox.checked = !showMediaBox.checked;
     byId("media").hidden = !showMediaBox.checked;
@@ -285,4 +309,4 @@ api.runtime.onMessage.addListener((msg) => {
   }
 });
 
-Promise.all([loadSettings(), loadMedia(), loadStatus(), loadActivity()]).catch(() => showError("Could not load the browser settings. Reopen Klippo to try again."));
+Promise.all([loadSettings(), loadMedia(), loadStatus(), loadActivity()]).then(loadSuggestions).catch(() => showError("Could not load the browser settings. Reopen Klippo to try again."));

@@ -27,11 +27,25 @@
       ],
       "js": [
         "media_urls.js",
+        "player_capture.js",
         "content.js"
       ],
       "all_frames": true,
       "match_origin_as_fallback": true,
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "playlist_main.js"
+      ],
+      "all_frames": true,
+      "match_origin_as_fallback": true,
+      "run_at": "document_start",
+      "world": "MAIN"
     },
     {
       "matches": [

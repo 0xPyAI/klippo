@@ -50,8 +50,58 @@ function manifestKind(url, mime, name = "", allowHints = false) {
       (allowHints && (/[.]mpd(?:[?&#]|$)/i.test(url) || /[?&](?:type|format|mime)=[^&]*(?:dash|mpd)/i.test(url)))) return "dash";
   if (mime === "application/xml" || mime === "text/xml") return "";
   // TeraBox, for example, uses a generic endpoint with type=M3U8_AUTO_720.
-  if (ext === "m3u8" || /[.]m3u8$/i.test(name) || (allowHints && /m3u8/i.test(url))) return "hls";
+  if (ext === "m3u8" || ext === "m3u" || /[.]m3u8?$/i.test(name) ||
+      (allowHints && (/m3u8/i.test(url) || hlsParameter(url)))) return "hls";
   return "";
+}
+
+function hlsParameter(url) {
+  if (!/[?&](?:type|format|mime)=/i.test(url)) return false;
+  try {
+    for (const [field, value] of new URL(url).searchParams) {
+      if (!/^(type|format|mime)$/i.test(field)) continue;
+      if (/^(hls|m3u)$/i.test(value) || HLS_MIMES.has(mediaMime(value))) return true;
+    }
+  } catch {}
+  return false;
+}
+
+// A generic .m3u may be a list of radio stations or local media. Treat it
+// as HLS only after seeing HLS tags. Apply the same check to format hints.
+function needsHlsCheck(url, mime, name = "") {
+  return extOf(url) === "m3u" || /[.]m3u$/i.test(name) || (!HLS_MIMES.has(mime) && hlsParameter(url));
+}
+
+// Only an actual HLS or DASH document can establish a stream by its body.
+function playlistSignature(text) {
+  if (typeof text !== "string") return "";
+  const start = text.slice(0, 2048).trimStart();
+  if (/^#EXTM3U(?:\s|$)/.test(start) &&
+      /^#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE|PART-INF|ENDLIST|I-FRAME-STREAM-INF)\b/m.test(text)) return "hls";
+  const xml = start.replace(/^<\?xml[^>]*>/i, "").replace(/<!--[\s\S]*?-->/g, "").trimStart();
+  if (/^<(?:\w+:)?MPD(?:\s|>)/.test(xml) &&
+      /<(?:\w+:)?(?:Period|AdaptationSet|Representation)(?:\s|\/?>)/.test(text)) return "dash";
+  return "";
+}
+
+// Explicit video sources used in page metadata. Never treat player pages,
+// inline documents, credentials, or individual transport segments as files.
+function pageVideoKind(url, type) {
+  const mime = mediaMime(type);
+  if (notMedia(mime) || mediaPart(url, mime)) return "";
+  const stream = manifestKind(url, mime);
+  if (stream) return stream;
+  const ext = extOf(url);
+  if (/^(mp4|m4v|webm|mkv|mov|flv|avi|wmv|3gp|ogv|mpg|mpeg)$/.test(ext)) return "file";
+  if (!ext && /^video\/(mp4|webm|ogg|quicktime|x-matroska)$/.test(mime)) return "file";
+  return "";
+}
+
+function resourcePlaylistKind(url, mime) {
+  // A direct file and a section of a stream may reference a parent
+  // playlist in their query string. Neither is a playlist candidate.
+  if (mediaPart(url, mime)) return "";
+  return manifestKind(url, mime, "", pageVideoKind(url, "") !== "file");
 }
 
 function manifestMime(kind) {

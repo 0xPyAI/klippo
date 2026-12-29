@@ -10,10 +10,10 @@ or the [Firefox ZIP](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/K
 
 ![Klippo popup with sample media in light and dark themes and the offline state](../docs/images/klippo-browser.png)
 
-Klippo is an independent project. The extension gives the cookies, referrer
-and user agent of a download only to the Klippo program on the same PC, which
-uses them only to fetch that file from its own server; there is no tracking
-and nothing goes to anyone else.
+Klippo is an independent project. The extension communicates with the
+desktop app on the same PC. It can check media on the original server
+and pass the cookies, referrer and user agent needed for a download to
+Klippo. See the [privacy policy](../PRIVACY.md) for details.
 
 Store packages (Chrome Web Store, Edge Add-ons, Firefox Add-ons) come from
 `package.ps1`; see [STORE.md](STORE.md). The Chrome Web Store package has no
@@ -152,19 +152,30 @@ bar to choose a quality for the new lesson.
 
 The site must make the playlist accessible. Refresh the lesson to renew
 an expired address. The extension skips sign-in pages and JSON errors
-returned in place of a playlist. It cannot attach a bar inside a closed
-shadow root or download DRM-protected video.
+returned in place of a playlist. Build `2026122901` adds support for
+closed components when the browser exposes them to the extension.
+DRM-protected video remains unsupported.
 
 ### Embedded video detection
 
-Build `2026122802` works with the 1.9.4 desktop app. Update the entire
-extension folder, including `manifest.json` and `media_urls.js`. Reload
-the extension, then refresh any tabs you had open.
+Build `2026122901` works with the 1.9.4 desktop app. Update the entire
+extension folder. The manifest now loads `player_capture.js`,
+`playlist_main.js` and `playlist_worker.js` alongside `media_urls.js`.
+In Brave, visit `brave://extensions/`, reload **Klippo Integration**
+and refresh any video tabs you had open.
 
 - **Choose a video.** Start playback and hover over the player. The bar
   follows direct files, HLS playlists and static DASH manifests, including
-  players in nested open shadow roots. It also checks players inserted
-  later, restored tabs and pages revisited with Back or Forward.
+  players in nested open or closed shadow roots. Closed components need
+  browser support. Klippo also checks players inserted later, restored
+  tabs and pages revisited with Back or Forward.
+- **Videos listed before playback.** Open **Klippo Integration** and turn on
+  **Show media**. Up to eight **From page** suggestions can appear from
+  Open Graph, Twitter video stream tags or JSON-LD `VideoObject.contentUrl`
+  on the main page. Select **Check** to verify a link without cookies or
+  redirects. Then choose **Download** beside a confirmed video or quality.
+  If the site requires sign-in, play the video to let Klippo detect it.
+  Suggestions do not start downloads or appear in one-click presets.
 - **Several players.** The bar uses the frame and the selected source
   to match the right file or quality. If several players could own one
   stream, check the choice before sending it. For the whole tab, turn on
@@ -183,14 +194,28 @@ matching player source. It checks the video, its wrapper and their
 request before Klippo can use it. Captions and stream segments do not
 become extra videos just because their links mention a playlist.
 
-After a redirect Klippo resolves HLS audio and quality links relative
-to the final playlist address. Playlist inspection stops at 8 MiB or
-15 seconds. If inspection fails, the original stream can still appear
-without individual qualities.
+A resource observer watches for playlists that arrive after playback
+starts, including preloaded links. For a player that has no declared
+source, Klippo looks for one unambiguous playlist in the same frame.
+A video can use a `MediaSourceHandle` from a dedicated worker. That handle
+identifies a player but carries no download URL. Klippo still needs a
+matching HLS or DASH stream.
 
-If a player has no declared source, the fallback looks for a single
-unambiguous HLS or DASH playlist in recent requests for that frame.
-It cannot reconstruct media available only as in-memory data or a
+For eligible GET responses from Fetch or XMLHttpRequest, the extension
+can identify playlist contents even on an unnamed endpoint. It checks for
+HLS tags before offering a generic `.m3u` list as video. It can reuse
+qualities, audio choices and timing from the player's original response.
+After redirects it resolves relative links from the final playlist address.
+
+The page reader accepts up to 512 KiB of playlist data and stops reading
+a Fetch copy after 2.5 seconds. If the page reader cannot see a response,
+such as a native player or a request made inside a worker, Klippo can
+inspect a known playlist separately. That fallback stops at 8 MiB or 15
+seconds. A site can still refuse a second request. Reusing a playlist
+for detection does not renew expired links or save media segments.
+A stream can still appear without individual qualities.
+
+Klippo cannot reconstruct media available only as in-memory data or a
 camera or WebRTC stream. DRM-protected downloads and live DASH recording
 remain unsupported. Access also depends on the site and your session.
 
@@ -202,7 +227,7 @@ and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/A
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122802`. It works with Klippo 1.9.4. That release still bundles
+`2026122901`. It works with Klippo 1.9.4. That release still bundles
 build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
@@ -295,7 +320,7 @@ file finishes.
 - **Original 1.9.4 ZIPs** (build `2026122502`) — Enable **Always finish
   in browser** in the popup on Flaticon before trying again.
 - **Current [Chromium](chromium/) and [Firefox](firefox/) source** (build
-  `2026122802`) — Reload the updated extension and refresh the Flaticon
+  `2026122901`) — Reload the updated extension and refresh the Flaticon
   tab. Numbered icon downloads now finish in the browser automatically.
   Automatic Flaticon handling began in build `2026122601`. Klippo 1.9.4
   may show **Newer extension** when using this copy.
@@ -369,7 +394,7 @@ saving the stream as MP4 can change the final size.
 - Files that a player loads in parts named in the address (Facebook and
   Instagram: `bytestart`/`byteend`; `range=0-1048575`) are one entry, and
   Klippo downloads the whole file.
-- For HLS streams (`.m3u8`), the button lists each quality and its codec.
+- For HLS streams (`.m3u8` or a confirmed HLS `.m3u`), the button lists each quality and its codec.
   Finished streams show duration and an estimated size when available.
   Supported broadcasts show **LIVE · Record**. If the quality has a separate
   audio playlist (`#EXT-X-MEDIA:TYPE=AUDIO`), the entry says **with audio**
@@ -449,6 +474,9 @@ node --test extension/tests/
 The [player tests](tests/player-coverage.test.js) use sample media and a
 simulated desktop connection. They check the selected stream, referrer,
 quality and separate audio, including when the player or tab changes.
+The [capture tests](tests/capture-methods.test.js) exercise closed
+components, worker playback, late resources, playlist reuse and page
+suggestions without contacting a real video host.
 
 The default is Chromium. To exercise the Firefox background script, set
 `KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running

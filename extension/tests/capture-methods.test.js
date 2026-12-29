@@ -1,0 +1,499 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { loadBackground, plain, sleep } = require("./harness");
+const { Element, Video, dir, player, panel, page, master, other, item } = require("./panel");
+const media = require("./media");
+
+const tab = { id: 7, url: page, title: "Lesson" };
+const sender = { tab, frameId: 0, url: page, documentId: "sampler" };
+const hlsMime = "application/vnd.apple.mpegurl";
+const hls = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="lang",DEFAULT=YES,URI="audio/en.m3u8"\n' +
+  '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360,AUDIO="lang"\n360p.m3u8\n' +
+  '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="lang"\n720p.m3u8\n';
+const dash = '<?xml version="1.0"?>\n<MPD mediaPresentationDuration="PT90S"><Period>' +
+  '<AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="900000"/>' +
+  '<Representation height="360" bandwidth="300000"/></AdaptationSet></Period></MPD>';
+const file = "https://media.example.org/film.mp4";
+const loaded = (name, mime = hlsMime) => ({ name, initiatorType: "fetch", responseStatus: 200, contentType: mime });
+const settled = () => new Promise(r => setImmediate(r));
+
+function setup({ fetch, api = {} } = {}) {
+  const downloads = [], reads = [];
+  const bg = loadBackground({
+    fetch: (url, opts) => {
+      reads.push(url);
+      return fetch ? fetch(url, opts) : Promise.resolve(new Response("Gone", { status: 403 }));
+    },
+    api: {
+      "tabs.get": async () => tab,
+      "runtime.sendNativeMessage": async (_, msg) => {
+        if (msg.action === "download") downloads.push(msg);
+        return { status: "ok" };
+      },
+      ...api,
+    },
+  });
+  const fire = (event, data) => bg.listeners["webRequest." + event].forEach(f => f(data));
+  function headers(url, mime = hlsMime, options) {
+    const data = { type: "xmlhttprequest", tabId: tab.id, frameId: 0, documentId: sender.documentId, requestId: "sample",
+      method: "GET", url, documentUrl: page, statusCode: 200, responseHeaders: [{ name: "Content-Type", value: mime }], ...options };
+    fire("onHeadersReceived", data);
+    return data;
+  }
+  return { bg, fire, headers, downloads, reads, rows: () => plain(bg.context.visibleItems(tab.id)),
+    handle: (msg, from = sender) => bg.context.handleMessage(msg, from) };
+}
+
+test("closed player roots work with both extension accessors, including nested mounts and right-click", async () => {
+  for (const firefox of [false, true]) {
+    const p = player();
+    const container = new Element("div"), outer = container.attachShadow();
+    outer.append(p.host);
+    const roots = new Map([[container, outer], [p.host, p.root]]);
+    for (const [el, root] of roots) {
+      el.shadowRoot = null;
+      if (firefox) el.openOrClosedShadowRoot = root;
+    }
+    const dom = firefox ? undefined : { openOrClosedShadowRoot: el => roots.get(el) || null };
+    const ui = await panel({ items: [item(master), item(other)], dom });
+    ui.mount(container);
+    p.root.fire("play", p.video);
+    ui.hover();
+    assert.equal(ui.visible(), true);
+    assert.equal(p.root.listeners.play.length, 1);
+    p.root.fire("contextmenu", p.video, { composedPath: () => [p.video, p.root] });
+    ui.receive({ type: "klippo-player-download" }, {}, () => {});
+    assert.deepEqual(ui.downloads(), [master]);
+  }
+});
+
+test("an inaccessible root cannot break a neighboring player or expose browser controls", async () => {
+  const tried = [];
+  const dom = { openOrClosedShadowRoot(el) { tried.push(el.localName); throw Error("unavailable"); } };
+  const hidden = player();
+  hidden.host.shadowRoot = null;
+  const ui = await panel({ players: [hidden, player(other), { host: new Element("input") }], dom, items: [item(other)] });
+  assert.equal(ui.visible(), true);
+  assert.ok(tried.includes("hls-video") && !tried.includes("input") && !tried.includes("video"));
+});
+
+test("a worker MediaSourceHandle selects the declared playlist without inheriting arbitrary direct files", async () => {
+  class MediaSourceHandle {}
+  const p = player();
+  Object.assign(p.video, { currentSrc: "", srcObject: new MediaSourceHandle() });
+  const ui = await panel({ players: [p], globals: { MediaSourceHandle }, items: [item(other), item(master)] });
+  ui.main.fire("click");
+  assert.deepEqual(ui.downloads(), [master]);
+  const v = Object.assign(new Video({}), { currentSrc: "", srcObject: new MediaSourceHandle() });
+  const bare = await panel({ videos: [v], globals: { MediaSourceHandle }, resources: [loaded(master)] });
+  assert.deepEqual(bare.reports(), [master]);
+  const direct = await panel({ videos: [v], globals: { MediaSourceHandle }, items: [{ key: file, url: file, kind: "file" }] });
+  assert.equal(direct.visible(), false);
+});
+
+test("a camera, unknown object or encrypted worker cannot inherit a download", async () => {
+  class MediaStream {}
+  class MediaSourceHandle {}
+  for (const srcObject of [new MediaStream(), new MediaSourceHandle(), {}, { [Symbol.toStringTag]: "MediaSourceHandle" }]) {
+    const p = player();
+    Object.assign(p.video, { srcObject, currentSrc: "", mediaKeys: srcObject instanceof MediaSourceHandle ? {} : null });
+    const ui = await panel({ players: [p], globals: { MediaStream, MediaSourceHandle }, items: [item(master)] });
+    ui.hover();
+    ui.main.fire("click");
+    assert.deepEqual(ui.downloads(), []);
+    assert.equal(ui.visible(), false);
+  }
+});
+
+function watch() {
+  let push, active = 0;
+  class PerformanceObserver {
+    constructor(fn) { push = entries => fn({ getEntries: () => entries }); }
+    observe(opts) { assert.equal(opts.type, "resource"); active++; }
+    disconnect() { active--; }
+  }
+  return { globals: { PerformanceObserver }, push: (...entries) => push(entries), active: () => active };
+}
+
+test("the resource observer discovers a late preload without another play and clears on pagehide", async () => {
+  const observer = watch();
+  const ui = await panel({ videos: [new Video({})], globals: observer.globals });
+  assert.deepEqual(ui.reports(), []);
+  observer.push({ ...loaded(master), initiatorType: "link" });
+  ui.tick();
+  assert.deepEqual(ui.reports(), [master]);
+  observer.push(loaded(master));
+  ui.tick();
+  assert.deepEqual(ui.reports(), [master]);
+  ui.window.fire("pagehide");
+  assert.equal(observer.active(), 0);
+  ui.window.fire("pageshow", ui.window, { persisted: true });
+  assert.equal(observer.active(), 1);
+  observer.push(loaded(other));
+  ui.tick();
+  assert.deepEqual(ui.reports(), [master, other]);
+});
+
+test("unrelated traffic cannot crowd out an early playlist, and errors or ambiguity do not start probes", async () => {
+  const noise = Array.from({ length: 300 }, (_, i) => ({ name: "https://images.example.org/" + i, initiatorType: "img" }));
+  const early = await panel({ videos: [new Video({})], resources: [loaded(master), ...noise] });
+  assert.deepEqual(early.reports(), [master]);
+  for (const entries of [[loaded(master), loaded(other)], [loaded(master), { ...loaded(master), responseStatus: 403 }],
+    [loaded(master, "text/html")], [{ ...loaded(master), initiatorType: "script" }]]) {
+    const observer = watch();
+    const ui = await panel({ videos: [new Video({})], globals: observer.globals });
+    observer.push(...entries);
+    ui.tick();
+    assert.deepEqual(ui.reports(), []);
+  }
+});
+
+// Execute the page script against real Response/ReadableStream objects and
+// a small XHR stand-in. All transport and native messages stay local.
+const mainCode = fs.readFileSync(path.join(dir, "playlist_main.js"), "utf8");
+function pageWorld(fetch, receive = () => {}) {
+  class Request extends Element {
+    constructor() { super("xhr"); this.responseType = ""; }
+    open(method, url) { this.responseURL = url; this.method = method; }
+    getResponseHeader(field) { return field === "content-type" ? this.mime : ""; }
+    finish(response, mime = hlsMime, status = 200) {
+      Object.assign(this, { response, mime, status });
+      for (const fn of this.listeners.load || []) fn.call(this);
+    }
+  }
+  class CustomEvent {
+    constructor(type, options) { this.type = type; this.detail = options.detail; }
+  }
+  const events = [];
+  const window = { fetch, dispatchEvent(e) { events.push(JSON.parse(e.detail)); receive(e); } };
+  vm.runInNewContext(mainCode, { CustomEvent, window, location: new URL(page), document: { baseURI: page }, URL,
+    TextDecoder, setTimeout, clearTimeout, XMLHttpRequest: Request });
+  return { window, events, xhr: new Request() };
+}
+function response(url, body, type = hlsMime, extra = {}) {
+  const resp = new Response(body, { headers: { "Content-Type": type, ...extra } });
+  Object.defineProperty(resp, "url", { value: url });
+  return resp;
+}
+function connect(ui) {
+  return e => ui.window.fire(e.type, ui.window, { detail: e.detail });
+}
+
+test("the original fetch response survives intact and gives two qualities even when a second GET would be forbidden", async () => {
+  const { headers, fire, handle, rows, reads, downloads, bg } = setup();
+  const p = player();
+  const ui = await panel({ players: [p], handle });
+  const reply = response(master, hls);
+  const native = Promise.resolve(reply);
+  const main = pageWorld(() => native, connect(ui));
+  const data = headers(master);
+  await settled();
+  assert.deepEqual(reads, []);
+  const output = main.window.fetch(master);
+  assert.equal(output, native);
+  assert.equal(await (await output).text(), hls);
+  fire("onCompleted", data);
+  for (let n = 0; n < 20 && rows().length !== 2; n++) await sleep(10);
+  assert.equal(rows().length, 2);
+  assert.equal(bg.get("pendingPlaylists.size"), 0);
+  assert.ok(rows().every(r => r.masterUrl === master));
+  ui.update(rows());
+  ui.main.fire("click");
+  ui.rows()[0].fire("click");
+  await settled();
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].url, new URL("720p.m3u8", master).href);
+  assert.equal(downloads[0].audio_url, new URL("audio/en.m3u8", master).href);
+  assert.deepEqual(reads, []);
+  assert.ok(!JSON.stringify(plain(bg.get("media.get(7)"))).includes("#EXTM3U"));
+});
+
+test("an XHR player with an unnamed endpoint is recognized by HLS or DASH content even under generic headers", async () => {
+  for (const [body, type, kind, array] of [[hls, "text/plain", "hls", false], [dash, "application/xml", "dash", true],
+    [hls, "application/octet-stream", "hls", true]]) {
+    const { handle, rows, reads } = setup();
+    const url = "https://cdn.example.org/flavor?id=42";
+    const ui = await panel({ videos: [new Video({})], handle, resources: [{ ...loaded(url, type), initiatorType: "xmlhttprequest" }] });
+    const { xhr } = pageWorld(undefined, connect(ui));
+    xhr.open("GET", url);
+    xhr.responseType = array ? "arraybuffer" : "";
+    xhr.finish(array ? new TextEncoder().encode(body).buffer : body, type);
+    await settled();
+    assert.equal(rows().length, 2);
+    assert.ok(rows().every(i => i.kind === kind && i.masterUrl === url));
+    ui.update(rows());
+    ui.hover();
+    assert.ok(ui.visible());
+    assert.deepEqual(reads, []);
+  }
+});
+
+test("a redirect keeps the declared address for the bar and the final base for quality and audio links", async () => {
+  const final = "https://edge.example.net/course/playlist.m3u8?ticket=media";
+  const { headers, handle, rows, reads } = setup();
+  headers(final);
+  const ui = await panel({ players: [player()], handle });
+  await settled();
+  await handle({ type: "player-playlist", url: final, request: master, observed: true, text: hls });
+  const result = rows().filter(row => row.masterUrl === final);
+  assert.equal(result.length, 2);
+  assert.ok(result.every(r => r.requestUrl === master));
+  assert.equal(result[0].url, new URL("720p.m3u8", final).href);
+  ui.update(result);
+  ui.hover();
+  assert.ok(ui.visible());
+  assert.deepEqual(reads, []);
+});
+
+test("a missing page response falls back once, and navigation cancels a pending replay", async () => {
+  const { bg, fire, headers, rows, reads } = setup({ fetch: async () => response(master, hls) });
+  const data = headers(master);
+  await settled();
+  fire("onCompleted", data);
+  await sleep(730);
+  assert.deepEqual(reads, [master]);
+  assert.equal(rows().length, 2);
+  const next = headers(other, hlsMime, { requestId: "second" });
+  await settled();
+  fire("onCompleted", next);
+  bg.context.clearTab(tab.id);
+  assert.equal(bg.get("pendingPlaylists.size"), 0);
+  assert.deepEqual(reads, [master]);
+});
+
+test("untrusted events cannot supply a different frame, invent a source or initiate a download", async () => {
+  const { bg, headers, handle, rows, reads, downloads } = setup();
+  const msg = { type: "player-playlist", url: master, request: master, text: hls };
+  assert.equal((await handle(msg)).ok, false);
+  headers(master);
+  await settled();
+  for (const from of [ {}, { ...sender, frameId: 1 }, { ...sender, documentId: "different" } ]) {
+    assert.equal((await handle(msg, from)).ok, false);
+  }
+  for (const text of ["<html>Sign in</html>", "#EXTM3U\nhttps://fake.invalid/movie.mp4", "x".repeat(524289)]) {
+    assert.equal((await handle({ ...msg, text })).ok, false);
+  }
+  assert.equal(rows().length, 1);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(downloads, []);
+  bg.context.clearTab(tab.id);
+});
+
+test("page reader ignores private forms, failures, HTML, unrelated data and enormous responses", async () => {
+  const cases = [
+    ["POST", master, hls, hlsMime, 200], ["GET", master, hls, hlsMime, 403],
+    ["GET", master, hls, "text/html", 200], ["GET", master, hls, "application/json", 200],
+    ["GET", master, "plain data", "text/plain", 200], ["GET", "https://media.example.org/seg.m4s", hls, hlsMime, 200],
+    ["GET", master, hls + "a".repeat(524289), hlsMime, 200],
+  ];
+  const { xhr, events } = pageWorld();
+  for (const [method, url, data, type, status] of cases) {
+    xhr.open(method, url);
+    xhr.finish(data, type, status);
+  }
+  assert.equal(events.length, 0);
+  const resp = response(master, hls, hlsMime, { "Content-Length": "999999999" });
+  let clones = 0;
+  resp.clone = () => { clones++; throw Error("oversized"); };
+  const main = pageWorld(() => Promise.resolve(resp));
+  assert.equal(await (await main.window.fetch(master)).text(), hls);
+  assert.equal(clones, 0);
+});
+
+test("HLS key addresses and DASH license data stay out of the bridge and protected streams remain disabled", async () => {
+  const sample = hls.replace("#EXTM3U", '#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="private-license"');
+  const xml = dash.replace("<Period>", "<Period><ContentProtection><pssh>private-license</pssh></ContentProtection>");
+  for (const [text, kind] of [[sample, "hls"], [xml, "dash"]]) {
+    const { handle, rows, reads } = setup();
+    const url = "https://cdn.example.org/playlist?id=7";
+    const ui = await panel({ handle, resources: [loaded(url, "text/plain")] });
+    const { xhr, events } = pageWorld(undefined, connect(ui));
+    xhr.open("GET", url);
+    xhr.finish(text, "text/plain");
+    await settled();
+    assert.equal(events.length, 1);
+    assert.ok(!events[0].text.includes("private-license"));
+    assert.ok(rows().length && rows().every(row => row.kind === kind && row.disabled));
+    assert.deepEqual(reads, []);
+  }
+});
+
+test(".m3u, encoded MPEGURL type and format=hls need a real HLS document before they are offered", async () => {
+  for (const suffix of [".m3u", "?mime=application%2Fvnd.apple.mpegurl", "?format=hls"]) {
+    for (const good of [true, false]) {
+      const url = "https://cdn.example.org/show" + suffix;
+      const { bg, rows } = setup({ fetch: async () => response(url, good ? hls : "#EXTM3U\n#EXTINF:1,Radio\nradio.mp3", "text/plain") });
+      const stream = bg.context.classify({ type: "media", statusCode: 200, tabId: tab.id, url, responseHeaders: [] });
+      assert.equal(stream.kind, "hls");
+      await bg.context.addMedia(tab.id, stream);
+      assert.equal(rows().length, 0);
+      await settled();
+      assert.equal(rows().length, good ? 2 : 0);
+      if (!good) assert.equal((await bg.context.downloadMedia(tab.id, url)).ok, false);
+    }
+  }
+});
+
+function meta(property, content) {
+  return Object.assign(new Element("meta"), { property, content });
+}
+const jsonLD = data => Object.assign(new Element("script"), { textContent: typeof data === "string" ? data : JSON.stringify(data) });
+const videoObject = contentUrl => ({ "@type": "VideoObject", contentUrl });
+const metadata = [
+  meta("og:video:secure_url", master), meta("og:video:type", hlsMime),
+  meta("twitter:player:stream", file), meta("og:video", "https://ads.example.org/redirect"), meta("og:video:type", "text/html"),
+  jsonLD("malformed"), jsonLD({ "@graph": [{ itemListElement: [{ item: videoObject(file) }, videoObject("/v/lesson.mpd")] }] }),
+];
+function readHints(ui) {
+  let result;
+  ui.receive({ type: "klippo-page-videos" }, {}, value => { result = plain(value); });
+  return result;
+}
+
+test("metadata discovery before playback is local, deduplicated and limited to plausible video URLs", async () => {
+  const ui = await panel({ metadata: [...metadata,
+    jsonLD({ "@type": ["Thing", "VideoObject"], contentUrl: "https://example.org/stream", encodingFormat: "video/mp4" }),
+    jsonLD(videoObject("https://cdn.example.org/part.ts")), jsonLD(videoObject("https://user:secret@example.org/video.mp4")),
+    jsonLD(videoObject("blob:https://media.example.org/private")), jsonLD(videoObject("data:video/mp4,inline")),
+    jsonLD({ "@type": "VideoObject", embedUrl: "https://example.org/watch" })] });
+  assert.deepEqual(readHints(ui).hints.map(h => h.url), [master, file, "https://lessons.example.org/v/lesson.mpd", "https://example.org/stream"]);
+  assert.deepEqual(ui.reports(), []);
+  assert.deepEqual(ui.downloads(), []);
+  const many = await panel({ metadata: [jsonLD(Array.from({ length: 100 }, (_, i) => videoObject("/" + i + ".webm")))] });
+  assert.equal(readHints(many).hints.length, 8);
+  for (const options of [{ videos: [Object.assign(new Video({}), { mediaKeys: {} })] }, { config: { exceptions: ["lessons.example.org"] } }]) {
+    assert.deepEqual(readHints(await panel({ metadata, ...options })).hints, []);
+  }
+});
+
+test("only the toolbar can check a current page suggestion, with a single credential-free request", async () => {
+  const ui = await panel({ metadata });
+  const { handle, rows, reads, downloads } = setup({
+    api: { "tabs.sendMessage": async (_, message) => message.type === "klippo-page-videos" ? readHints(ui) : null },
+    fetch: async (url, options) => {
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.referrerPolicy, "no-referrer");
+      return response(url, hls);
+    },
+  });
+  const request = { type: "page-suggestions", tabId: tab.id };
+  assert.equal((await handle(request)).items.length, 0);
+  const hints = (await handle(request, {})).items;
+  assert.equal(hints.length, 3);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(rows(), []);
+  const check = { type: "check-page-video", tabId: tab.id, key: hints[0].key, page };
+  assert.equal((await handle(check)).ok, false);
+  assert.equal((await handle({ ...check, key: "page:https://example.org/other.mp4" }, {})).ok, false);
+  assert.equal((await handle({ ...check, page: "https://other.example/" }, {})).ok, false);
+  assert.deepEqual(reads, []);
+  assert.equal((await handle(check, {})).ok, true);
+  assert.equal((await handle(check, {})).ok, true);
+  assert.deepEqual(reads, [master]);
+  assert.equal(rows().length, 2);
+  assert.deepEqual(downloads, []);
+});
+
+test("page checks reject expired links, sign-in responses, non-media files and stale navigation", async () => {
+  const ui = await panel({ metadata });
+  const fileBody = Buffer.concat([media.ftyp(), media.box("moov", media.mvhd(1000, 5000), media.videoTrack({ seconds: 5 }))]);
+  for (const [status, body, type, valid] of [[200, fileBody, "application/octet-stream", true],
+    [200, "<html>Login</html>", "text/html", false], [200, "<html>Login</html>", "video/mp4", false],
+    [200, "noise", "application/octet-stream", false], [403, "expired", "video/mp4", false], ["stale", fileBody, "video/mp4", false]]) {
+    let current = true;
+    const { handle, downloads, reads, rows } = setup({
+      api: { "tabs.sendMessage": async () => current ? readHints(ui) : null },
+      fetch: async () => {
+        current = status !== "stale";
+        return new Response(body, { status: current ? status : 200, headers: { "Content-Type": type } });
+      },
+    });
+    const reply = await handle({ type: "check-page-video", tabId: tab.id, key: "page:" + file, page }, {});
+    assert.equal(reply.ok, valid, String(status) + " " + type);
+    assert.equal(rows().length, valid ? 1 : 0);
+    assert.deepEqual(reads, [file]);
+    assert.deepEqual(downloads, []);
+  }
+});
+
+test("a small Blob response can identify a misleading filename, and the original Blob is unchanged", async () => {
+  const url = "https://assets.example.org/video.mp4";
+  const { handle, rows, reads } = setup();
+  const ui = await panel({ handle, resources: [loaded(url, "text/plain")] });
+  const { xhr } = pageWorld(undefined, connect(ui));
+  const blob = new Blob([hls]);
+  xhr.responseType = "blob";
+  xhr.open("GET", url);
+  xhr.finish(blob, "text/plain");
+  for (let i = 0; i < 8 && !rows().length; i++) await sleep(5);
+  assert.equal(await blob.text(), hls);
+  assert.ok(rows().length === 2 && rows().every(r => r.kind === "hls"));
+  assert.deepEqual(reads, []);
+});
+
+test("a POST or an ordinary .m3u audio list cannot be replayed as an HLS download", async () => {
+  const url = "https://media.example.org/radio.m3u";
+  const { headers, reads, rows, bg } = setup({ fetch: async () => response(url, "#EXTM3U\n#EXTINF:60,Recording\nsong.mp3") });
+  headers(master, hlsMime, { method: "POST" });
+  await settled();
+  assert.deepEqual(reads, []);
+  assert.deepEqual(rows(), []);
+  assert.equal(bg.get("pendingPlaylists.size"), 0);
+  headers(url, "audio/mpegurl", { type: "media" });
+  await settled();
+  assert.deepEqual(reads, [url]);
+  assert.deepEqual(rows(), []);
+});
+
+test("an accepted live playlist can end or signal protection without a repeat network request", async () => {
+  const live = "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nsegment1.ts\n";
+  for (const end of [true, false]) {
+    const { handle, rows, reads } = setup();
+    const ui = await panel({ handle, resources: [loaded(master)] });
+    const { xhr } = pageWorld(undefined, connect(ui));
+    xhr.open("GET", master);
+    xhr.finish(live);
+    await settled();
+    assert.match(rows()[0].text, /LIVE/);
+    xhr.open("GET", master);
+    xhr.finish(live + (end ? "#EXT-X-ENDLIST\n" : '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="redacted"\n'));
+    await settled();
+    if (end) assert.doesNotMatch(rows()[0].text, /LIVE/);
+    else assert.equal(rows()[0].disabled, true);
+    assert.deepEqual(reads, []);
+  }
+});
+
+test("no blank target or wrong player can respond to a worker's video context menu", async () => {
+  const { bg, downloads } = setup();
+  await bg.listeners["contextMenus.onClicked"][0]({ menuItemId: "klippo-download", mediaType: "video", frameId: 5 }, tab);
+  const message = bg.calls.find(c => c.name === "tabs.sendMessage" && c.args[1].type === "klippo-player-download");
+  assert.equal(message?.args[2].frameId, 5);
+  assert.deepEqual(downloads, []);
+});
+
+test("a callback for an unnamed, typed endpoint works after the browser's resource buffer fills", async () => {
+  const observer = watch();
+  const v = new Video({});
+  const url = "https://media.example.org/ticket?id=42";
+  v.source = { src: url, type: hlsMime };
+  const ui = await panel({ globals: observer.globals, videos: [v] });
+  assert.deepEqual(ui.reports(), []);
+  observer.push(loaded(url, "application/octet-stream"));
+  ui.tick();
+  assert.deepEqual(ui.reports(), [url]);
+});
+
+test("a direct file mentioning a playlist and unrelated traffic never count as a fallback manifest", async () => {
+  const observer = watch();
+  const ui = await panel({ globals: observer.globals, videos: [new Video({})] });
+  observer.push(loaded(file + "?from=video.m3u8", "application/octet-stream"),
+    loaded(file + "?format=hls", "video/mp4"), loaded("https://sample.example.org/sub.vtt?source=master.m3u8", "text/vtt"));
+  ui.tick();
+  assert.deepEqual(ui.reports(), []);
+});

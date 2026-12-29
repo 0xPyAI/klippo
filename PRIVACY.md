@@ -22,17 +22,28 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 - the responses of the pages you visit, to find video and audio streams and
   file downloads to offer.
 - video and audio elements, their source addresses and playback events,
-  including elements in open shadow roots and frames created by a web
-  page. The extension watches for new elements and uses browser frame IDs
-  to match streams to players. It uses a web page address as the referrer
-  when a frame has a temporary or inline address.
-- browser resource timing entries for a player's declared address. For
-  a single video with a temporary address and no declared source, the
-  extension checks up to 256 recent entries in that frame for one
-  identifiable playlist. It checks addresses, request types, content
-  types and available response status codes locally. A matching media
-  address goes to the extension's background script for inspection.
-  The desktop app does not receive the list of resource entries.
+  including videos inside open and browser-accessible closed shadow roots
+  and frames created by a web page. Klippo uses browser frame IDs and
+  references to media sources created by web workers to match a player
+  to its stream. It does not record the screen, microphone or camera.
+  Temporary and inline frames use a web page address as the referrer.
+- browser resource timing entries. The extension watches new entries and
+  checks recently buffered ones for late or preloaded playlists. It keeps
+  up to 32 candidate records per frame, using addresses, request types,
+  content types, timing and available status codes. It drops records older
+  than two minutes on the next check and clears them on page hide.
+  The desktop app does not receive a history of resource entries.
+- eligible GET responses made by a page through Fetch and XMLHttpRequest.
+  A page script checks up to 512 KiB for playlist data. It passes selected
+  HLS or DASH fields, including media addresses, through a local page
+  event that other scripts on that page can observe. Klippo excludes key
+  URLs and license data from this event. It stores the resulting media
+  entries in browser session storage when available. It does not save
+  raw playlist bodies.
+- video links in the main page's Open Graph, Twitter stream and JSON-LD
+  metadata when you open the toolbar with **Show media** enabled.
+  Choosing **Check** verifies a suggestion without cookies or a referrer.
+  A separate click on **Download** sends a selected stream to Klippo.
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >
@@ -75,9 +86,10 @@ For connection checks the extension reports its browser family, extension
 version, build number and capture switch to the local app. Klippo keeps this information
 in memory and displays the time of the most recent reply.
 
-All of this goes only to the Klippo program on the same computer, through
-the browser's native messaging. The extension sends nothing to the developer
-or to any other server, and it has no analytics or advertising.
+The extension uses the browser's native messaging to communicate with
+Klippo on the same computer. It contacts media servers for the checks
+described below. It sends no browsing or download data to the developer
+and has no analytics or advertising.
 
 Klippo uses these details to inspect the media you selected, download it
 and resume it when possible. Klippo keeps its download list and settings
@@ -117,6 +129,11 @@ files are kept. Manage the extension itself in your browser.
 
 - The servers of the files that you download (and of the sites that you give
   to the Site Grabber).
+- The browser extension can request media headers or a playlist from the
+  original media server to identify quality, format and size. For normal
+  tabs these requests can use the browser session. Private checks omit
+  cookies. A metadata **Check** contacts the displayed host only after
+  you select it and does not follow redirects.
 - **Find videos** can contact the page, media hosts and playlist URLs to
   find titles, formats, durations and sizes. Inspection uses the configured
   proxy and user agent without sending saved site passwords or browser
