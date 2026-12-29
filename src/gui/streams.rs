@@ -60,8 +60,8 @@ impl AppSettings {
 fn with_fragment_value(url: &str, key: &str, value: &str) -> String {
     let (base, fragment) = url.split_once('#').unwrap_or((url, ""));
     let mut pairs: Vec<String> = fragment.split('&').filter(|p| !p.is_empty() && !p.starts_with(&format!("{}=", key))).map(str::to_string).collect();
-    pairs.push(format!("{}={}", key, value));
-    format!("{}#{}", base, pairs.join("&"))
+    if !value.is_empty() { pairs.push(format!("{}={}", key, value)); }
+    if pairs.is_empty() { base.to_owned() } else { format!("{}#{}", base, pairs.join("&")) }
 }
 
 impl KlippoApp {
@@ -165,6 +165,9 @@ impl AddDialog {
         }
         if self.kind == DownloadKind::Hls {
             if let Some(track) = selected {
+                if track.url.is_empty() && self.audio_url.is_none() {
+                    return self.media.estimate;
+                }
                 if !track.url.contains("://") || self.audio_url.as_deref() != Some(&track.url) {
                     return track.download_estimate;
                 }
@@ -202,8 +205,16 @@ impl AddDialog {
                         new.media.read_youtube(spec);
                     }
                 }
+                // An empty HLS track URL explicitly keeps the in-band audio.
+                DownloadKind::Hls if track.url.is_empty() => {
+                    new.audio_url = None;
+                    new.url = with_fragment_value(&new.url, "klippo-audio", "embedded");
+                }
                 // HLS: the audio playlist; DASH: the language in the address.
-                _ if track.url.contains("://") => new.audio_url = Some(track.url.clone()),
+                _ if track.url.contains("://") => {
+                    new.url = with_fragment_value(&new.url, "klippo-audio", "");
+                    new.audio_url = Some(track.url.clone());
+                }
                 _ => new.url = with_fragment_value(&new.url, "audio", &track.url),
             }
         }
@@ -336,6 +347,35 @@ mod tests {
         assert_eq!(queued(&add).total_size, Some(1_500_000));
         add.kind = DownloadKind::Http;
         assert_eq!(add.download_size(), Some(1024));
+    }
+
+    #[test]
+    fn embedded_audio_survives_queueing_and_can_be_changed_back_to_a_dub() {
+        let dub = "https://example.org/de.m3u8";
+        let url = "https://example.org/v.m3u8?sig=a%2Bb#height=720";
+        let found = StreamTracks {
+            audio: vec![
+                tracks::Track { lang: "en".into(), default: true, ..Default::default() },
+                tracks::Track { lang: "de".into(), url: dub.into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut add = AddDialog {
+            kind: DownloadKind::Hls, url: url.into(), audio_url: Some(dub.into()), audio_choice: 0,
+            tracks: TracksState::Done(found), ..Default::default()
+        };
+        add.media.estimate = Some(800_000);
+        let embedded = queued(&add);
+        assert_eq!(embedded.audio_url, None);
+        assert_eq!(embedded.url, format!("{url}&klippo-audio=embedded"));
+        assert_eq!(embedded.total_size, None);
+        assert_eq!(embedded.media.audio_language, "en");
+        add.audio_choice = 1;
+        add.url = embedded.url;
+        let chosen = queued(&add);
+        assert_eq!(chosen.audio_url.as_deref(), Some(dub));
+        assert_eq!(chosen.url, url);
+        assert_eq!(chosen.media.audio_language, "de");
     }
 
     #[test]

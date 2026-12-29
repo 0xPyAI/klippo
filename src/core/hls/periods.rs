@@ -54,7 +54,7 @@ impl HLSGrabber {
                 return Err(Box::new(DownloadStopped));
             }
             let path = dir.join(section_name(stream, durations.len()));
-            self.concat_range(stream, first..end, &path)?;
+            self.concat_range(stream, first..end, &path, None)?;
             durations.push(duration);
             first = end;
         }
@@ -104,19 +104,21 @@ impl HLSGrabber {
         let formats = if hls { "concat,mov,mpegts,aac" } else { "concat,mov,matroska" };
         let input = ["-protocol_whitelist", "file", "-format_whitelist", formats, "-f", "concat", "-safe", "1", "-i"];
         cmd.args(input).arg(picture);
+        let mut mixed = false;
         if let Some(audio) = audio {
             let (sound, audio_webm) = Self::section_index(dir, Stream::Audio, audio, hls)?;
-            if audio_webm != webm {
-                return Err("Incompatible audio and video containers.".into());
+            mixed = audio_webm != webm;
+            if mixed && hls {
+                return Err("Incompatible HLS audio and video containers.".into());
             }
             cmd.args(input).arg(sound);
         }
-        let ext = if webm { "webm" } else { "mp4" };
+        let ext = if mixed { "mkv" } else if webm { "webm" } else { "mp4" };
         let staged = parts::stage(&self.output_path)?;
         cmd.args([
             "-map", if hls && audio.is_none() { "0:v:0?" } else { "0:v:0" },
             "-map", if audio.is_some() { "1:a:0" } else { "0:a:0?" },
-            "-map_metadata", "-1", "-c", "copy", "-f", ext,
+            "-map_metadata", "-1", "-c", "copy", "-f", if mixed { "matroska" } else { ext },
         ]).arg(&*staged);
         let mut stop = self.cancel_rx.clone();
         tokio::select! {

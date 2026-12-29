@@ -330,7 +330,7 @@ pub fn render_limit_dialog(app: &mut KlippoApp, ctx: &Context) {
     }
 }
 
-/// Grabber for HLS (M3U8) streams.
+/// Grabber for adaptive video streams.
 pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
     if !app.grabber.open {
         return;
@@ -341,7 +341,7 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
     let mut is_open = true;
     let mut submit: Option<StartMode> = None;
     let mut record_live = false;
-    dialog_window("Klippo Video Grabber (HLS / M3U8)", ctx, 520.0)
+    dialog_window("Klippo Video Grabber", ctx, 520.0)
         .id(egui::Id::new("grabber_dialog"))
         .open(&mut is_open)
         .resizable(false)
@@ -350,7 +350,7 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
             ui.set_max_width(520.0);
             page_header(ui, crate::gui::icons::PageIcon::Video, "Grab a video stream");
             let hint = |text| egui::RichText::new(text).color(crate::gui::theme::current(ctx).text_secondary);
-            let address = ui.label("HLS (.m3u8) or DASH (.mpd) link");
+            let address = ui.label("HLS, DASH or Smooth Streaming link");
             let edit = fixed_width(ui, f32::INFINITY, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut app.grabber.url).margin(crate::gui::theme::EDIT_MARGIN).hint_text(hint("https://example.com/video/master.m3u8")).desired_width(f32::INFINITY))
             }).labelled_by(address.id);

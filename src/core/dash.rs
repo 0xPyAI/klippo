@@ -16,6 +16,7 @@ use super::hls::{HlsSegment, MediaPlaylist};
 use super::tracks::{self, StreamTracks, Track};
 
 mod locations;
+mod smooth;
 use locations::Bases;
 pub(crate) use locations::Mirrors;
 mod presentation;
@@ -178,6 +179,7 @@ pub struct Representation {
     /// Stable selection and human-readable name shared by a camera's qualities.
     pub(crate) view: String,
     pub(crate) angle: String,
+    smooth_header: Option<Arc<Vec<u8>>>,
     base: Bases,
     template: Option<Template>,
     list: Option<SegList>,
@@ -185,7 +187,7 @@ pub struct Representation {
 
 impl Representation {
     pub fn is_video(&self) -> bool {
-        self.mime.starts_with("video/") || self.height > 0
+        self.mime.starts_with("video/") || self.height > 0 && matches!(self.mime.as_str(), "" | "application/mp4" | "application/webm")
     }
 
     pub fn is_audio(&self) -> bool {
@@ -236,6 +238,29 @@ fn byte_range(spec: Option<&str>) -> Option<(u64, u64)> {
     Some((start, end.checked_sub(start)?.checked_add(1)?))
 }
 
+// Some players omit the MIME type on audio renditions, or use the
+// generic MP4 container for every track. Never infer audio from a mixed
+// codec list, caption codec, image, or conflicting video declaration.
+fn track_mime(mime: &str, kind: &str, codecs: &str, sample_rate: &str, height: u32) -> String {
+    let mime = mime.trim().to_ascii_lowercase();
+    if !matches!(mime.as_str(), "" | "application/mp4" | "application/webm") {
+        return mime;
+    }
+    let codec = codecs.trim().to_ascii_lowercase();
+    let audio = !codec.contains(',') && (matches!(codec.split('.').next(),
+        Some("mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "vorbis" | "flac" | "alac"))
+        || codec.is_empty() && sample_rate.parse::<u32>().is_ok_and(|n| n > 0));
+    let family = if mime.ends_with("/webm") || mime.is_empty() && matches!(codec.as_str(), "opus" | "vorbis") { "webm" } else { "mp4" };
+    match kind {
+        "video" => format!("video/{family}"),
+        "audio" => format!("audio/{family}"),
+        "text" if mime.is_empty() => "text/vtt".into(),
+        "image" => "image/unknown".into(),
+        "" if audio && height == 0 => format!("audio/{family}"),
+        _ => mime,
+    }
+}
+
 /// Parses an MPD; `base` is the manifest address.
 pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     let mpd = inspect(xml, base)?;
@@ -247,6 +272,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
 
 /// Metadata and explicit recording can inspect dynamic presentations.
 pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
+    if smooth::looks_like(xml) { return smooth::inspect(xml, base); }
     let toks = tokens(xml);
     if !toks.iter().any(|t| matches!(t, Token::Open(tag) if tag.name == "MPD")) {
         return Err("The address is not a DASH manifest".into());
@@ -261,6 +287,8 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     #[derive(Default)]
     struct Level {
         first_rep: usize,
+        preview: bool,
+        component: String,
         viewpoint: String,
         label: String,
         name: String,
@@ -273,6 +301,7 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     }
     let mut stack: Vec<Level> = vec![Level { base: Bases::root(base), ..Default::default() }];
     let mut current: Option<Representation> = None;
+    let mut preview_rep = false;
     let mut in_base_url = false;
     let mut in_label = false;
     let display = |s: &str| s.trim().chars().filter(|c| !c.is_control()).take(96).collect::<String>();
@@ -311,6 +340,21 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                         });
                     }
                     "BaseURL" => in_base_url = !tag.self_closing,
+                    "ContentComponent" if current.is_none() && parent.name == "AdaptationSet" => {
+                        if let Some(kind) = tag.get("contentType") {
+                            let field = &mut stack.last_mut().unwrap().component;
+                            if field.is_empty() { *field = kind.to_owned(); }
+                            else if field != kind { *field = "mixed".into(); }
+                        }
+                    }
+                    "EssentialProperty" | "SupplementalProperty" if tag.get("schemeIdUri").is_some_and(|scheme| {
+                        matches!(scheme.trim_end_matches('/').to_ascii_lowercase().as_str(),
+                            "http://dashif.org/guidelines/trickmode" | "https://dashif.org/guidelines/trickmode"
+                            | "http://dashif.org/guidelines/thumbnail_tile" | "https://dashif.org/guidelines/thumbnail_tile")
+                    }) => {
+                        if current.is_some() { preview_rep = true; }
+                        else if parent.name == "AdaptationSet" { stack.last_mut().unwrap().preview = true; }
+                    }
                     "Viewpoint" if current.is_none() && parent.name == "AdaptationSet" && parent.viewpoint.is_empty() => {
                         stack.last_mut().unwrap().viewpoint = display(tag.get("value").unwrap_or(""));
                     }
@@ -404,26 +448,23 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     "Representation" => {
                         if mpd.representations.len() >= 4096 { return Err("Too many DASH tracks.".into()); }
                         let attr = |k: &str| tag.get(k).or(set_now.get(k)).unwrap_or("").to_string();
-                        let mut mime = attr("mimeType");
-                        if mime.is_empty() {
-                            mime = match set_now.get("contentType") {
-                                Some("video") => "video/mp4".into(),
-                                Some("audio") => "audio/mp4".into(),
-                                Some("text") => "text/vtt".into(),
-                                _ => String::new(),
-                            };
-                        }
+                        let height = attr("height").parse().unwrap_or(0);
+                        let codecs = attr("codecs");
+                        let kind = tag.get("contentType").or(set_now.get("contentType")).unwrap_or(&parent.component);
+                        let mime = track_mime(&attr("mimeType"), kind, &codecs, &attr("audioSamplingRate"), height);
+                        preview_rep = false;
                         current = Some(Representation {
                             id: attr("id"),
                             bandwidth: attr("bandwidth").parse().unwrap_or(0),
                             width: attr("width").parse().unwrap_or(0),
-                            height: attr("height").parse().unwrap_or(0),
-                            codecs: attr("codecs"),
+                            height,
+                            codecs,
                             mime,
                             lang: attr("lang"),
                             role: stack.last().map(|l| l.role.clone()).unwrap_or_default(),
                             view: String::new(),
                             angle: String::new(),
+                            smooth_header: None,
                             base: base_now,
                             template: template_now,
                             list: list_now,
@@ -455,9 +496,21 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                 "Label" => in_label = false,
                 "SegmentTimeline" => in_timeline = false,
                 "SegmentList" => in_list = false,
-                "Representation" => mpd.representations.extend(current.take()),
+                "Representation" => mpd.representations.extend(current.take().filter(|_| !preview_rep)),
                 "AdaptationSet" | "Period" | "MPD" if stack.len() > 1 && stack.last().is_some_and(|l| l.name == name) => {
                     let scope = stack.pop().unwrap();
+                    if scope.preview {
+                        mpd.representations.truncate(scope.first_rep);
+                        continue;
+                    }
+                    if name == "AdaptationSet" && !scope.component.is_empty() {
+                        // The content declaration may follow the representations.
+                        for rep in &mut mpd.representations[scope.first_rep..] {
+                            if matches!(rep.mime.as_str(), "" | "application/mp4" | "application/webm") {
+                                rep.mime = track_mime(&rep.mime, &scope.component, &rep.codecs, "", rep.height);
+                            }
+                        }
+                    }
                     if name == "AdaptationSet" && (!scope.viewpoint.is_empty() || !scope.label.is_empty()) {
                         let view = if scope.viewpoint.is_empty() { format!("l:{}", scope.label) } else { format!("v:{}", scope.viewpoint) };
                         let label = if scope.label.is_empty() { format!("Camera {}", scope.viewpoint) } else { scope.label };
@@ -543,10 +596,17 @@ impl Mpd {
     /// One playable representation per language and role, in manifest order.
     /// Both the downloader and the dialog use these same bitrates.
     fn audio_choices(&self, webm: bool) -> Vec<&Representation> {
+        // Prefer the native pair. If only the other container carries
+        // sound, use the FFmpeg Matroska path instead of saving silently.
+        let compatible = |r: &&Representation| r.is_audio() && self.fits_periods(r);
+        let use_webm = if self.representations.iter().filter(compatible).any(|r| if webm { r.is_webm() } else { r.is_mp4() }) {
+            webm
+        } else {
+            !webm
+        };
         let mut indices = HashMap::new();
         let mut choices: Vec<&Representation> = Vec::new();
-        for r in self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }) {
-            if !self.fits_periods(r) { continue; }
+        for r in self.representations.iter().filter(compatible).filter(|r| if use_webm { r.is_webm() } else { r.is_mp4() }) {
             let i = *indices.entry((r.audio_lang(), &r.role)).or_insert(choices.len());
             if i == choices.len() {
                 choices.push(r);
@@ -683,11 +743,32 @@ pub fn fragment_choice(url: &Url) -> (Option<u32>, Option<String>) {
     (height, audio)
 }
 
+/// Look only at the document element. A page can contain an unrelated
+/// XML sample, script or comment even before the player is mounted.
+pub(crate) fn document_element(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    for _ in 0..32 {
+        if let Some(body) = rest.strip_prefix("<?") {
+            rest = body.split_once("?>")?.1.trim_start();
+        } else if let Some(body) = rest.strip_prefix("<!--") {
+            rest = body.split_once("-->")?.1.trim_start();
+        } else if let Some(body) = rest.strip_prefix("<!DOCTYPE") {
+            rest = body.split_once('>')?.1.trim_start();
+        } else {
+            let name = rest.strip_prefix('<')?.split([' ', '\t', '\r', '\n', '>', '/']).next()?;
+            return name.rsplit(':').next();
+        }
+    }
+    None
+}
+
+pub(crate) fn adaptive_manifest(text: &str) -> bool {
+    matches!(document_element(text), Some("MPD" | "SmoothStreamingMedia"))
+}
 
 /// True when the text is a DASH manifest.
 pub fn looks_like_mpd(text: &str) -> bool {
-    let head: String = text.chars().take(2048).collect();
-    head.contains("<MPD") || head.contains(":MPD")
+    document_element(text) == Some("MPD")
 }
 
 #[cfg(test)]

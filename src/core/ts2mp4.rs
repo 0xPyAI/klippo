@@ -900,6 +900,43 @@ fn mp4a_entry(header: &AdtsHeader, esds: Vec<u8>) -> Vec<u8> {
     make_box(b"mp4a", &p)
 }
 
+/// Smooth Streaming carries H.264 parameter sets or AAC-LC information
+/// in the manifest instead of providing a separate MP4 initialization URL.
+/// Build a single, empty track for the existing fragmented MP4 remuxer.
+pub(crate) fn smooth_header(timescale: u32, private: &[u8], audio: Option<(u32, u8, u32)>) -> Option<Vec<u8>> {
+    if timescale == 0 || private.len() > 8192 { return None; }
+    let mut track = TrackOut {
+        id: 1, timescale, durations: Vec::new(), delay_ms: 0, media_start: 0,
+        handler: b"vide", sample_entry: Vec::new(), width: 0, height: 0,
+    };
+    if let Some((rate, channels, bitrate)) = audio {
+        let freq_index = SAMPLE_RATES.iter().position(|&r| r == rate)? as u8;
+        if !(1..=7).contains(&channels) { return None; }
+        if !private.is_empty() {
+            let prefix = u16::from_be_bytes(private.get(..2)?.try_into().ok()?);
+            if prefix >> 11 != 2 || (prefix >> 7) & 15 != u16::from(freq_index) ||
+                (prefix >> 3) & 15 != u16::from(channels) { return None; }
+        }
+        let header = AdtsHeader { object_type: 2, freq_index, channels, header_len: 0, frame_len: 0, blocks: 1 };
+        track.handler = b"soun";
+        track.sample_entry = mp4a_entry(&header, esds(&header, 1, 0, bitrate));
+    } else {
+        let nals = split_annexb(private);
+        let sps = nals.iter().find(|n| nal_type(n) == 7)?;
+        let pps = nals.iter().find(|n| nal_type(n) == 8)?;
+        let info = parse_sps(sps)?;
+        track.width = info.width;
+        track.height = info.height;
+        track.sample_entry = avc1_entry(info.width, info.height, avcc(sps, pps, &info));
+    }
+    let mut trex = [0u8; 20];
+    trex[3] = 1;
+    trex[7] = 1;
+    let mvex = make_box(b"mvex", &full_box(b"trex", 0, 0, &trex));
+    let moov = make_box(b"moov", &[mvhd(0, 2), trak(&track, &[], &[]), mvex].concat());
+    Some([make_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41"), moov].concat())
+}
+
 /// The stream's first time on the MPEG-TS clock, in seconds: the earliest
 /// time of the first frames of its audio and video (any codec). Players and
 /// the MP4 file show this time as 0; subtitles count from it.

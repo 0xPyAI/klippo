@@ -28,7 +28,8 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   to its stream. Automatic detection never starts tab sharing or recording.
   The extension can match a Blob or media buffer to a player request using
   local object references and the player's selected source. This includes
-  cloned Fetch responses, Blob and stream reads, slices, stream pipelines
+  cloned Fetch responses, XHR response getters, FileReader, transferred
+  buffers, Blobs assembled from known parts, slices, stream pipelines
   and Response objects created from a recognized source. The matching
   step uses weak references to these objects. It can check a
   local Blob or inline Base64 video's header and index to see whether
@@ -44,13 +45,15 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   The desktop app does not receive a history of resource entries.
 - eligible GET responses made by a page through Fetch and XMLHttpRequest.
   A page script checks up to 512 KiB for playlist data. It passes selected
-  HLS or DASH fields, including media addresses, through a local page
+  HLS, DASH or Smooth Streaming fields, including media addresses,
+  through a local page
   event that other scripts on that page can observe. Klippo excludes key
   URLs and license data from this event. It stores the resulting media
   entries in browser session storage when available. It does not save
   raw playlist bodies. For DASH XML documents, camera labels and
   viewpoint identifiers can cross this event. Mirror URLs remain in the
-  page. For low-latency HLS the page event reports part
+  page. Smooth Streaming quality information omits codec initialization
+  data and media templates. For low-latency HLS the page event reports part
   durations without the part addresses. Private initialization queries
   stay in the page. For up to 32 playlists, the page reader can compare
   consecutive initialization declarations to detect a header change.
@@ -68,20 +71,29 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 - video fields from eligible player JSON responses to GET and POST,
   including nested lesson and incremental GraphQL responses. The page
   reader can match a pending GraphQL path to a later result within
-  the same response. It checks up to 24 multipart sections. This check
-  does not read or replay POST bodies. The reader uses a 256 KiB limit
-  for text and Fetch bodies. Structured XHR responses are inspected using
+  the same response. The extension also inspects player updates in event
+  streams, newline-delimited JSON and JSON text sequences. It reads up to
+  24 records or multipart sections. It samples a Fetch copy for at most
+  ten seconds and attaches temporary listeners to at most four native
+  EventSource streams per frame for up to ten seconds. It never opens
+  another player connection or reads or replays POST bodies. Text and
+  Fetch responses have a 256 KiB limit. Native event messages have a
+  combined limit of 262,144 characters per stream. Structured XHR responses are inspected using
   a bounded set of player fields. Up to 16 source hints per frame can be
   reused for two minutes. Opening **Show media** also checks main-page and
   embedded player metadata, including Open Graph, Twitter stream, JSON-LD,
-  VideoObject microdata, video preloads and embedded JSON player settings. Selected addresses and media types
-  can pass through local page events visible to scripts in that frame.
+  VideoObject microdata, lazy player attributes, video preloads and embedded
+  JSON settings. SMIL, XSPF and inline HLS masters can supply media links.
+  Selected addresses, media types, the byte count of a single-file
+  playlist and a separate HLS audio link can pass through local page
+  events visible to scripts in that frame.
   Raw JSON bodies are not stored. **Check** verifies a suggestion without
-  cookies or a referrer. A check may read up to 4 MiB of a media response
+  cookies, a referrer or redirects. A **Video + audio** check requests
+  both playlists on the same origin. A check may read up to 4 MiB of a media response
   with a leading MOV or padding box. **Download** sends a selected stream
-  to Klippo. During a download the app can try alternate DASH locations
-  listed in the manifest. It may reread a live HLS master playlist when
-  a selected track expires.
+  to Klippo. During a download the app can try alternate DASH or HLS
+  locations listed by the manifest. It may reread an HLS master playlist
+  to confirm the selected live track or recover a failed segment.
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >

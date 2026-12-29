@@ -4,7 +4,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 
 /// A new response on each request, retaining the last snapshot on repeats.
-async fn serve(mut files: HashMap<&'static str, Vec<Vec<u8>>>) -> (String, tokio::task::JoinHandle<()>) {
+async fn serve(files: HashMap<&'static str, Vec<Vec<u8>>>) -> (String, tokio::task::JoinHandle<()>) {
+    serve_owned(files.into_iter().map(|(key, items)| (key.to_string(), items)).collect()).await
+}
+
+async fn serve_owned(mut files: HashMap<String, Vec<Vec<u8>>>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -726,4 +730,303 @@ cam?sig=two"#;
     server.abort();
     assert!(next.source.ends_with("lang=de&sig=two"));
     assert!(next.segments[0].url.ends_with("/fresh.aac"));
+}
+
+#[test]
+fn video_choices_exclude_preview_images_and_respect_in_band_audio() {
+    let base = Url::parse("https://media.example/movie").unwrap();
+    for tag in ["#EXT-X-I-FRAMES-ONLY", "#EXT-X-IMAGES-ONLY"] {
+        assert!(media_playlist(&format!("#EXTM3U\n{tag}\n#EXTINF:1,\npreview.ts\n#EXT-X-ENDLIST"), &base).is_err());
+    }
+    for tag in ["#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF"] {
+        let preview = format!("#EXTM3U\n{tag}:BANDWIDTH=20000,URI=\"seek.m3u8\"\n");
+        assert!(parse_playlist(&preview, &base).is_err());
+        let full = format!("{preview}#EXT-X-STREAM-INF:BANDWIDTH=90000\nshow.m3u8\n");
+        assert!(matches!(parse_playlist(&full, &base), Ok(Playlist::Master { .. })));
+    }
+    let text = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="lang",LANGUAGE="de",NAME="German",DEFAULT=NO,URI="de"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="lang",LANGUAGE="en",NAME="Original",DEFAULT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=80000,CODECS="avc1.42e01f,mp4a.40.2",AUDIO="lang"
+movie.ts
+#EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS="mp4a.40.2"
+audio.aac"#;
+    for (languages, expected) in [(vec![], None), (vec!["de".into()], Some("https://media.example/de"))] {
+        let Playlist::Master { video, audio, tracks } = parse_playlist_with(text, &base, &languages, None).unwrap() else { panic!() };
+        assert!(video.ends_with("movie.ts"));
+        assert_eq!(audio.as_deref(), expected);
+        assert_eq!(tracks.audio.len(), 2);
+        assert!(tracks.audio[1].url.is_empty());
+    }
+    assert!(!audio_variant("BANDWIDTH=50"));
+    assert!(!audio_variant("RESOLUTION=800x400,CODECS=\"mp4a\""));
+}
+
+#[test]
+fn dash_hides_seek_tracks_and_recognizes_undeclared_aac() {
+    let base = Url::parse("https://media.example/movie.mpd").unwrap();
+    for fields in [r#"<ContentComponent contentType="audio"/>"#, ""] {
+        let xml = format!(r#"<MPD mediaPresentationDuration="PT3S"><Period>
+            <AdaptationSet id="10" mimeType="video/mp4"><Representation height="720" id="movie"><BaseURL>v.mp4</BaseURL></Representation>
+                <Representation height="1440" id="seeking"><EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode"/></Representation>
+            </AdaptationSet>
+            <AdaptationSet mimeType="video/mp4"><EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="10"/>
+                <Representation height="1080" id="preview"/></AdaptationSet>
+            <AdaptationSet mimeType="image/jpeg"><Representation height="2160" id="thumbs"/></AdaptationSet>
+            <AdaptationSet lang="fr">{fields}<Representation id="sound" codecs="mp4a.40.2" audioSamplingRate="48000" bandwidth="128000">
+                <BaseURL>a.m4a</BaseURL></Representation></AdaptationSet>
+            <AdaptationSet mimeType="application/mp4" codecs="stpp"><Representation bandwidth="9999999"/></AdaptationSet>
+            </Period></MPD>"#);
+        let mpd = dash::parse(&xml, &base).unwrap();
+        let (v, a) = mpd.choose(None, &[]).unwrap();
+        assert_eq!(v.id, "movie");
+        assert_eq!(a.unwrap().id, "sound");
+        assert_eq!(mpd.representations.iter().filter(|r| r.is_video()).count(), 1);
+    }
+    let xml = r#"<MPD><Period><AdaptationSet><Representation height="360" mimeType="video/mp4"/></AdaptationSet>
+        <AdaptationSet><Representation id="sound" bandwidth="64000"/><ContentComponent contentType="audio"/></AdaptationSet>
+        <AdaptationSet mimeType="application/ttml+xml"><Representation height="1080"/></AdaptationSet>
+        </Period></MPD>"#;
+    let mpd = dash::parse(xml, &base).unwrap();
+    let (v, a) = mpd.choose(None, &[]).unwrap();
+    assert_eq!(v.height, 360);
+    assert_eq!(a.unwrap().id, "sound");
+}
+
+const PATHS: &str = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360,PATHWAY-ID="a",STABLE-VARIANT-ID="show"
+expired/main
+#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360,PATHWAY-ID="b",STABLE-VARIANT-ID="show"
+backup/main
+"#;
+
+#[tokio::test]
+async fn hls_failover_uses_only_declared_equivalent_paths() {
+    let vod = b"#EXTM3U\n#EXTINF:1,\nsegment\n#EXT-X-ENDLIST\n";
+    for signed in [true, false] {
+        let master = if signed { PATHS.to_string() } else { PATHS.replace(",STABLE-VARIANT-ID=\"show\"", "") };
+        let (root, server) = serve(HashMap::from([
+            ("/master", vec![master.into_bytes()]), ("/backup/main", vec![vod.to_vec()]), ("/backup/segment", vec![b"ok".to_vec()]),
+        ])).await;
+        for browser in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let address = if browser { "expired/main" } else { "master" };
+            let mut job = HLSGrabber::new(&format!("{root}/{address}"), dir.path().join("movie.ts"), 1);
+            if browser { job.set_master_url(Some(format!("{root}/master"))); }
+            job.set_ts_to_mp4(false);
+            let saved = job.run().await;
+            if signed { assert_eq!(fs::read(saved.unwrap()).unwrap(), b"ok"); } else { assert!(saved.is_err()); }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn moved_hls_paths_keep_the_selected_identity_and_sequence() {
+    let before = PATHS.split("#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360,PATHWAY-ID=\"b\"").next().unwrap().replace("expired/", "old/");
+    let start = format!("{LL}#EXTINF:1,\nfirst\n");
+    let end = format!("{start}#EXTINF:1,\nsecond\n#EXT-X-ENDLIST");
+    for browser in [false, true] {
+        let (root, server) = serve(HashMap::from([
+            ("/master", vec![before.as_bytes().to_vec(), before.replace("old/", "new/").into_bytes()]),
+            ("/old/main", vec![start.as_bytes().to_vec(), vec![]]), ("/old/first", vec![b"A".to_vec()]),
+            ("/new/main", vec![end.as_bytes().to_vec()]), ("/new/second", vec![b"B".to_vec()]),
+        ])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let address = if browser { "old/main" } else { "master" };
+        let mut job = HLSGrabber::new(&format!("{root}/{address}"), dir.path().join("movie.ts"), 1);
+        if browser { job.set_master_url(Some(format!("{root}/master"))); }
+        job.set_ts_to_mp4(false);
+        job.set_record_live(true);
+        let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+        assert_eq!(fs::read(saved).unwrap(), b"AB");
+        assert!(job.take_notes().is_empty());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_second_verified_path_can_rescue_a_failed_backup_segment() {
+    let master = PATHS.replace("expired/main", "first/main") +
+        "#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360,PATHWAY-ID=\"c\",STABLE-VARIANT-ID=\"show\"\nlast/main\n";
+    let main = "#EXTM3U\n#EXTINF:1,\na\n#EXTINF:1,\n/expired/b\n#EXT-X-ENDLIST\n";
+    let (root, server) = serve(HashMap::from([
+        ("/master", vec![master.into_bytes()]), ("/first/main", vec![main.as_bytes().to_vec()]),
+        ("/first/a", vec![b"A".to_vec()]), ("/backup/main", vec![main.replace("/expired/b", "/expired/retry").into_bytes()]),
+        ("/last/main", vec![main.replace("/expired/b", "b").into_bytes()]), ("/last/b", vec![b"B".to_vec()]),
+    ])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&format!("{root}/master"), dir.path().join("movie.ts"), 2);
+    job.set_ts_to_mp4(false);
+    let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+    assert_eq!(fs::read(saved).unwrap(), b"AB");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_live_backup_already_known_can_survive_a_master_outage() {
+    let master = PATHS.replace("expired/main", "first/main");
+    let first = format!("{LL}#EXTINF:1,\na\n");
+    let last = format!("{first}#EXTINF:1,\nb\n#EXT-X-ENDLIST");
+    let (root, server) = serve(HashMap::from([
+        ("/master", vec![master.into_bytes(), vec![]]),
+        ("/first/main", vec![first.into_bytes(), vec![]]), ("/first/a", vec![b"A".to_vec()]),
+        ("/backup/main", vec![last.into_bytes()]), ("/backup/b", vec![b"B".to_vec()]),
+    ])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&format!("{root}/master"), dir.path().join("live.ts"), 1);
+    job.set_record_live(true);
+    job.set_ts_to_mp4(false);
+    let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+    assert_eq!(fs::read(saved).unwrap(), b"AB");
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_failed_vod_part_requires_a_matching_backup_timeline() {
+    let master = PATHS.replace("expired/main", "first/main");
+    let main = "#EXTM3U\n#EXTINF:1,\na\n#EXTINF:1,\n/expired/b\n#EXT-X-ENDLIST\n";
+    for matching in [true, false] {
+        let duration = if matching { 1 } else { 2 };
+        let backup = main.replace("/expired/b", "b").replace("#EXTINF:1,", &format!("#EXTINF:{duration},"));
+        let (root, server) = serve(HashMap::from([
+            ("/master", vec![master.as_bytes().to_vec()]), ("/first/main", vec![main.as_bytes().to_vec()]),
+            ("/first/a", vec![b"A".to_vec()]), ("/backup/main", vec![backup.into_bytes()]), ("/backup/b", vec![b"B".to_vec()]),
+        ])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = HLSGrabber::new(&format!("{root}/master"), dir.path().join("movie.ts"), 2);
+        job.set_ts_to_mp4(false);
+        let saved = job.run().await;
+        if matching { assert_eq!(fs::read(saved.unwrap()).unwrap(), b"AB"); } else { assert!(saved.is_err()); }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn dash_preserves_the_only_audio_when_containers_differ() {
+    if tools::locate("", "ffmpeg").is_none() || tools::locate("", "ffprobe").is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = HashMap::new();
+    for (name, input, codec) in [
+        ("/v.mp4", "color=c=green:s=96x64:r=10", "mpeg4"),
+        ("/a.webm", "anullsrc=r=48000:cl=stereo", "libopus"),
+    ] {
+        let path = dir.path().join(&name[1..]);
+        let mut cmd = tools::command("", "ffmpeg").unwrap();
+        cmd.args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", input, "-t", "1", "-c", codec]).arg(&path);
+        tools::capture(&mut cmd, 1024, 15, "FFmpeg").await.unwrap();
+        files.insert(name, vec![fs::read(path).unwrap()]);
+    }
+    let xml = br#"<MPD mediaPresentationDuration="PT1S"><Period>
+        <AdaptationSet mimeType="video/mp4"><Representation height="64"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet>
+        <AdaptationSet mimeType="audio/webm"><Representation codecs="opus"><BaseURL>a.webm</BaseURL></Representation></AdaptationSet>
+        </Period></MPD>"#;
+    files.insert("/show.mpd", vec![xml.to_vec()]);
+    let (root, server) = serve(files).await;
+    let job = HLSGrabber::new(&format!("{root}/show.mpd"), dir.path().join("movie.mp4"), 2);
+    let output = job.run().await.unwrap();
+    server.abort();
+    assert_eq!(output.extension().unwrap(), "mkv");
+    let mut probe = tools::command("", "ffprobe").unwrap();
+    probe.args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]).arg(output);
+    let result = String::from_utf8(tools::capture(&mut probe, 4096, 10, "FFprobe").await.unwrap()).unwrap();
+    assert!(result.contains("video") && result.contains("audio"), "{result}");
+}
+
+const SMOOTH: &str = r#"<SmoothStreamingMedia MajorVersion="2" Duration="20000000">
+<StreamIndex Type="video" Chunks="2" Url="levels({bitrate})/video({start time})">
+<QualityLevel Bitrate="500000" FourCC="H264" MaxWidth="320" MaxHeight="240" CodecPrivateData="0000000167640014acb20283f60220000003002000000601e285490000000168ebccb22c"/>
+<c t="0" d="10000000" r="2"/>
+</StreamIndex>
+<StreamIndex Type="audio" Language="en" Chunks="2" Url="levels({bitrate})/audio({start_time})">
+<QualityLevel Bitrate="96000" FourCC="AACL" SamplingRate="48000" Channels="2" CodecPrivateData="119056e500"/>
+<c t="0" d="10000000"/><c d="10000000"/>
+</StreamIndex>
+</SmoothStreamingMedia>"#;
+
+#[test]
+fn smooth_streams_use_media_templates_and_reject_protected_or_inconsistent_manifests() {
+    let base = Url::parse("https://cdn.example/lesson.ism/Manifest").unwrap();
+    let mpd = dash::parse(SMOOTH, &base).unwrap();
+    let (v, a) = mpd.choose(None, &[]).unwrap();
+    let audio = mpd.playlist(a.unwrap()).unwrap();
+    let video = mpd.playlist(v).unwrap();
+    assert_eq!(video.segments[1].url, "https://cdn.example/lesson.ism/levels(500000)/video(10000000)");
+    assert_eq!(audio.segments[0].url, "https://cdn.example/lesson.ism/levels(96000)/audio(0)");
+    assert_eq!(audio.durations_ms, [1000, 1000]);
+    assert!(video.smooth_header.is_some() && audio.smooth_header.is_some());
+    let shifted = SMOOTH.replace("t=\"0\"", "t=\"833333\"");
+    let mpd = dash::parse(&shifted, &base).unwrap();
+    let (v, a) = mpd.choose(None, &[]).unwrap();
+    let v = mpd.playlist(v).unwrap();
+    let a = mpd.playlist(a.unwrap()).unwrap();
+    assert!(v.segments[0].url.ends_with("video(833333)"));
+    assert!(v.segments[1].url.ends_with("video(10833333)"));
+    assert!(a.segments[1].url.ends_with("audio(10833333)"));
+    let live = SMOOTH.replace("Duration=", "IsLive=\"TRUE\" Duration=");
+    let mpd = dash::inspect(&live, &base).unwrap();
+    assert!(mpd.live);
+    assert!(mpd.recording_playlist(mpd.choose(None, &[]).unwrap().0).unwrap().live);
+    for bad in [
+        SMOOTH.replace("</SmoothStreamingMedia>", "<Protection/><x/></SmoothStreamingMedia>"),
+        SMOOTH.replace("r=\"2\"", "r=\"90000000\""),
+        SMOOTH.replace("H264", "unknown"), SMOOTH.replace("AACL", "unknown"),
+        SMOOTH.replace("levels(", "file:///private/levels("),
+        SMOOTH.replace("d=\"10000000\"", "d=\"0\""),
+    ] {
+        assert!(dash::inspect(&bad, &base).is_err());
+    }
+}
+
+#[tokio::test]
+async fn smooth_streaming_joins_real_h264_and_aac_fragments_without_a_remote_init() {
+    if tools::locate("", "ffmpeg").is_none() || tools::locate("", "ffprobe").is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    for b_frames in ["0", "2"] {
+        smooth_fixture(dir.path(), b_frames).await;
+    }
+}
+
+async fn smooth_fixture(dir: &std::path::Path, b_frames: &str) {
+    let root = dir.join(format!("lesson-{b_frames}.ism"));
+    let mut cmd = tools::command("", "ffmpeg").unwrap();
+    cmd.args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=duration=3:size=160x120:rate=24",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=3", "-c:v", "libx264", "-threads", "2",
+        "-bf", b_frames, "-af", "asetpts=PTS+1024", "-g", "24", "-keyint_min", "24", "-b:v", "500k",
+        // Keep the implicit zero origin in FFmpeg's manifest aligned with its fragment names for B-frames.
+        "-c:a", "aac", "-b:a", "96000", "-avoid_negative_ts", "disabled", "-f", "smoothstreaming", "-min_frag_duration", "1000000"]).arg(&root);
+    tools::capture(&mut cmd, 1024, 15, "FFmpeg").await.unwrap();
+    let mut files = HashMap::new();
+    let original = fs::read_to_string(root.join("Manifest")).unwrap();
+    let live = original.replace("<SmoothStreamingMedia ", "<SmoothStreamingMedia IsLive=\"TRUE\" ");
+    files.insert("/lesson.ism/Manifest".to_string(), vec![original.as_bytes().to_vec(), live.into_bytes(), original.into_bytes()]);
+    for folder in ["QualityLevels(500000)", "QualityLevels(96000)"] {
+        for entry in fs::read_dir(root.join(folder)).unwrap() {
+            let file = entry.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            if name.starts_with("Fragments(") {
+                files.insert(format!("/lesson.ism/{folder}/{name}"), vec![fs::read(file.path()).unwrap()]);
+            }
+        }
+    }
+    let (base, server) = serve_owned(files).await;
+    for (name, live) in [("lesson.mp4", false), ("live.mp4", true)] {
+        let mut job = HLSGrabber::new(&format!("{base}/lesson.ism/Manifest#height=120"), dir.join(format!("{b_frames}-{name}")), 2);
+        job.set_record_live(live);
+        let output = timeout(Duration::from_secs(12), job.run()).await.unwrap().unwrap();
+        check_smooth_output(&output).await;
+    }
+    server.abort();
+}
+
+async fn check_smooth_output(output: &std::path::Path) {
+    let mut probe = tools::command("", "ffprobe").unwrap();
+    probe.args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,duration,nb_read_frames", "-of", "json"]).arg(output);
+    let meta: serde_json::Value = serde_json::from_slice(&tools::capture(&mut probe, 4096, 10, "FFprobe").await.unwrap()).unwrap();
+    let tracks = meta["streams"].as_array().unwrap();
+    assert!(tracks.iter().any(|s| s["codec_name"] == "h264" && s["nb_read_frames"] == "72"), "{meta}");
+    assert!(tracks.iter().any(|s| s["codec_name"] == "aac" && s["duration"].as_str().unwrap().parse::<f64>().unwrap() > 2.95), "{meta}");
+    let mut decode = tools::command("", "ffmpeg").unwrap();
+    decode.args(["-v", "error", "-xerror", "-nostdin", "-i"]).arg(output).args(["-f", "null", "-"]);
+    tools::capture(&mut decode, 1024, 10, "FFmpeg").await.unwrap();
 }

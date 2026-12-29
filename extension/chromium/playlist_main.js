@@ -9,7 +9,7 @@
   const sent = new Map();
   const revisions = new Map();
   let requestNumber = 0;
-  let reading = 0;
+  let reading = 0, blobReads = 0, eventStreams = 0;
   window.addEventListener?.("pagehide", clear);
 
   function address(value) {
@@ -49,18 +49,139 @@
     if (cache.size > max) cache.delete(cache.keys().next().value);
   }
 
+  // A completed, unencrypted single-file HLS stream can be saved from
+  // the MP4 itself. Confirm a contiguous map and all media ranges here.
+  // The worker still has to verify the video track and exact file size.
+  function inlineMovie(lines, base, output, fields) {
+    if (!lines.includes("#EXT-X-ENDLIST") || lines.some(s => /^#EXT-X-(?:GAP|PART|SKIP|DISCONTINUITY|DEFINE|STREAM-INF)\b/.test(s))) return;
+    let file, end = 0, segments = 0, pending = false, range = "";
+    function extend(value) {
+      const m = /^(\d+)(?:@(\d+))?$/.exec(value || "");
+      if (!m || !+m[1] || m[2] != null && +m[2] !== end || !end && m[2] == null) return false;
+      end += +m[1];
+      return Number.isSafeInteger(end);
+    }
+    for (const line of lines) {
+      if (line.startsWith("#EXT-X-MAP:")) {
+        if (file || pending || line.length > 16384) return;
+        const attrs = fields(line);
+        file = resolve(attrs.URI, base);
+        if (!file || file === base || !extend(attrs.BYTERANGE)) return;
+      } else if (line.startsWith("#EXTINF:")) {
+        if (!file || pending) return;
+        pending = true;
+      } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
+        if (!pending || range) return;
+        range = line.slice(17);
+      } else if (line && !line.startsWith("#")) {
+        if (!pending || resolve(line, base) !== file || !extend(range)) return;
+        segments++;
+        range = "";
+        pending = false;
+      }
+    }
+    if (!pending && segments && output.size < 16) output.set(file, { url: file, mime: "video/mp4", fullBytes: end, time: Date.now() });
+  }
+
+  // Inline masters have no retrievable URL of their own. Offer their
+  // declared HTTP renditions for manual checking, never the JSON endpoint,
+  // isolated segments, key URIs, or data/blob addresses.
+  function inlineMaster(value, base, output) {
+    if (typeof value !== "string" || value.length > JSON_LIMIT) return;
+    let body = value.trim();
+    if (/^data:/i.test(body)) {
+      const header = /^data:(?:application|audio)\/(?:vnd\.apple\.|x-)?mpegurl(?:;charset=[\w-]+)?(;base64)?,/i.exec(body);
+      if (!header) return;
+      try {
+        const payload = decodeURIComponent(body.slice(header[0].length));
+        body = header[1] ? new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0))) : payload;
+      } catch { return; }
+    }
+    if (!/^#EXTM3U(?:\s|$)/.test(body.trimStart()) ||
+        /^[ \t]*#EXT-X-(?:(?:SESSION-)?KEY:|IMAGES-ONLY|I-FRAMES-ONLY)/m.test(body)) return;
+    const lines = body.split(/\r?\n/).map(line => line.trim());
+    const groups = new Map();
+    // An addressless master cannot be opened by the desktop to look up a
+    // companion later. Carry its default audio through the same user check.
+    const fields = line => Object.fromEntries(Array.from(line.slice(line.indexOf(":") + 1)
+      .matchAll(/(?:^|,)\s*([\w-]+)\s*=\s*(?:"([^"]*)"|([^,]*))/g), m => [m[1], m[2] ?? m[3].trim()]));
+    if (!lines.some(s => s.startsWith("#EXT-X-STREAM-INF:"))) return inlineMovie(lines, base, output, fields);
+    for (const line of lines) {
+      if (!line.startsWith("#EXT-X-MEDIA:") || line.length > 16384) continue;
+      const row = fields(line), id = row["GROUP-ID"];
+      if (row.TYPE !== "AUDIO" || !id || groups.size >= 64 && !groups.has(id)) continue;
+      const current = groups.get(id);
+      if (!current || row.DEFAULT === "YES" || current.DEFAULT !== "YES" && row.URI == null) groups.set(id, row);
+    }
+    let pending;
+    for (const line of lines) {
+      if (output.size >= 16) break;
+      if (!line) continue;
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+        const row = line.length <= 16384 ? fields(line) : null;
+        pending = row && (!row.CODECS || row.RESOLUTION || row.VIDEO ||
+          !row.CODECS.split(",").every(c => /^(?:mp4a|ac-3|ec-3|opus|vorbis|flac|alac|mp3)(?:\.|$)/i.test(c.trim()))) ? row : null;
+      } else if (!line.startsWith("#")) {
+        const row = pending;
+        pending = null;
+        const url = row && !line.includes("{$") && resolve(line, base);
+        if (!url || url === base) continue;
+        const group = groups.get(row.AUDIO);
+        if (row.AUDIO && !group) continue;
+        const audio = group?.URI && !group.URI.includes("{$") && resolve(group.URI, base);
+        if (group?.URI != null && (!audio || audio === url || audio === base)) continue;
+        output.set(url, { url, mime: "application/vnd.apple.mpegurl", ...(audio && { audio }), time: Date.now() });
+      }
+    }
+  }
+
+  function xmlSources(text, base) {
+    if (typeof text !== "string" || text.length > JSON_LIMIT || /<!DOCTYPE|<!ENTITY|<(?:\w+:)?(?:Protection|ContentProtection|DRM)\b/i.test(text)) return;
+    const xml = text.replace(/<!--[\s\S]*?-->/g, "").trimStart().replace(/^<\?xml[^>]*>/i, "").trimStart();
+    const smil = /^<(?:\w+:)?smil\b/i.test(xml);
+    if (!smil && !/^<(?:\w+:)?playlist\b[^>]*\bxmlns(?::\w+)?\s*=\s*["']https?:\/\/xspf\.org\/ns\/0\/["']/i.test(xml)) return;
+    const decode = s => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    const links = [];
+    if (smil) {
+      const mediaBase = /<(?:\w+:)?(?:meta|base)\b[^>]{0,8192}?\s(?:base|href)\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
+      if (mediaBase) {
+        base = resolve(decode(mediaBase[1] ?? mediaBase[2]), base);
+        if (!base) return;
+      }
+      for (const tag of xml.matchAll(/<(?:\w+:)?(?:video|ref)\b([^>]{1,16384})>/ig)) {
+        const attrs = Object.fromEntries(Array.from(tag[1].matchAll(/\s(src|type)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi),
+          m => [m[1].toLowerCase(), decode(m[2] ?? m[3])]));
+        if (attrs.src && !/^audio\//i.test(attrs.type || "")) links.push(attrs);
+        if (links.length >= 16) break;
+      }
+    } else {
+      const tracks = /<(?:\w+:)?trackList\b[^>]*>([\s\S]*?)<\/(?:\w+:)?trackList>/i.exec(xml)?.[1];
+      if (!tracks) return;
+      for (const track of tracks.matchAll(/<(?:\w+:)?track\b[^>]*>([\s\S]*?)<\/(?:\w+:)?track>/gi)) {
+        const location = /<(?:\w+:)?location\b[^>]*>\s*(?:<!\[CDATA\[([\s\S]{1,8192}?)\]\]>|([^<]{1,8192}))\s*<\/(?:\w+:)?location>/i.exec(track[1]);
+        if (location) links.push({ src: location[1] ?? decode(location[2].trim()) });
+        if (links.length >= 16) break;
+      }
+    }
+    readConfig({ sources: links }, base);
+    return true;
+  }
+
   function configuration(data, base, output, paths) {
-    const direct = /^(?:file|src|url|contentUrl|video_?url|hls_?url|dash_?url|playback_?url|manifest_?url|mp4|hls|dash|progressive)$/i;
+    const direct = /^(?:file|src|url|contentUrl|video_?url|hls_?url|dash_?url|playback_?url|manifest_?url|mp4|hls|dash|progressive|manifest)$/i;
     // A lesson, edge or other container can have unrelated links. Recurse
     // through it without granting a bare "url" the status of a video.
     const wrappers = /^(?:data|props|pageProps|config|results?|payload|courses?|lessons?|modules?|chapters?|lectures?|episodes?|items?|edges?|nodes?|attributes|viewer)$/i;
+    const quality = /^(?:\d{2,4}p?(?:\d{2})?|[248]k|uhd|fhd|hd|sd|high|medium|low|original|auto)$/i;
     const groups = /^(?:(?:video|lesson|media)_?player|video_?sources?|player|playerConfig|media|videos?|sources?|playback|stream(?:s|ingData)?|formats|files|playlist|renditions|variants|hls|dash|progressive)$/i;
     // GraphQL fields can name the operation (getLesson, videoById).
     // A lesson wrapper still cannot nominate a bare URL as a video.
     const operation = /^(?:get|fetch|find|load|query)?_?(video|player|playback|lesson|lecture|module|course|episode|recording|chapter|clip)s?(?:_?by_?(?:id|uuid|slug|key))?$/i;
     let remaining = 192;
     function add(value, type) {
-      if (typeof value !== "string" || !value.trim() || value.length > 8192 || output.size >= 16) return;
+      if (typeof value !== "string" || !value.trim() || output.size >= 16) return;
+      if (/^\s*(?:#EXTM3U|data:)/i.test(value)) return inlineMaster(value, base, output);
+      if (value.length > 8192 || /^\s*</.test(value)) return;
       let url;
       try { url = address(new URL(value, base).href); } catch { return; }
       if (!url || url === base) return;
@@ -68,8 +189,9 @@
       const mime = ({ hls: "application/vnd.apple.mpegurl", dash: "application/dash+xml",
         mp4: "video/mp4", webm: "video/webm" })[label] || label;
       if (typeof mime !== "string") return;
-      if (!/\.(?:m3u8?|mpd|m4v|mp4|webm|mov|mkv|ogv)(?:$|\?)/i.test(url.split("?")[0]) &&
-          !/^(?:video\/(?:mp4|webm|ogg|quicktime)|application\/(?:dash\+xml|vnd\.apple\.mpegurl|x-mpegurl))$/.test(mime)) return;
+      if (/^(?:audio|image|text)\//i.test(mime)) return;
+      if (!/(?:\.(?:m3u8?|mpd|ismc|m4v|mp4|webm|mov|mkv|ogv)|\.isml?\/manifest)\/?$/i.test(url.split("?")[0]) &&
+          !/^(?:video\/(?:mp4|webm|ogg|quicktime)|application\/(?:dash\+xml|vnd\.ms-sstr\+xml|vnd\.apple\.mpegurl|x-mpegurl))$/.test(mime)) return;
       output.set(url, { url, mime: mime.slice(0, 96), time: Date.now() });
     }
     function visit(obj, depth, video) {
@@ -91,11 +213,11 @@
           add(value, type || (/^(?:hls|dash|mp4)(?:_?url)?$/i.test(key) ? key.replace(/_?url$/i, "") : ""));
         } else if (value && typeof value === "object") {
           const op = key.length <= 64 && operation.exec(key);
-          const group = groups.test(key) || op && /^(?:video|player|playback|clip|recording)$/i.test(op[1]);
+          const group = groups.test(key) || video && quality.test(key) || op && /^(?:video|player|playback|clip|recording)$/i.test(op[1]);
           if (group || op || wrappers.test(key)) {
             visit(value, depth + 1, group || video && /^(?:edges?|nodes?|items?|attributes|data)$/i.test(key));
           }
-        } else if (groups.test(key)) {
+        } else if (groups.test(key) || video && quality.test(key)) {
           visit(value, depth + 1, true);
         }
       }
@@ -142,6 +264,106 @@
     } catch {}
   }
 
+  const configEndpoint = url => /(?:player|config|playback|video|stream|manifest|source|media|playlist|watch|episode|course|lecture|lesson|graphql|\/gql\b|\/resolve\/?$)/i.test(new URL(url).pathname);
+  const streaming = mode => ["multipart", "events", "ndjson", "sequence"].includes(mode);
+  // Parse one bounded record at a time, including GraphQL patches. Never
+  // keep the original event, request body, credentials or event history.
+  function streamConfig(mode, mime, url) {
+    if (mode === "multipart") return multipart(mime, url);
+    const paths = new Map(), page = location.href;
+    let pending = "", data = [], event = "", count = 0, size = 0, lines = 0;
+    let sequenceStarted = false, attempts = 0;
+    function record(value) {
+      if (!value.trim()) return true;
+      if (++count > 24) return false;
+      readConfig(value, url, paths);
+      return count < 24;
+    }
+    return (text, done) => {
+      size += text.length;
+      if (size > JSON_LIMIT || location.href !== page) return false;
+      if (mode === "sequence") {
+        // RFC 7464 permits pretty-printed objects. A trailing LF can
+        // complete a record while a player keeps the connection open.
+        const records = text.split("\x1e");
+        if (sequenceStarted) pending += records[0];
+        if (records.length > 8192) return false;
+        for (let i = 1; i < records.length; i++) {
+          if (sequenceStarted && !record(pending)) return false;
+          sequenceStarted = true;
+          pending = records[i];
+        }
+        if (done) return record(pending);
+        if (pending.endsWith("\n") && /[}\]]$/.test(pending.trimEnd()) && ++attempts <= 48) {
+          try {
+            const parsed = JSON.parse(pending);
+            pending = "";
+            readConfig(parsed, url, paths);
+            if (++count >= 24) return false;
+          } catch {} // An inner object can end with LF before the outer one.
+        }
+        return true;
+      }
+      const records = (pending + text).split("\n");
+      pending = done ? "" : records.pop();
+      for (const raw of records) {
+        if (++lines > 8192) return false;
+        const line = raw.replace(/\r$/, "");
+        if (mode !== "events") {
+          if (!record(line)) return false;
+        } else if (!line) {
+          if (event === "complete") return false;
+          if ((!event || /^(?:message|next|data|video|player|playback)$/.test(event)) && !record(data.join("\n"))) return false;
+          data = [];
+          event = "";
+        } else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        else if (line.startsWith("event:")) event = line.slice(6).trim();
+      }
+      return true;
+    };
+  }
+
+  // Native EventSource bypasses fetch and XHR. Attach only to a player
+  // channel the page already opened and detach after a short sample.
+  try {
+    if (typeof window.EventSource === "function") {
+      window.EventSource = new Proxy(window.EventSource, {
+        construct(native, args, target) {
+          const stream = Reflect.construct(native, args, target);
+          try {
+            const url = address(stream.url);
+            if (!url || !configEndpoint(url) || eventStreams >= 4) return stream;
+            const page = location.href, paths = new Map();
+            const names = ["message", "next", "data", "video", "player", "playback"];
+            let total = 0, count = 0, stopped = false;
+            function stop() {
+              if (stopped) return;
+              stopped = true;
+              eventStreams--;
+              clearTimeout(timer);
+              paths.clear();
+              for (const name of names) stream.removeEventListener(name, read);
+              stream.removeEventListener("complete", stop);
+              window.removeEventListener("pagehide", stop);
+            }
+            function read(e) {
+              if (page !== location.href || typeof e.data !== "string" || (total += e.data.length) > JSON_LIMIT) return stop();
+              readConfig(e.data, url, paths);
+              if (++count >= 24) stop();
+            }
+            const timer = setTimeout(stop, 10000);
+            eventStreams++;
+            observe(stream, "close", stop);
+            for (const name of names) stream.addEventListener(name, read);
+            stream.addEventListener("complete", stop);
+            window.addEventListener("pagehide", stop);
+          } catch {}
+          return stream;
+        },
+      });
+    }
+  } catch {}
+
   // Keep one bounded, incomplete MIME part. Parse a JSON part as soon
   // as the next boundary arrives, even if the player keeps streaming.
   function multipart(mime, url) {
@@ -185,14 +407,29 @@
     if (scope !== location.href) clear();
     let left = JSON_LIMIT, count = 0;
     const output = new Map();
-    const selector = 'script[type="application/json" i], video[data-setup], video-js[data-setup], [data-player-config]';
+    const selector = 'script[type="application/json" i], video[data-setup], video-js[data-setup], video[data-plyr-config], video[data-sources], [data-player-config]';
     for (const node of document.querySelectorAll(selector)) {
       if (count++ >= 20 || left <= 0 || output.size >= 16) break;
+      if (node.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
       const text = node.localName === "script" ? node.textContent :
-        node.getAttribute("data-setup") || node.getAttribute("data-player-config");
+        node.getAttribute("data-setup") || node.getAttribute("data-player-config") || node.getAttribute("data-plyr-config") || node.getAttribute("data-sources");
       if (!text || text.length > left) continue;
       left -= text.length;
-      try { configuration(JSON.parse(text), document.baseURI, output); } catch {}
+      try {
+        const value = JSON.parse(text);
+        configuration(node.localName === "video" && node.getAttribute("data-sources") === text ? { sources: value } : value,
+          document.baseURI, output);
+      } catch {}
+    }
+    const inline = document.querySelectorAll('video[src^="data:" i], video > source[src^="data:" i], video[data-hls], script[type="application/vnd.apple.mpegurl" i], script[type="application/x-mpegurl" i]');
+    for (let i = 0; i < Math.min(inline.length, 16); i++) {
+      const node = inline[i];
+      if (node.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
+      const raw = node.localName === "script" ? node.textContent : node.getAttribute("data-hls") || node.getAttribute("src");
+      if (raw && raw.length <= left) {
+        left -= raw.length;
+        inlineMaster(raw, document.baseURI, output);
+      }
     }
     for (const [key, entry] of sources) {
       if (Date.now() - entry.time < 120000) output.set(key, entry);
@@ -220,8 +457,12 @@
     if (/\.(?:ts|m4s|cmfv|cmfa|m4f|vtt|srt|ttml|key)$/i.test(path)) return "";
     if (status === 200 && !(Number(length) > JSON_LIMIT)) {
       if (type === "multipart/mixed" && graphEndpoint(url)) return "multipart";
-      if (/^application\/(?:[a-z0-9.-]+\+)?json$/.test(type) &&
-          /(?:player|config|playback|video|stream|manifest|source|media|playlist|watch|episode|course|lecture|lesson|graphql|\/gql\b|\/resolve\/?$)/i.test(new URL(url).pathname)) return "json";
+      if (configEndpoint(url)) {
+        if (/^application\/(?:[a-z0-9.-]+\+)?json$/.test(type)) return "json";
+        if (/^application\/(?:x-)?ndjson$/.test(type)) return "ndjson";
+        if (type === "application/json-seq") return "sequence";
+        if (type === "text/event-stream") return "events";
+      }
     }
     if (/^(?:(?:application|binary)\/octet-stream|application\/(?:mp4|force-download))?$/.test(type) &&
         (!/\.[a-z0-9]{1,5}$/i.test(path) || /\.(?:bin|dat|php|asp|aspx|ashx|cgi|jsp|do|svc)$/i.test(path)) &&
@@ -264,18 +505,93 @@
     return ["ftyp", "moov", "mdat", "free", "skip", "wide", "uuid"].includes(String.fromCharCode(...bytes.subarray(4, 8)));
   }
 
+  function legacyPrefix(bytes) {
+    const tag = String.fromCharCode(...bytes.subarray(0, 4));
+    return tag === "RIFF" && String.fromCharCode(...bytes.subarray(8, 12)) === "AVI " ||
+      tag === "FLV\x01" || tag === "\0\0\x01\xba" || bytes[0] === 0x47;
+  }
+
+  // A sync byte alone can be random data. Require a transport program
+  // map declaring a video stream and a video PES on the declared PID.
+  function transportVideo(bytes, size) {
+    if (!size || size % 188 || bytes.length < 188 * 8) return false;
+    let map = -1, video = -1, seen = false;
+    for (let i = 0; i + 188 <= bytes.length; i += 188) {
+      if (bytes[i] !== 0x47 || bytes[i + 1] & 0x80 || bytes[i + 3] & 0xc0) return false;
+      const flags = (bytes[i + 3] >> 4) & 3;
+      if (!flags) return false;
+      if (!(bytes[i + 1] & 0x40) || flags === 2) continue;
+      const pid = ((bytes[i + 1] & 31) << 8) | bytes[i + 2];
+      let p = i + 4 + (flags === 3 ? bytes[i + 4] + 1 : 0);
+      if (p + 4 >= i + 188) continue;
+      if (pid === video && !bytes[p] && !bytes[p + 1] && bytes[p + 2] === 1 && (bytes[p + 3] & 0xf0) === 0xe0) seen = true;
+      if (pid !== 0 && pid !== map) continue;
+      p += 1 + bytes[p];
+      if (p + 12 >= i + 188) continue;
+      const end = p + 3 + ((bytes[p + 1] & 15) << 8 | bytes[p + 2]) - 4;
+      if (end + 4 > i + 188) continue;
+      if (pid === 0 && bytes[p] === 0) {
+        for (let j = p + 8; j + 4 <= end; j += 4) {
+          if (bytes[j] || bytes[j + 1]) { map = ((bytes[j + 2] & 31) << 8) | bytes[j + 3]; break; }
+        }
+      } else if (pid === map && bytes[p] === 2) {
+        let j = p + 12 + ((bytes[p + 10] & 15) << 8 | bytes[p + 11]);
+        while (j + 5 <= end) {
+          if ([1, 2, 16, 27, 36, 51].includes(bytes[j])) video = ((bytes[j + 1] & 31) << 8) | bytes[j + 2];
+          j += 5 + ((bytes[j + 3] & 15) << 8 | bytes[j + 4]);
+        }
+      }
+    }
+    return seen;
+  }
+
+  function legacySignature(bytes, size) {
+    if (bytes.length < 32 || !legacyPrefix(bytes)) return "";
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes[0] === 0x47) return transportVideo(bytes, size) ? "video/mp2t" : "";
+    if (bytes[0] === 0x46) {
+      if (!(bytes[4] & 1) || bytes[4] & ~5) return "";
+      let p = view.getUint32(5);
+      if (p < 9 || p + 4 > bytes.length || view.getUint32(p) !== 0) return "";
+      p += 4;
+      for (let n = 0; n < 128 && p + 16 <= bytes.length; n++) {
+        const kind = bytes[p], length = view.getUint32(p) & 0xffffff;
+        if (![8, 9, 18].includes(kind) || !length || size && p + 15 + length > size) return "";
+        if (kind === 9 && length > 4 && [1, 2, 3, 4].includes(bytes[p + 11] >> 4) &&
+            (bytes[p + 11] & 15) >= 1 && (bytes[p + 11] & 15) <= 7) return "video/x-flv";
+        p += 15 + length;
+      }
+      return "";
+    }
+    const head = new TextDecoder("latin1").decode(bytes);
+    if (head.startsWith("RIFF")) {
+      const extent = view.getUint32(4, true) + 8;
+      if (extent < 128 || size && extent > size || head.slice(12, 16) !== "LIST" || head.slice(20, 24) !== "hdrl") return "";
+      const end = 20 + view.getUint32(16, true);
+      if (end > extent || end > bytes.length) return "";
+      const header = head.slice(24, end);
+      return header.includes("avih") && /strh[\s\S]{4}vids/.test(header) && head.indexOf("movi", end) >= 0 ? "video/x-msvideo" : "";
+    }
+    return /\x00\x00\x01[\xe0-\xef]/.test(head) && head.includes("\x00\x00\x01\xb3") ? "video/mpeg" : "";
+  }
+
   function binarySignature(bytes, size, tail) {
     if (bytes.length < 12) return "";
     const mp4 = movieStart(bytes);
     const webm = bytes[0] === 26 && bytes[1] === 69 && bytes[2] === 223 && bytes[3] === 163;
-    if (!mp4 && !webm) return "";
+    if (!mp4 && !webm) return legacySignature(bytes.subarray(0, HEAD), size);
     const head = new TextDecoder("latin1").decode(bytes);
     if (/(?:encv|enca|pssh|schm.{4}(?:cenc|cbcs))/.test(head)) return "";
     if (webm) return !head.split("\x1fC\u00b6u")[0].includes("\x50\x35") && /webm|matroska/.test(head) && /V_(?:VP[89]|AV1|MPEG)/.test(head) &&
-      head.includes("\x1fC\u00b6u") ? "video/webm" : "";
+      head.includes("\x1fC\u00b6u") ? (head.includes("matroska") ? "video/x-matroska" : "video/webm") : "";
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let movie = false, payload = false;
     for (let i = 0, n = 0; i + 8 <= bytes.length && n++ < 32;) {
+      // A zero-size final mdat extends to EOF, including when a
+      // chunked response has no Content-Length. Require actual data.
+      if (!size && movie && view.getUint32(i) === 0 && head.slice(i + 4, i + 8) === "mdat" && i + 8 < bytes.length) {
+        return "video/mp4";
+      }
       const box = boxAt(view, i, size ? size - i : 0);
       if (!box) return "";
       const type = head.slice(i + 4, i + 8);
@@ -388,7 +704,7 @@
       const tail = {};
       const mime = binarySignature(bytes.subarray(0, INDEX_LIMIT), Number(length), tail);
       if (range) joinRanges(request, url, range, bytes, tail.offset);
-      if (mime) {
+      if (mime && !(mime === "video/mp2t" && (range || parentsOf(url) !== undefined || parentsOf(request) !== undefined))) {
         videoSignature(request, url, mime);
         return;
       }
@@ -409,7 +725,7 @@
     if (/^(?:application|audio)\/(?:x-|vnd\.apple\.)?mpegurl$/.test(type) ||
         type === "application/dash+xml" || type === "video/vnd.mpeg.dash.mpd") return true;
     if (/^video\/|^audio\//.test(type)) return /\.(?:m3u8?|mpd)$/i.test(path);
-    if (/^(?:text\/(?:plain|xml)|application\/xml)$/.test(type)) return true;
+    if (/^(?:text\/(?:plain|xml)|application\/(?:xml|smil(?:\+xml)?|xspf\+xml|vnd\.ms-sstr\+xml))$/.test(type) || /\.(?:smil|smi|xspf)$/i.test(path)) return true;
     if (/^(?:application\/octet-stream|binary\/octet-stream)?$/.test(type)) {
       return !/\.(?:mp4|webm|mov|m4a|aac|mp3|ogg|png|jpe?g|gif|pdf|zip|json|js|css)$/i.test(path);
     }
@@ -429,7 +745,7 @@
   // segment query strings, unrelated XML elements, comments and titles.
   function compact(text, base) {
     const head = text.slice(0, 2048).trimStart();
-    if (/^#EXTM3U(?:\s|$)/.test(head) && /^#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE|PART-INF|ENDLIST|I-FRAME-STREAM-INF)\b/m.test(text)) {
+    if (/^#EXTM3U(?:\s|$)/.test(head) && /^#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE|PART-INF|ENDLIST|I-FRAME-STREAM-INF|IMAGE-STREAM-INF|I-FRAMES-ONLY|IMAGES-ONLY)\b/m.test(text)) {
       const lines = ["#EXTM3U"];
       const liveKey = fullPlaylist(base);
       const prior = liveMaps.get(liveKey);
@@ -446,6 +762,8 @@
           variant = false;
         } else if (line.startsWith("#EXT-X-DEFINE:")) {
           lines.push(line);
+        } else if (/^#EXT-X-(?:I-FRAME|IMAGE)-STREAM-INF:/.test(line)) {
+          lines.push(line.split(":")[0] + ":");
         } else if (/^#EXT-X-STREAM-INF:/.test(line)) {
           variant = true;
           lines.push(line);
@@ -475,7 +793,7 @@
           lines.push(redacted);
         } else if (line === "#EXT-X-DISCONTINUITY") lines.push(line);
         else if (/^#EXTINF:/.test(line)) lines.push(line.split(",")[0] + ",");
-        else if (/^#EXT-X-(?:ENDLIST|PLAYLIST-TYPE|TARGETDURATION|BYTERANGE|MEDIA-SEQUENCE|PART-INF|GAP)\b/.test(line)) lines.push(line);
+        else if (/^#EXT-X-(?:ENDLIST|PLAYLIST-TYPE|TARGETDURATION|BYTERANGE|MEDIA-SEQUENCE|PART-INF|GAP|I-FRAMES-ONLY|IMAGES-ONLY)\b/.test(line)) lines.push(line);
         if (lines.length > 16000) return "";
       }
       // Keep private map queries in the page. Signal a changed header
@@ -507,12 +825,34 @@
       return lines.filter(line => !line.startsWith("#EXT-X-DEFINE:") || used.has(keyOf(line))).join("\n");
     }
     const xml = head.replace(/^<\?xml[^>]*>/i, "").replace(/<!--[\s\S]*?-->/g, "").trimStart();
+    if (/^<(?:\w+:)?SmoothStreamingMedia\b/.test(xml) && !/<!DOCTYPE|<!ENTITY/i.test(text)) {
+      const out = [];
+      for (const m of text.replace(/<!--[\s\S]*?-->/g, "").matchAll(/<(\/?)(?:\w+:)?(SmoothStreamingMedia|StreamIndex|QualityLevel|ProtectionHeader|Protection|ContentProtection|c)\b([^>]*)>/g)) {
+        const [, close, tag, attrs] = m;
+        if (tag === "c") {
+          if (!close && out.at(-1) !== "<c/>") out.push("<c/>");
+        } else if (/Protection/.test(tag)) {
+          if (!close) out.push("<Protection/>");
+        } else if (close) out.push("</" + tag + ">");
+        else {
+          const fields = attrs.match(/\s(?:Duration|TimeScale|IsLive|Type|Language|Bitrate|FourCC|MaxWidth|MaxHeight)\s*=\s*(?:"[\w.-]{0,64}"|'[\w.-]{0,64}')/g);
+          out.push("<" + tag + (fields || []).join("") + (attrs.endsWith("/") ? "/>" : ">"));
+        }
+        if (out.length > 1024) return "";
+      }
+      return out.join("");
+    }
     if (!/^<(?:\w+:)?MPD(?:\s|>)/.test(xml) || /<!DOCTYPE/i.test(text)) return "";
     const result = [];
     const clean = text.replace(/<!--[\s\S]*?-->/g, "");
-    for (const match of clean.matchAll(/<(\/?)(?:\w+:)?(MPD|Period|AdaptationSet|Representation|Role|Viewpoint|Label|BaseURL|ContentProtection|SegmentTemplate|SegmentList)\b([^>]*)>/g)) {
+    for (const match of clean.matchAll(/<(\/?)(?:\w+:)?(MPD|Period|AdaptationSet|Representation|Role|Viewpoint|Label|BaseURL|ContentProtection|SegmentTemplate|SegmentList|EssentialProperty|SupplementalProperty|ContentComponent)\b([^>]*)>/g)) {
       const [, end, name, attrs] = match;
-      if (name === "BaseURL") {
+      if (name === "EssentialProperty" || name === "SupplementalProperty") {
+        // Forward the marker, never unrelated descriptor attributes.
+        if (!end && /\sschemeIdUri\s*=\s*["']https?:\/\/dashif\.org\/guidelines\/(?:trickmode|thumbnail_tile)\/?["']/i.test(attrs)) {
+          result.push('<EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode"/>');
+        }
+      } else if (name === "BaseURL") {
         // The worker only needs to know that mirrors exist. Keep their
         // addresses and all template URLs inside the page.
         if (!end) result.push("<BaseURL/>");
@@ -524,7 +864,7 @@
         }
       } else if (end) result.push("</" + name + ">");
       else {
-        const fields = attrs.match(/\s(?:type|start|duration|mediaPresentationDuration|contentType|mimeType|width|height|bandwidth|codecs|lang|value|endNumber)\s*=\s*(?:"[^"]*"|'[^']*')/g);
+        const fields = attrs.match(/\s(?:type|start|duration|mediaPresentationDuration|contentType|mimeType|width|height|bandwidth|codecs|lang|value|endNumber|audioSamplingRate)\s*=\s*(?:"[^"]*"|'[^']*')/g);
         result.push("<" + name + (name === "ContentProtection" ? "" : (fields || []).join("")) + (attrs.endsWith("/") ? "/>" : ">"));
       }
       if (result.length > 4000) return "";
@@ -568,6 +908,23 @@
   }
 
   function linkSegments(text, base, request) {
+    if (/<(?:\w+:)?SmoothStreamingMedia\b/.test(text.slice(0, 2048))) {
+      if (/<(?:\w+:)?(?:Protection|ProtectionHeader|ContentProtection)\b|<!DOCTYPE/i.test(text)) return;
+      const patterns = [];
+      for (const m of text.matchAll(/<(?:\w+:)?StreamIndex\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?StreamIndex>/g)) {
+        if (!/\sType\s*=\s*["']video["']/i.test(m[1])) continue;
+        const path = /\sUrl\s*=\s*["']([^"']{1,4096})["']/i.exec(m[1])?.[1];
+        if (!path || path.includes("__klippo_num__")) continue;
+        for (const q of m[2].matchAll(/<(?:\w+:)?QualityLevel\b[^>]*\sBitrate\s*=\s*["'](\d{1,10})["']/g)) {
+          const url = resolve(path.replace(/&amp;/g, "&").replace(/\{bitrate\}/ig, q[1])
+            .replace(/\{start[ _]?time\}/ig, "__klippo_num__"), base);
+          const parts = url.split("__klippo_num__");
+          if (parts.length === 2 && patterns.length < 96) patterns.push(parts);
+        }
+      }
+      bounded(templates, base, patterns, 12);
+      return;
+    }
     if (!text.startsWith("#EXTM3U")) return linkDash(text, base);
     base = fullPlaylist(base);
     request = fullPlaylist(request);
@@ -626,12 +983,12 @@
   // anything. Only an exact URL or a bounded numeric substitution qualifies.
   function linkDash(text, base) {
     if (!/<(?:\w+:)?MPD\b/.test(text) || /<(?:\w+:)?ContentProtection\b|<!DOCTYPE/i.test(text)) return;
-    const patterns = [], stack = [];
+    const patterns = [], stack = [], pending = [];
     let entries = 0;
     const xml = s => s.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
     const bases = node => node?.bases ?? node?.inherited ?? [base];
     function register(value, node, location) {
-      if (!value || value.length > 8192 || node.audio || !location ||
+      if (!value || value.length > 8192 || !location ||
           (node.id?.length || 0) > 256 || (node.bandwidth?.length || 0) > 32 ||
           value.includes("__klippo_num__") || value.split("$", 19).length > 17) return;
       const url = resolve(value.replace(/\$(RepresentationID|Bandwidth|Number|Time)(?:%0(\d{1,2})d)?\$/g, (all, key, width) => {
@@ -641,15 +998,16 @@
       }), location);
       if (!url || /\$[\w%]+\$/.test(url)) return;
       const parts = url.split("__klippo_num__");
-      if (parts.length === 1) link(url, base, entries++ < 12);
-      else if (parts.length === 2 && patterns.length < 96) patterns.push(parts);
+      // Descriptors may appear after the affected representation.
+      // Defer linking until the containing adaptation set is complete.
+      if (parts.length <= 2 && pending.length < 8000) pending.push({ parts, node });
     }
     // Track inherited BaseURL and SegmentTemplate declarations per scope.
     // Ignore unsupported XML and audio rather than matching a loose suffix.
     let count = 0;
     const source = text.replace(/<!--[\s\S]*?-->/g, "");
-    for (const m of source.matchAll(/<(\/?)(?:\w+:)?(MPD|Period|AdaptationSet|Representation|BaseURL|SegmentTemplate|SegmentURL|SegmentBase)\b([^>]*)>([^<]*)/g)) {
-      if (++count > 8000 || stack.length > 20) break;
+    for (const m of source.matchAll(/<(\/?)(?:\w+:)?(MPD|Period|AdaptationSet|Representation|BaseURL|SegmentTemplate|SegmentURL|SegmentBase|EssentialProperty|SupplementalProperty|ContentComponent)\b([^>]*)>([^<]*)/g)) {
+      if (++count > 8000 || stack.length > 20) return;
       const [, closing, tag, raw, body] = m;
       if (closing) {
         if (stack.at(-1)?.tag === tag) stack.pop().finish();
@@ -658,7 +1016,11 @@
       if (raw.length > 16384) continue;
       const attrs = Object.fromEntries(Array.from(raw.matchAll(/\s(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g), a => [a[1], xml(a[2] ?? a[3])]));
       const parent = stack.at(-1);
-      if (tag === "BaseURL") {
+      if (tag === "EssentialProperty" || tag === "SupplementalProperty") {
+        if (parent && /^https?:\/\/dashif\.org\/guidelines\/(?:trickmode|thumbnail_tile)\/?$/i.test(attrs.schemeIdUri || "")) parent.ignore = true;
+      } else if (tag === "ContentComponent") {
+        if (parent && /^(audio|image|text)$/i.test(attrs.contentType || "")) parent.ignore = true;
+      } else if (tag === "BaseURL") {
         if (!parent || !body.trim()) continue;
         parent.bases ||= [];
         for (const source of parent.inherited) {
@@ -675,7 +1037,9 @@
       } else {
         const node = { tag, inherited: bases(parent), template: parent?.template, id: attrs.id,
           bandwidth: attrs.bandwidth, single: parent?.single,
-          audio: parent?.audio || /^(audio|text|application)/i.test(attrs.contentType || attrs.mimeType || ""),
+          parent, ignore: /^(audio|text|image)(?:\/|$)/i.test(attrs.contentType || attrs.mimeType || "") ||
+            !attrs.height && !attrs.codecs?.includes(",") &&
+              (/^(?:mp4a|ac-3|ec-3|ac-4|opus|vorbis|flac|alac)(?:\.|$)/i.test(attrs.codecs || "") || !attrs.codecs && +attrs.audioSamplingRate > 0),
           finish() {
             if (tag !== "Representation") return;
             for (const location of bases(this)) {
@@ -686,6 +1050,13 @@
         if (raw.endsWith("/")) node.finish();
         else stack.push(node);
       }
+    }
+    for (const { parts, node } of pending) {
+      let owner = node;
+      while (owner && !owner.ignore) owner = owner.parent;
+      if (owner) continue;
+      if (parts.length === 1) link(parts[0], base, entries++ < 12);
+      else if (patterns.length < 96) patterns.push(parts);
     }
     bounded(templates, base, patterns, 12);
   }
@@ -747,6 +1118,14 @@
           if (scope !== location.href) clear();
           if (value instanceof Blob) {
             bounded(objects, id, { kind: "blob", source: origins.get(value) }, 64);
+            if (blobReads < 4 && value.size <= JSON_LIMIT && /^(?:application|audio)\/(?:x-|vnd\.apple\.)?mpegurl\b/i.test(value.type)) {
+              const page = location.href, base = document.baseURI;
+              const result = value.text();
+              blobReads++;
+              result.then(body => {
+                if (page === location.href) readConfig({ hls: body }, base);
+              }).catch(() => {}).finally(() => { blobReads--; });
+            }
           } else if (typeof MediaSource !== "undefined" && value instanceof MediaSource) {
             const entry = { kind: "stream" };
             mediaOwners.set(value, entry);
@@ -779,7 +1158,9 @@
     watched.add(value);
     // Follow explicit, single-input views and copies. Never guess from
     // matching lengths, timing, or the bytes of an unrelated buffer.
-    observe(value, "slice", copy => rememberBytes(copy, source));
+    for (const method of ["slice", "subarray", "transfer", "transferToFixedLength"]) {
+      observe(value, method, copy => rememberBytes(copy, source));
+    }
     if (typeof Blob !== "undefined" && value instanceof Blob) {
       observe(value, "stream", stream => watchBody(stream, source));
       for (const method of ["arrayBuffer", "bytes"]) {
@@ -799,6 +1180,26 @@
         if (!done) rememberBytes(value, source);
       }).catch(() => {}));
     }
+    // Native pipeTo bypasses getReader. Insert one backpressured identity
+    // transform only on this known body for a plain, unlocked destination.
+    // Keep native cancellation/options and validation for other calls.
+    try {
+      const pipe = body.pipeTo, through = body.pipeThrough;
+      if (typeof pipe === "function" && typeof through === "function" &&
+          typeof TransformStream === "function" && typeof WritableStream === "function") {
+        Object.defineProperty(body, "pipeTo", { configurable: true, writable: true, value: function (destination, options) {
+          if (this !== body || options != null || !(destination instanceof WritableStream) || body.locked || destination.locked) {
+            return Reflect.apply(pipe, this, arguments);
+          }
+          const tap = new TransformStream({ transform(value, controller) {
+            try { rememberBytes(value, source); } catch {}
+            controller.enqueue(value);
+          } });
+          const readable = Reflect.apply(through, body, [tap]);
+          return Reflect.apply(pipe, readable, [destination]);
+        } });
+      }
+    } catch {}
     observe(body, "getReader", reader => watchReader(reader, "read"));
     observe(body, "pipeThrough", stream => watchBody(stream, source));
     observe(body, "tee", streams => { for (const stream of streams) watchBody(stream, source); });
@@ -821,6 +1222,77 @@
       }).catch(() => {}));
     }
   }
+  // Follow only explicit copies of one observed source. A mixed Blob or
+  // an object graph passed to structuredClone is intentionally ambiguous.
+  function originOf(value) {
+    return origins.get(value) || (ArrayBuffer.isView(value) && origins.get(value.buffer));
+  }
+  try {
+    if (typeof window.Blob === "function") {
+      window.Blob = new Proxy(window.Blob, {
+        construct(native, args, target) {
+          const blob = Reflect.construct(native, args, target);
+          try {
+            const parts = args[0];
+            if (!Array.isArray(parts) || !parts.length || parts.length > 64 || !blob.size) return blob;
+            let source, total = 0;
+            for (let i = 0; i < parts.length; i++) {
+              const part = Object.getOwnPropertyDescriptor(parts, i)?.value;
+              const current = originOf(part);
+              if (!current || source && current !== source) return blob;
+              source = current;
+              total += part.byteLength ?? part.size;
+            }
+            if (source && total === blob.size) rememberBytes(blob, source);
+          } catch {}
+          return blob;
+        },
+      });
+    }
+  } catch {}
+  try {
+    if (typeof window.structuredClone === "function") {
+      window.structuredClone = new Proxy(window.structuredClone, {
+        apply(native, receiver, args) {
+          const source = originOf(args[0]);
+          const result = Reflect.apply(native, receiver, args);
+          try { if (source) rememberBytes(result, source); } catch {}
+          return result;
+        },
+      });
+    }
+  } catch {}
+
+  // Reading the result inside a player's first callback can precede a
+  // load listener. Tag the actual getter result without pulling extra data.
+  function observeResult(proto, property, identify) {
+    const desc = Object.getOwnPropertyDescriptor(proto, property);
+    if (!desc?.get || !desc.configurable) return;
+    Object.defineProperty(proto, property, { ...desc, get() {
+      const value = Reflect.apply(desc.get, this, []);
+      try {
+        if (value && typeof value === "object" && !watched.has(value)) {
+          const source = identify(this);
+          if (source) rememberBytes(value, source);
+        }
+      } catch {}
+      return value;
+    } });
+  }
+  try {
+    const proto = FileReader.prototype;
+    const read = proto.readAsArrayBuffer;
+    const readingBlobs = new WeakMap();
+    observeResult(proto, "result", reader => readingBlobs.get(reader));
+    proto.readAsArrayBuffer = function readAsArrayBuffer(value) {
+      const result = Reflect.apply(read, this, arguments);
+      const source = origins.get(value);
+      if (source) readingBlobs.set(this, source);
+      else readingBlobs.delete(this);
+      return result;
+    };
+  } catch {}
+
   // A player may wrap a known stream in a fresh Response. Keep native
   // construction (including subclasses, validation and static methods).
   // Unrelated responses, including other scripts' JSON, are untouched.
@@ -829,7 +1301,7 @@
       window.Response = new Proxy(window.Response, {
         construct(native, args, target) {
           const result = Reflect.construct(native, args, target);
-          const source = origins.get(args[0]);
+          const source = originOf(args[0]);
           if (source) {
             try { watchResponse(result, source); } catch {}
           }
@@ -875,15 +1347,16 @@
     // An old master must never restore expired video or audio choices.
     const key = fullPlaylist(request);
     if (revision < revisions.get(key)) return;
+    if (body.length <= JSON_LIMIT && body.trimStart().startsWith("<") && xmlSources(body, url)) return;
     const text = compact(body, url);
     if (!text || text.length > LIMIT) return;
     bounded(revisions, key, revision, 32);
-    linkSegments(body.trimStart(), url, request);
+    if (!/^#EXT-X-(?:I-FRAMES-ONLY|IMAGES-ONLY)\b/m.test(text)) linkSegments(body.trimStart(), url, request);
     const now = Date.now();
     // Let a live playlist close or signal protection even during a burst.
     const final = text.includes("#EXT-X-ENDLIST") || text.includes("METHOD=SAMPLE-AES") ||
       text.includes("<ContentProtection") || text.startsWith("<MPD") && !/\btype\s*=\s*["']dynamic["']/i.test(text.slice(0, text.indexOf(">")));
-    const changedPlaylist = text.includes("<Viewpoint") || text.includes("<Label") || text.includes("#EXT-X-GAP") || /^#EXT-X-(?:STREAM-INF|MAP|PART|SKIP):/m.test(text) ||
+    const changedPlaylist = text.startsWith("<SmoothStreamingMedia") || text.includes("<EssentialProperty") || text.includes("<Viewpoint") || text.includes("<Label") || text.includes("#EXT-X-GAP") || /^#EXT-X-(?:STREAM-INF|MAP|PART|SKIP):/m.test(text) ||
       /<(?:\w+:)?Period\b[\s\S]*<(?:\w+:)?Period\b/.test(text);
     if (!final && !changedPlaylist && now - (sent.get(url) || 0) < 1500) return;
     sent.set(url, now);
@@ -901,7 +1374,7 @@
       header("etag") || header("last-modified"), header("content-length"));
     const length = range?.size || header("content-length");
     const mode = inspectMode(url, response.headers.get("content-type"), length, response.status, range);
-    if (post && mode !== "json" && mode !== "multipart" || /^attachment\b/i.test(header("content-disposition") || "")) return;
+    if (post && mode !== "json" && !streaming(mode) || /^attachment\b/i.test(header("content-disposition") || "")) return;
     const binaryRead = mode === "binary" || mode === "tail";
     const reader = reading < 4 && mode ? response.clone().body.getReader() : null;
     if (!post && (binaryRead || /^(?:video\/|application\/(?:octet-stream|mp4))/i.test(header("content-type") || "") ||
@@ -915,10 +1388,10 @@
       stopped = true;
       reader.cancel().catch(() => {});
     };
-    const timer = setTimeout(stop, mode === "multipart" ? 10000 : 2500);
+    const timer = setTimeout(stop, streaming(mode) ? 10000 : 2500);
     try {
-      if (mode === "multipart") {
-        const push = multipart(header("content-type"), url);
+      if (streaming(mode)) {
+        const push = streamConfig(mode, header("content-type"), url);
         const decoder = new TextDecoder();
         let total = 0;
         while (push && !stopped) {
@@ -952,7 +1425,7 @@
           if (size < 16 && size + take >= 16) {
             const prefix = new TextDecoder().decode(data.subarray(0, 16)).trimStart();
             binary = mode === "binary" && !/^(?:#EXTM3U|<)/.test(prefix);
-            if (binary && data[0] !== 26 && !movieStart(data)) return;
+            if (binary && data[0] !== 26 && !movieStart(data) && !legacyPrefix(data)) return;
             if (mode === "playlist" && !/^(?:#EXTM3U|<)/.test(prefix)) return;
             if (!binary) target = max;
           }
@@ -1003,6 +1476,15 @@
     const proto = XMLHttpRequest.prototype;
     const open = proto.open;
     const pending = new WeakMap();
+    try {
+      observeResult(proto, "response", xhr => {
+        const op = pending.get(xhr);
+        if (!op?.request || op.post || xhr.readyState !== 4 || ![200, 206].includes(xhr.status) ||
+            !["arraybuffer", "blob"].includes(xhr.responseType)) return;
+        const url = address(xhr.responseURL);
+        if (url) return observedSource(op.request, url);
+      });
+    } catch {}
     function loaded() {
       try {
         const { request, post, revision } = pending.get(this) || {};
@@ -1014,14 +1496,14 @@
           header("etag") || header("last-modified"), header("content-length"));
         const length = range?.size || header("content-length");
         const mode = inspectMode(url, this.getResponseHeader("content-type"), length, this.status, range);
-        if (post && mode !== "json" && mode !== "multipart") return;
+        if (post && mode !== "json" && !streaming(mode)) return;
         if (!post && ["blob", "arraybuffer"].includes(this.responseType) && this.response) rememberBytes(this.response, observedSource(request, url));
         if (!mode || /^attachment\b/i.test(this.getResponseHeader("content-disposition") || "")) return;
         if ((mode === "binary" || mode === "tail") && ["blob", "arraybuffer"].includes(this.responseType)) {
           inspectTail(request, url, this.response, range, true).catch(() => {});
         }
-        if (mode === "multipart") {
-          const push = multipart(header("content-type"), url);
+        if (streaming(mode)) {
+          const push = streamConfig(mode, header("content-type"), url);
           const data = this.response;
           const size = data?.byteLength || data?.size || data?.length;
           if (!push || !size || size > JSON_LIMIT) return;
@@ -1029,11 +1511,11 @@
           else if (this.responseType === "arraybuffer") push(new TextDecoder().decode(data), true);
           else if (this.responseType === "blob") data.text().then(text => push(text, true)).catch(() => {});
         } else if (this.responseType === "document") {
-          // XML documents are already parsed by the player. Accept only
-          // a DASH root and relay the same compact fields as a text MPD.
+          // Accept only recognized playlist roots. Reuse the same
+          // bounded field filter as a text response.
           const doc = this.response;
           const root = doc?.documentElement;
-          if (post || this.status !== 200 || doc?.doctype || !root || root.localName !== "MPD" ||
+          if (post || this.status !== 200 || doc?.doctype || !root || !["MPD", "smil", "playlist", "SmoothStreamingMedia"].includes(root.localName) ||
               !["playlist", "binary"].includes(mode) || Number(length) > LIMIT) return;
           publish(request, url, root.outerHTML, revision);
         } else if (this.responseType === "json") {

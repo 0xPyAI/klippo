@@ -942,3 +942,154 @@ test("a newly advertised DASH camera retires the previous choice while a single 
   assert.match(rows()[0].text, /Presenter/);
   assert.equal((await bg.context.downloadMedia(tab.id, old.key)).ok, false);
 });
+
+test("pre-play video attributes and local JSON-LD graph links stay scoped to unprotected players", async () => {
+  const ui = await panel({ metadata: [jsonLD({ "@graph": [
+    { "@type": "schema:VideoObject", encoding: { "@id": "#media" }, contentUrl: { "@id": file } },
+    { "@type": "MediaObject", "@id": "#media", contentUrl: master },
+    { "@type": "MediaObject", "@id": "#other", contentUrl: "/unrelated.mp4" },
+  ] })] });
+  const query = ui.document.querySelectorAll;
+  const video = Object.assign(new Element("video"), { "data-hls-url": "/hls-api", "data-video-url": "/movie.mp4" });
+  const source = Object.assign(new Element("source"), { "data-lazy-src": "/lazy.webm" });
+  const drm = Object.assign(new Element("video"), { "data-mp4": "/locked.mp4", mediaKeys: {} });
+  ui.document.querySelectorAll = s => s.startsWith("video, video > source") ? [video, source, drm] : query(s);
+  const hints = readHints(ui).hints;
+  assert.deepEqual(hints.map(h => h.url).sort(), [file, master, ...["/movie.mp4", "/hls-api", "/lazy.webm"].map(x => new URL(x, page).href)].sort());
+  assert.equal(hints.find(h => h.url.endsWith("/hls-api")).kind, "hls");
+  assert.deepEqual(ui.reports(), []);
+});
+
+async function playerMenu(body, build = 2026122906) {
+  const smooth = body.startsWith("<SmoothStreamingMedia");
+  const dash = body.startsWith("<MPD");
+  const type = smooth ? "application/vnd.ms-sstr+xml" : dash ? "application/dash+xml" : hlsMime;
+  const url = smooth ? "https://cdn.example.org/lesson.ism/Manifest" : dash ? "https://cdn.example.org/lesson.mpd" : master;
+  const app = setup({ api: { "runtime.sendNativeMessage": async (_, msg) => {
+    if (msg.action === "download") app.downloads.push(msg);
+    return { status: "ok", extension_build: build };
+  } } });
+  const ui = await panel({ videos: [new Video({})], handle: app.handle,
+    resources: [{ ...loaded(url, type), initiatorType: "xmlhttprequest" }] });
+  const { xhr, events } = pageWorld(undefined, connect(ui));
+  const data = app.headers(url, type);
+  await settled();
+  xhr.open("GET", url);
+  xhr.responseType = "text";
+  xhr.finish(body, type);
+  app.fire("onCompleted", data);
+  await sleep(35);
+  const items = app.rows();
+  if (items[0]) await app.bg.context.downloadMedia(tab.id, items[0].key);
+  return { items, events, sent: app.downloads[0] };
+}
+
+test("the HLS picker excludes previews, puts video first and respects default in-band audio", async () => {
+  for (const tag of ["I-FRAMES-ONLY", "IMAGES-ONLY"]) {
+    const preview = await playerMenu("#EXTM3U\n#EXT-X-" + tag + "\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nseek.ts\n#EXT-X-ENDLIST");
+    assert.deepEqual(preview.items, []);
+    assert.equal(preview.sent, undefined);
+  }
+  const hls = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",DEFAULT=YES\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Dub",LANGUAGE="de",DEFAULT=NO,AUTOSELECT=YES,URI="de.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=180000,CODECS="mp4a.40.2"\nsound.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=110000,RESOLUTION=320x180,AUDIO="a",CODECS="avc1.4d401f,mp4a.40.2"\nmovie.m3u8\n';
+  const { items, sent } = await playerMenu(hls);
+  assert.match(items[0].text, /180p.*with audio/);
+  assert.match(items[1].text, /Audio only/);
+  assert.equal(sent.url, new URL("movie.m3u8", master).href);
+  assert.equal(sent.audio_url, "");
+  assert.equal(sent.media.expects_audio, true);
+});
+
+test("DASH drops trick modes, keeps sparse audio and signals when a mixed container needs a newer desktop", async () => {
+  const video = '<MPD mediaPresentationDuration="PT8S"><Period><AdaptationSet id="10" mimeType="video/mp4">' +
+    '<Representation id="main" height="720" codecs="avc1.64001F" bandwidth="2200000"/></AdaptationSet>';
+  const seek = '<AdaptationSet id="11" mimeType="video/mp4"><EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="10"/>' +
+    '<Representation id="seek" height="1080" bandwidth="500000"/></AdaptationSet>';
+  const end = "</Period></MPD>";
+  for (const properties of ['codecs="mp4a.40.2"', 'audioSamplingRate="48000"', ""]) {
+    const audio = '<AdaptationSet lang="en">' + (!properties ? '<ContentComponent contentType="audio"/>' : "") +
+      '<Representation id="s" ' + properties + ' bandwidth="128000"/></AdaptationSet>';
+    const { items, sent } = await playerMenu(video + seek + audio + end);
+    assert.equal(items.length, 1);
+    assert.match(items[0].text, /720p.*2\.22 MB.*with audio/);
+    assert.equal(sent.media.expects_audio, true);
+    assert.match(sent.url, /#height=720$/);
+  }
+  const pair = video + '<AdaptationSet mimeType="audio/webm"><Representation id="a" codecs="opus" bandwidth="128000"/></AdaptationSet>' + end;
+  const ready = await playerMenu(pair);
+  assert.match(ready.items[0].text, /MKV \(FFmpeg\).*with audio/);
+  assert.match(ready.sent.filename, /\.mkv$/);
+  const old = await playerMenu(pair, 2026122905);
+  assert.ok(old.items[0].disabled);
+  assert.equal(old.sent, undefined);
+});
+
+const smoothManifestSample = `<SmoothStreamingMedia MajorVersion="2" Duration="20000000">
+<StreamIndex Type="video" Chunks="2" Url="levels({bitrate})/video({start time})">
+<QualityLevel Bitrate="500000" FourCC="H264" MaxWidth="320" MaxHeight="240" CodecPrivateData="0000000167640014acb20283f60220000003002000000601e285490000000168ebccb22c"/>
+<c t="0" d="10000000" r="2"/>
+</StreamIndex>
+<StreamIndex Type="audio" Language="en" Chunks="2" Url="levels({bitrate})/audio({start_time})">
+<QualityLevel Bitrate="96000" FourCC="AACL" SamplingRate="48000" Channels="2" CodecPrivateData="119056e500"/>
+<c t="0" d="10000000"/><c d="10000000"/>
+</StreamIndex>
+</SmoothStreamingMedia>`;
+
+test("Smooth Streaming retains clear quality and duration, checks the host and omits protected data", async () => {
+  const sample = smoothManifestSample;
+  const { items, sent, events } = await playerMenu(sample);
+  assert.match(items[0].text, /240p.*Smooth Streaming.*145\.5 KB.*0:02.*with audio/);
+  assert.match(sent.url, /lesson\.ism\/Manifest#height=240$/);
+  assert.doesNotMatch(JSON.stringify(events), /CodecPrivateData|start.time|119056e500/);
+  const live = await playerMenu(sample.replace("Duration=", 'IsLive="true" Duration='));
+  assert.match(live.items[0].text, /LIVE · Record/);
+  assert.equal(live.sent.media.live, true);
+  assert.equal(live.sent.media.estimate, null);
+  const old = await playerMenu(sample, 2026122905);
+  assert.match(old.items[0].note, /Update Klippo/);
+  assert.equal(old.sent, undefined);
+  const drm = await playerMenu(sample.replace("<StreamIndex", "<Protection><ProtectionHeader>private</ProtectionHeader></Protection><StreamIndex"));
+  assert.match(drm.items[0].note, /DRM/);
+  assert.equal(drm.sent, undefined);
+  assert.doesNotMatch(JSON.stringify(drm.events), /private/);
+});
+
+test("an inline HLS pair needs two checked media playlists and never hands off a missing or unsafe track", async () => {
+  const child = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\npiece.ts\n#EXT-X-ENDLIST\n";
+  const audio = new URL("audio.m3u8?sig=a%2Bb", master).href;
+  let listed = audio, second = child.replace("#EXTINF", "#EXT-X-KEY:METHOD=SAMPLE-AES\n#EXTINF");
+  const { bg, handle, rows, reads, downloads } = setup({
+    api: { "tabs.sendMessage": async () => ({ page, hints: [{ url: master, mime: hlsMime, kind: "hls", audio: listed }] }) },
+    fetch: async (url, options) => {
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.referrerPolicy, "no-referrer");
+      return response(url, url === master ? child : second);
+    },
+  });
+  const suggest = async () => (await handle({ type: "page-suggestions", tabId: tab.id }, {})).items;
+  const hint = (await suggest())[0];
+  assert.match(hint.text, /Video \+ audio/);
+  assert.deepEqual(reads, []);
+  const check = () => handle({ type: "check-page-video", key: hint.key, tabId: tab.id, page }, {});
+  listed = "https://127.0.0.1/track.m3u8";
+  assert.equal((await suggest()).length, 0);
+  listed = new URL("switched.m3u8", master).href;
+  assert.equal((await check()).ok, false);
+  assert.deepEqual(reads, []);
+  listed = audio;
+  assert.equal((await check()).ok, false);
+  assert.deepEqual(rows(), []);
+  second = child;
+  assert.ok((await check()).ok);
+  assert.deepEqual(reads, [master, audio, master, audio]);
+  assert.equal(rows().length, 1);
+  assert.match(rows()[0].text, /with audio/);
+  assert.deepEqual(downloads, []);
+  await bg.context.downloadMedia(tab.id, rows()[0].key);
+  assert.equal(downloads[0]?.url, master);
+  assert.equal(downloads[0]?.audio_url, audio);
+  assert.equal(downloads[0]?.media.expects_audio, true);
+});

@@ -179,6 +179,9 @@ async function playerPlaylist(msg, sender) {
     const mpd = kind === "dash" && /<(?:\w+:)?MPD\b([^>]*)>/.exec(msg.text);
     const finished = entry.live && (kind === "hls" ? msg.text.includes("#EXT-X-ENDLIST") :
       mpd && xmlAttr(mpd[1], "type").toLowerCase() !== "dynamic");
+    const changedAudio = kind === "dash" && !entry.smooth &&
+      (entry.inferredAudio || /ContentComponent|audioSamplingRate|codecs\s*=/.test(msg.text)) &&
+      !!entry.inferredAudio !== dashRepresentations(msg.text).some(r => r.inferredAudio);
     const split = kind === "dash" && entry.live && /<(?:\w+:)?Period\b[\s\S]*<(?:\w+:)?Period\b/.test(msg.text);
     if (kind === "hls") {
       // A new response at the same URL can replace signed qualities or
@@ -190,7 +193,7 @@ async function playerPlaylist(msg, sender) {
       }
       delete entry.unsupported;
     } else if (!protection && !finished && !split && !entry.multiLive && !entry.unsupported &&
-        !entry.hasViews && !/<(?:\w+:)?(?:Viewpoint|Label)\b/.test(msg.text)) {
+        !entry.hasViews && !entry.previewPlaylist && !entry.smooth && !changedAudio && !dashPreview(msg.text) && !/<(?:\w+:)?(?:Viewpoint|Label)\b/.test(msg.text)) {
       finishWaiting(tabId, key);
       return { ok: true };
     }
@@ -294,11 +297,17 @@ async function pageSuggestions(tabId) {
         if (!safeSuggestion(url, page, data.page)) continue;
         const ext = extOf(url);
         const format = MEDIA_EXTS[ext] ? ext : MIME_EXTS[mediaMime(hint.mime)];
-        const label = kind === "hls" ? "HLS" : kind === "dash" ? "DASH" : format?.toUpperCase() || "Video";
-        const key = frameId ? "frame:" + frameId + ":" + data.id + ":" + url : "page:" + url;
-        found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true,
-          text: label + (frameId ? " · Embedded player" : " · From page"),
-          note: "Listed by this page. Check it before downloading." });
+        const label = kind === "hls" ? "HLS" : smoothAddress(url, hint.mime) ? "Smooth Streaming" : kind === "dash" ? "DASH" : format?.toUpperCase() || "Video";
+        const audio = kind === "hls" && typeof hint.audio === "string" && hint.audio.length <= 8192 && playerAddress(hint.audio);
+        if (hint.audio && (!audio || audio === url || audio === data.page || audio === page || flaticonRequest(audio) ||
+            mediaPart(audio, "") || !safeSuggestion(audio, page, data.page) || new URL(audio).origin !== new URL(url).origin)) continue;
+        const identity = (frameId ? "frame:" + frameId + ":" + data.id + ":" : "page:") + url;
+        const whole = kind === "file" && Number.isSafeInteger(hint.fullBytes) && hint.fullBytes > 0;
+        const key = audio ? identity + "\n" + audio : whole ? identity + "\n" + hint.fullBytes : identity;
+        found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true, ...(audio && { audio }),
+          ...(whole && { fullBytes: hint.fullBytes }),
+          text: label + (audio ? " · Video + audio" : "") + (frameId ? " · Embedded player" : " · From page"),
+          note: audio ? "Check both playlists before downloading." : "Listed by this page. Check it before downloading." });
         if (found.length === 8) return found;
       }
     }
@@ -345,8 +354,16 @@ async function headOfResponse(resp) {
   }
 }
 
-// One explicit Check, one bounded request without cookies. No automatic
-// downloads, credential replay, or calls to page-specified redirect targets.
+// Only paired media playlists may be joined. Reject nested masters,
+// previews and keys before storing either half of an inline suggestion.
+function inlineTrack(text) {
+  if (playlistSignature(text) !== "hls" || !/^#EXTINF:/m.test(text) ||
+      /^[ \t]*#EXT-X-(?:(?:SESSION-)?KEY:|STREAM-INF:|I-FRAMES-ONLY|IMAGES-ONLY|DEFINE:)/m.test(text)) return "";
+  return /^#EXT-X-(?:ENDLIST|PLAYLIST-TYPE:VOD)\s*$/m.test(text) ? "finished" : "live";
+}
+
+// One explicit Check makes one bounded request per listed track without
+// cookies, redirects, credential replay or an automatic download.
 async function checkPageVideo(msg, sender) {
   const { tabId, key } = msg;
   const expired = { ok: false, error: "The page changed. Reopen Klippo to check its videos." };
@@ -361,7 +378,8 @@ async function checkPageVideo(msg, sender) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const response = await fetch(hint.url, { credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: controller.signal });
+    const check = url => fetch(url, { credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: controller.signal });
+    const response = await check(hint.url);
     const mime = mediaMime(response.headers.get("content-type"));
     if (response.status !== 200 || notMedia(mime) || mediaPart(hint.url, mime)) return unavailable;
     const url = mediaKey(hint.url);
@@ -371,6 +389,26 @@ async function checkPageVideo(msg, sender) {
       const text = await manifestText(response, () => !controller.signal.aborted);
       const kind = playlistSignature(text);
       if (!kind) return unavailable;
+      if (hint.fullBytes) return unavailable;
+      if (hint.audio) {
+        const state = inlineTrack(text);
+        if (!state) return unavailable;
+        if (!await current()) return expired;
+        const second = await check(hint.audio);
+        const audioType = mediaMime(second.headers.get("content-type"));
+        if (second.status !== 200 || notMedia(audioType) || mediaPart(hint.audio, audioType)) return unavailable;
+        const track = await manifestText(second, () => !controller.signal.aborted);
+        if (inlineTrack(track) !== state) return unavailable;
+        entry.audioUrl = mediaKey(hint.audio);
+        if (!entry.audioUrl || entry.audioUrl === url) return unavailable;
+        if (!await current()) return expired;
+        if (existing()) return result();
+        const cached = media.get(tabId)?.find(i => i.key === entry.audioUrl);
+        if (cached && (cached.encrypted || cached.kind !== "hls" || !cached.audioOnly)) return unavailable;
+        if (!cached) await usePlaylist(tabId, { ...entry, key: entry.audioUrl, url: entry.audioUrl, audioUrl: "",
+          kind, mime: manifestMime(kind), hidden: true, audioOnly: true }, track.trimStart(), entry.audioUrl);
+        entry.inlineAudio = true;
+      }
       if (!await current()) return expired;
       if (!existing()) await usePlaylist(tabId, { ...entry, kind, mime: manifestMime(kind) }, text.trimStart(), url);
     } else {
@@ -388,6 +426,7 @@ async function checkPageVideo(msg, sender) {
       const size = responseSize(200, "", response.headers.get("content-length"), response.headers.get("content-encoding"), hasRangeParams(hint.url));
       const details = await globalThis.KlippoMediaHead?.mediaHeadDetails(head, async () => null, size);
       if (details?.segment || details?.hasVideo === false || legacy && !known && details?.hasVideo !== true) return unavailable;
+      if (hint.fullBytes && (hint.fullBytes !== size || details?.hasVideo !== true || details.encrypted)) return unavailable;
       if (!await current()) return expired;
       if (!existing()) await addMedia(tabId, { ...entry, kind: "file", size, mime: known ? mime : MEDIA_EXTS[extOf(url)] || "video/mp4",
         encrypted: !!details?.encrypted, hasVideo: details?.hasVideo, hasAudio: details?.hasAudio }, true);
@@ -441,6 +480,44 @@ function hlsVariants(lines, base) {
     }
     return !line.startsWith("#") || /^#EXT-X-(?:MEDIA|STREAM-INF|SESSION-KEY):/.test(line) ? expand(line) : line;
   });
+}
+
+// Only the desktop parses the media template and codec initialization.
+// Normalize safe display fields to reuse the quality and audio picker.
+function smoothManifest(text) {
+  const root = /<(?:\w+:)?SmoothStreamingMedia\b([^>]*)>/.exec(text);
+  if (!root || /<!DOCTYPE|<!ENTITY/i.test(text)) return "";
+  const live = /^(true|1)$/i.test(xmlAttr(root[1], "IsLive"));
+  const scale = Number(xmlAttr(root[1], "TimeScale") || 10000000);
+  const seconds = Number(xmlAttr(root[1], "Duration")) / scale;
+  const protection = /<(?:\w+:)?(?:Protection(?:Header)?|ContentProtection)\b/.test(text);
+  const out = ['<MPD type="' + (live ? "dynamic" : "static") + '" mediaPresentationDuration="PT' +
+    (Number.isFinite(seconds) && seconds > 0 ? seconds : 0) + 'S"><Period>'];
+  if (protection) out.push("<ContentProtection/>");
+  let video = 0, audio = 0, hasAudio = false;
+  for (const stream of text.matchAll(/<(?:\w+:)?StreamIndex\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?StreamIndex>/g)) {
+    const type = xmlAttr(stream[1], "Type");
+    if (!["video", "audio"].includes(type)) continue;
+    const sound = type === "audio";
+    hasAudio ||= sound;
+    const lang = xmlAttr(stream[1], "Language");
+    if (!/<(?:\w+:)?c\b/.test(stream[2])) continue;
+    out.push('<AdaptationSet mimeType="' + type + '/mp4" lang="' + (/^[\w-]{1,48}$/.test(lang) ? lang : "") + '"><SegmentTemplate/>');
+    for (const quality of stream[2].matchAll(/<(?:\w+:)?QualityLevel\b([^>]*)>/g)) {
+      const field = name => xmlAttr(quality[1], name) || xmlAttr(stream[1], name);
+      const codec = field("FourCC"), bandwidth = Number(field("Bitrate"));
+      const height = Number(field("MaxHeight")), width = Number(field("MaxWidth"));
+      if (sound ? !/^(?:AAC|AACL|AACP|MP4A)?$/i.test(codec) : !/^(?:H264|AVC1|DAVC|X264)$/i.test(codec) ||
+          !(width > 0 && width <= 16384 && height > 0 && height <= 16384)) continue;
+      if (!Number.isSafeInteger(bandwidth) || bandwidth <= 0 || audio + video >= 128) continue;
+      if (sound) audio++; else video++;
+      out.push('<Representation codecs="' + (sound ? "mp4a.40.2" : "avc1") + '" bandwidth="' + bandwidth + '"' +
+        (sound ? "" : ' width="' + width + '" height="' + height + '"') + '/>');
+    }
+    out.push("</AdaptationSet>");
+  }
+  if (!protection && (!video || hasAudio && !audio)) return "";
+  return out.join("") + "</Period></MPD>";
 }
 
 // Parse each period independently. Its representations are alternatives for
@@ -498,27 +575,57 @@ function dashField(text) {
   return Array.from(decoded.trim().replace(/[\x00-\x1f\x7f-\x9f]/g, "")).slice(0, 96).join("");
 }
 
+// Match the desktop parser on sparse MPDs. Codec evidence cannot turn
+// a caption, mixed video stream or image adaptation into an audio track.
+function dashTrackMime(get, component) {
+  const mime = get("mimeType").toLowerCase();
+  if (mime && !/^application\/(?:mp4|webm)$/.test(mime)) return mime;
+  const codec = get("codecs").trim().toLowerCase();
+  const kind = get("contentType") || component;
+  const family = mime === "application/webm" || !mime && /^(opus|vorbis)$/.test(codec) ? "webm" : "mp4";
+  if (kind === "audio" || kind === "video") return kind + "/" + family;
+  if (kind === "image" || kind === "text") return kind + "/unknown";
+  if (!kind && !Number(get("height")) && !codec.includes(",") &&
+      (/^(mp4a|ac-3|ec-3|ac-4|opus|vorbis|flac|alac)(?:\.|$)/.test(codec) ||
+       !codec && Number(get("audioSamplingRate")) > 0)) return "audio/" + family;
+  return mime;
+}
+
+function dashPreview(text) {
+  return /<(?:\w+:)?(?:EssentialProperty|SupplementalProperty)\b[^>]*\sschemeIdUri\s*=\s*["']https?:\/\/dashif\.org\/guidelines\/(?:trickmode|thumbnail_tile)\/?["']/i.test(text);
+}
+
 function dashRepresentations(text) {
   const reps = [];
   for (const set of text.matchAll(/<(?:\w+:)?AdaptationSet\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?AdaptationSet>/g)) {
     const setAttrs = set[1];
-    const setMime = xmlAttr(setAttrs, "mimeType");
-    const contentType = xmlAttr(setAttrs, "contentType");
-    const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(set[2]);
-    const point = /<(?:\w+:)?Viewpoint\b([^>]*)>/.exec(set[2]);
+    const content = set[2];
+    const entries = /<(?:\w+:)?Representation\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?Representation>)/g;
+    const shared = content.replace(entries, "");
+    if (dashPreview(shared)) continue;
+    const components = new Set();
+    for (const m of shared.matchAll(/<(?:\w+:)?ContentComponent\b([^>]*)>/g)) {
+      const kind = xmlAttr(m[1], "contentType");
+      if (kind) components.add(kind);
+    }
+    const component = components.size > 1 ? "mixed" : [...components][0] || "";
+    const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(shared);
+    const point = /<(?:\w+:)?Viewpoint\b([^>]*)>/.exec(shared);
     const view = dashField(xmlAttr(point?.[1], "value"));
-    const label = dashField(/<(?:\w+:)?Label\b[^>]*>\s*([^<]{1,512})<\//.exec(set[2])?.[1]);
-    for (const rep of set[2].matchAll(/<(?:\w+:)?Representation\b([^>]*)>/g)) {
-      const a = rep[1];
-      const get = (k) => xmlAttr(a, k) || xmlAttr(setAttrs, k);
-      const mime = xmlAttr(a, "mimeType") || setMime || (contentType ? `${contentType}/mp4` : "");
-      const camera = mime.startsWith("video/") || Number(get("height")) > 0;
+    const label = dashField(/<(?:\w+:)?Label\b[^>]*>\s*([^<]{1,512})<\//.exec(shared)?.[1]);
+    for (const rep of content.matchAll(entries)) {
+      if (rep[2] && dashPreview(rep[2])) continue;
+      const get = (k) => xmlAttr(rep[1], k) || xmlAttr(setAttrs, k);
+      const mime = dashTrackMime(get, component);
+      if (mime.startsWith("image/")) continue;
+      const camera = mime.startsWith("video/") || (!mime || mime === "application/mp4" || mime === "application/webm") && Number(get("height")) > 0;
       reps.push({
         mime,
+        inferredAudio: mime.startsWith("audio/") && !/^audio\//i.test(get("mimeType")) && get("contentType") !== "audio",
         view: camera && view ? "v:" + view : camera && label ? "l:" + label : "",
         angle: camera ? label || (view ? "Camera " + view : "") : "",
         width: Number(get("width")) || 0,
-        height: Number(get("height")) || 0,
+        height: camera ? Number(get("height")) || 0 : 0,
         bandwidth: Number(get("bandwidth")) || 0,
         codecs: get("codecs"),
         lang: get("lang"),
@@ -552,13 +659,13 @@ function noteBinaryResponse(details) {
   const now = Date.now();
   for (const [id, entry] of candidates) if (now - entry.time > 30000) candidates.delete(id);
   candidates.delete(key);
-  candidates.set(key, { size, documentId, time: now });
+  candidates.set(key, { size, documentId, partial: statusCode === 206, time: now });
   while (candidates.size > 32) candidates.delete(candidates.keys().next().value);
 }
 
 async function acceptVideoSignature(msg, sender) {
   const tabId = sender.tab?.id, frame = sender.frameId;
-  if (!Number.isInteger(frame) || !["video/mp4", "video/webm"].includes(msg.mime) ||
+  if (!Number.isInteger(frame) || !VERIFIED_VIDEO_TYPES.has(msg.mime) ||
       typeof msg.url !== "string" || msg.url.length > 8192) return { ok: false };
   await restored;
   const entries = binaryResponses.get(tabId);
@@ -566,6 +673,7 @@ async function acceptVideoSignature(msg, sender) {
   const match = entries?.get(key);
   if (!match || Date.now() - match.time > 30000 ||
       match.documentId && match.documentId !== sender.documentId ||
+      msg.mime === "video/mp2t" && (match.partial || !match.size || match.size % 188) ||
       segmentFiles.get(tabId)?.has(withoutQuery(msg.url))) return { ok: false };
   entries.delete(key);
   if (entries.size === 0) binaryResponses.delete(tabId);

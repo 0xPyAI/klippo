@@ -14,6 +14,7 @@ pub mod integrity;
 pub mod presets;
 pub mod poster;
 mod html;
+mod xml;
 mod extractor;
 pub mod tools;
 pub(crate) mod resume;

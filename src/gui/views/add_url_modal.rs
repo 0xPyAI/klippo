@@ -432,8 +432,8 @@ fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
         && !matches!(&app.add.tracks, TracksState::Done(t) if t.live)
         && (!matches!(app.add.tracks, TracksState::Done(_)) || app.add.media.live)
     {
-        ui.checkbox(&mut app.add.media.live, "Record live HLS or DASH")
-            .on_hover_text("For a live playlist, save new segments as they arrive. Finished videos use Start Download.");
+        ui.checkbox(&mut app.add.media.live, "Record live stream")
+            .on_hover_text("Save HLS, DASH or Smooth Streaming segments as they arrive. Finished videos use Start Download.");
     }
     let found = match &app.add.tracks {
         TracksState::Done(found) => found.clone(),

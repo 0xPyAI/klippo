@@ -127,7 +127,7 @@ pub fn media_extension(ext: &str) -> bool {
 
 pub(super) fn variant(url: Url, audio: bool) -> Variant {
     let ext = url_type(&url);
-    let stream = matches!(ext.as_str(), "m3u8" | "mpd");
+    let stream = matches!(ext.as_str(), "m3u8" | "mpd" | "ismc") || smooth_path(&url);
     let audio_only = audio || matches!(ext.as_str(), "mp3" | "m4a" | "ogg" | "aac" | "wav" | "opus" | "flac");
     let ext = if stream || !media_extension(&ext) {
         if audio_only {
@@ -218,7 +218,7 @@ fn dash_video(text: &str, url: &Url, languages: &[String]) -> Result<Video, Stri
                 angle: choice.angle.clone(),
                 stream: true,
                 bandwidth: mpd.presentation_bandwidth(choice, audio),
-                ext: if webm { "webm" } else { "mp4" }.into(),
+                ext: if audio.is_some_and(|a| a.is_webm() != webm) { "mkv" } else if webm { "webm" } else { "mp4" }.into(),
                 language: audio.map(|a| a.lang.clone()).unwrap_or_default(),
                 expects_audio: audio.map(|_| true),
                 format_id: choice.id.clone(),
@@ -274,9 +274,13 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
                 let name = attr(a, "NAME").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Camera {}", angles.len() + 1));
                 angles.push((group, target, name.chars().filter(|c| !c.is_control()).take(64).collect::<String>()));
             } else if kind.as_deref() == Some("AUDIO") && audio.len() < 80 {
-                if let Some(audio_url) = attr(a, "URI").and_then(|s| related(url, &s)) {
+                let audio_url = match attr(a, "URI") {
+                    Some(uri) => related(url, &uri).map(String::from),
+                    None => Some(String::new()),
+                };
+                if let Some(audio_url) = audio_url {
                     audio.push((attr(a, "GROUP-ID"), tracks::Track {
-                        url: audio_url.into(),
+                        url: audio_url,
                         lang: attr(a, "LANGUAGE").unwrap_or_default(),
                         name: attr(a, "NAME").unwrap_or_default(),
                         default: attr(a, "DEFAULT").as_deref() == Some("YES"),
@@ -325,20 +329,22 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
             let choices: Vec<_> = audio.iter().filter(|(g, _)| g.is_some() && *g == group).map(|(_, t)| t.clone()).collect();
             let sound = tracks::choose_audio(&choices, languages);
             let codecs = attr(attrs, "CODECS").unwrap_or_default().to_ascii_lowercase();
-            let has_audio = ["mp4a", "ac-3", "ec-3", "opus", "vorbis", "flac", "alac"].iter().any(|codec| codecs.contains(codec));
+            let has_audio = ["mp4a", "ac-3", "ec-3", "ac-4", "opus", "vorbis", "flac", "alac", "mp3"].iter().any(|codec| codecs.contains(codec));
             let height = attr(attrs, "RESOLUTION").and_then(|res| res.split_once(['x', 'X'])?.1.parse().ok()).unwrap_or_default();
             let average = attr(attrs, "AVERAGE-BANDWIDTH").and_then(|n| n.parse().ok()).filter(|&n| n > 0);
             let bandwidth = average.or_else(|| attr(attrs, "BANDWIDTH").and_then(|n| n.parse().ok())).unwrap_or(0);
+            let audio_only = hls::audio_variant(attrs);
             let mut main = Variant {
                 url: target.into(),
                 stream: true,
-                ext: "mp4".into(),
+                audio_only,
+                ext: if audio_only { "m4a" } else { "mp4" }.into(),
                 height,
                 bandwidth,
                 peak_only: average.is_none(),
-                audio: sound.map(|track| track.url.clone()),
+                audio: sound.filter(|t| !audio_only && !t.url.is_empty()).map(|track| track.url.clone()),
                 language: sound.map(|track| track.lang.clone()).unwrap_or_default(),
-                expects_audio: has_audio.then_some(true),
+                expects_audio: (has_audio || sound.is_some()).then_some(true),
                 master: Some(url.to_string()),
                 ..Default::default()
             };
@@ -357,23 +363,28 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
             video.variants.push(main);
         }
         video.variants.sort_by_key(|v| std::cmp::Reverse((v.height, v.bandwidth)));
-        let all: Vec<_> = audio.into_iter().map(|(_, track)| track).collect();
-        if let Some(best) = tracks::choose_audio(&all, languages) {
+        let all: Vec<_> = audio.into_iter().map(|(_, track)| track).filter(|t| !t.url.is_empty()).collect();
+        if let Some(best) = tracks::choose_audio(&all, languages).filter(|t| !offered.contains(&t.url)) {
             video.variants.push(Variant { url: best.url.clone(), stream: true, audio_only: true, ext: "m4a".into(), ..Default::default() });
         }
     }
     Ok(video)
 }
 
+pub(super) fn smooth_path(url: &Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    path.ends_with(".ism/manifest") || path.ends_with(".isml/manifest")
+}
+
 pub fn page_or_manifest(address: &str) -> bool {
     web_url(address).is_some_and(|u| {
-        matches!(url_type(&u).as_str(), "" | "html" | "htm" | "shtml" | "php" | "aspx" | "jsp" | "asp" | "m3u8" | "mpd" | "m3u")
+        matches!(url_type(&u).as_str(), "" | "html" | "htm" | "shtml" | "php" | "aspx" | "jsp" | "asp" | "m3u8" | "mpd" | "m3u" | "ism" | "ismc" | "smil" | "xspf")
     })
 }
 
 pub fn manifest_type(t: &str) -> bool {
     let t = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    t.contains("mpegurl") || t == "application/dash+xml"
+    t.contains("mpegurl") || matches!(t.as_str(), "application/dash+xml" | "application/vnd.ms-sstr+xml")
 }
 
 pub(super) fn client(options: &RequestOptions) -> Result<reqwest::Client, String> {
@@ -426,7 +437,7 @@ async fn manifest(
     let data = read_limited(resp, MAX_INFO).await?;
     let text = String::from_utf8_lossy(&data);
     let text = text.trim_start_matches('\u{feff}').trim_start();
-    if dash::looks_like_mpd(text) {
+    if dash::adaptive_manifest(text) {
         dash_video(text, &base, languages)
     } else if text.starts_with("#EXTM3U") {
         inspect_hls(text, &base, languages, scopes, master)
@@ -614,7 +625,9 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
         .trim()
         .to_ascii_lowercase();
     let html = mime.contains("html");
-    let manifest = manifest_type(&mime) || matches!(ext.as_str(), "m3u" | "m3u8" | "mpd");
+    let manifest = manifest_type(&mime) || matches!(ext.as_str(), "m3u" | "m3u8" | "mpd" | "ism" | "ismc" | "smil" | "xspf") ||
+        matches!(mime.as_str(), "application/xspf+xml" | "application/smil+xml") ||
+        smooth_path(&base);
     if !manifest && !html {
         if mime.starts_with("video/") || mime.starts_with("audio/") || media_extension(&ext) {
             let mut video = Video::for_page(&url);
@@ -636,7 +649,7 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
             video.variants.push(choice);
             return Ok(vec![video]);
         }
-        if !mime.is_empty() && !mime.starts_with("text/") {
+        if !mime.is_empty() && !mime.starts_with("text/") && mime != "application/xml" {
             return Ok(vec![]);
         }
     }
@@ -645,12 +658,18 @@ async fn inspect_inner(address: &str, options: &RequestOptions, prefs: &super::P
     let text = text.trim_start_matches('\u{feff}').trim_start();
     let mut page_info = None;
     let mut scopes = HlsScopes::new();
-    let mut videos = if dash::looks_like_mpd(text) {
+    let mut videos = if dash::adaptive_manifest(text) {
         vec![dash_video(text, &base, &prefs.audio_languages)?]
     } else if (text.starts_with("#EXTM3U") || ext == "m3u") && !text.contains("#EXT-X-") {
         m3u(text, &base)
     } else if text.starts_with("#EXTM3U") {
         vec![inspect_hls(text, &base, &prefs.audio_languages, &mut scopes, None)?]
+    } else if matches!(dash::document_element(text), Some("smil" | "playlist")) ||
+        !html && (matches!(ext.as_str(), "smil" | "xspf") || matches!(mime.as_str(), "application/xspf+xml" | "application/smil+xml"))
+    {
+        super::xml::playlist(text, &base)?
+    } else if mime == "application/xml" {
+        return Ok(vec![]);
     } else if html || text.starts_with('<') {
         let (videos, page) = html::parse(text, &base);
         page_info = Some(page);
@@ -731,6 +750,29 @@ mod tests {
         assert_eq!(list[0].info.duration, 62);
         assert_eq!(list[0].info.channel, "Pat");
         assert!(list[1].deferred);
+    }
+
+    #[test]
+    fn players_keep_lazy_alternatives_and_scoped_quality_maps_before_playback() {
+        let base = Url::parse("https://media.example.org/show").unwrap();
+        let (items, _) = html::parse(r##"
+            <video data-src="sd.mp4" data-hls-url="api/playlist" data-dash="/lesson.mpd" data-original="cover.png"></video>
+            <video data-sources='{"720p":{"file":"hd.mp4"},"360p":"small.mp4","poster":"wrong.mp4","480p":{"src":"locked.mp4","drm":true}}'></video>
+            <video-js data-setup='{"sources":[{"src":"stream.php?id=5","type":"video/webm"}]}'></video-js>
+            <video data-drm="true"><source src="locked.mp4"></video>
+            <script type="application/ld+json">{"@graph":[
+              {"@type":"schema:VideoObject","encoding":{"@id":"#target"}},
+              {"@type":"MediaObject","@id":"#target","contentUrl":{"@id":"graph.mp4"}},
+              {"@type":"MediaObject","@id":"#unlinked","contentUrl":"wrong.mp4"}]}</script>
+            <script type="application/ld+json">{"@type":"VideoObject","encoding":{"@id":"#target"}}</script>
+            "##, &base);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].variants.len(), 3);
+        assert_eq!(items[0].variants.iter().filter(|v| v.stream).count(), 2);
+        assert_eq!(items[1].variants.len(), 2);
+        assert!(items[1].variants.iter().any(|v| v.height == 720 && v.url.ends_with("/hd.mp4")));
+        assert_eq!(items[2].variants[0].ext, "webm");
+        assert!(items[3].variants[0].url.ends_with("/graph.mp4"));
     }
 
     #[test]

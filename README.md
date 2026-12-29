@@ -359,15 +359,18 @@ position. Progress shows elapsed media time and bytes received. Click
 **Stop & save** to finish early, or let the broadcast end automatically.
 For a direct playlist, **Tasks > Grab video stream** also has a **Record live**
 button. If Klippo is still checking a playlist you know is live, you can
-select **Record live HLS or DASH** in **Download File Info**. The
+select **Record live stream** in **Download File Info**. The
 1.9.4 installer calls this option **Record as live HLS**.
 
 With desktop build `2026122905` or later, a live HLS recording can follow
 a renewed video or audio link. Open the master playlist or select a quality
 from it in the browser. If a track expires, Klippo can ask that master for
 a unique replacement with the same address path and track identifiers.
-When the original master has expired or the match is ambiguous, Klippo
-cannot renew the link automatically.
+Desktop build `2026122906` can also follow a changed path or host when
+the master declares a matching `STABLE-VARIANT-ID` or
+`STABLE-RENDITION-ID`. A previously confirmed backup can help if the
+master stops responding. Without an unambiguous match, Klippo keeps
+the completed media and reports the interruption.
 
 Klippo skips full segments explicitly marked `#EXT-X-GAP` in finished and
 live HLS playlists and reports the missing segments. The saved file will
@@ -399,7 +402,7 @@ end it early with a warning.
 
 ### Record one player
 
-In extension build `2026122905`, play a video you have permission to save.
+In extension build `2026122906`, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
@@ -535,7 +538,7 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122905`. The **1.9.4 installer and release ZIPs** include
+uses build `2026122906`. The **1.9.4 installer and release ZIPs** include
 an older extension. Reload the updated extension and refresh existing
 video tabs. The new browser controls work with the 1.9.4 desktop app.
 **HLS variable imports, changing initialization files and advanced DASH
@@ -544,8 +547,35 @@ HLS parts, named HLS cameras in the desktop picker and recording across
 multiple live DASH periods.
 Build `2026122905` adds live HLS link renewal, declared gap handling,
 DASH camera selection, mirror fallback and numbered segment limits.
-These desktop changes are available in source. Reloading the extension
-alone does not update the installed desktop app.
+Build `2026122906` adds the following stream and player improvements.
+The desktop changes are available in source. Reloading the extension
+alone leaves the installed desktop app unchanged. A disabled choice with
+**Update Klippo** needs a newer desktop build.
+
+- **HLS quality and sound.** Seek previews and image playlists are hidden.
+  A higher-bitrate audio-only stream stays behind the video choices.
+  An original soundtrack inside the video can remain the default even
+  when the master also lists a separate dub. **Download File Info** lets
+  you change the language before queueing.
+- **Backup HLS servers.** If a playlist request fails, Klippo can try
+  up to seven other paths named by that master for the same stable track.
+  For a failed part of a finished video it also checks sequence, duration,
+  initialization and byte ranges. This part recovery requires a clear,
+  single-section playlist with a matching timeline and no declared gaps.
+- **DASH audio.** Klippo ignores seek and thumbnail tracks and can recognize
+  sound from a codec, a content component or an audio sample rate when the
+  MIME type is missing. If the compatible soundtrack is in a different
+  container, **FFmpeg** can combine MP4 and WebM tracks in an MKV file.
+- **Smooth Streaming.** Use **Tasks > Grab video stream** with a link such
+  as `https://media.example.org/lesson.ism/Manifest`, or choose a quality
+  in the extension. Clear H.264 video with compatible AAC-LC audio can
+  be saved as MP4, including live broadcasts with explicit chunk times.
+  Protected streams, unsupported codecs and inconsistent timelines are
+  unavailable. The desktop reads the manifest again to assemble the file.
+- **SMIL and XSPF.** Paste a playlist into **Find videos** to see linked
+  video files and streams. SMIL switches group alternate qualities. XSPF
+  can supply track titles and durations. Only accessible HTTP or HTTPS
+  sources can be saved.
 
 - When an HLS master offers multiple camera angles, choose the camera by
   name and quality. Klippo keeps the associated audio group. If the player
@@ -587,7 +617,16 @@ alone does not update the installed desktop app.
   operations such as `getLesson`, `getVideo` and `lessonById`. A player
   can declare a video type for a link such as `/watch.php?id=42`.
   **Find videos** and the extension also read nested JSON-LD video
-  encodings, VideoObject microdata and explicit video preloads.
+  encodings, references within the same JSON-LD graph, VideoObject
+  microdata, lazy player attributes, quality maps and video preloads.
+  The extension also checks bounded player updates delivered as server-sent
+  events, newline-delimited JSON or JSON text sequences. It can suggest
+  HTTP links from SMIL, XSPF and inline HLS masters supplied as text,
+  encoded data or a playlist Blob. A **Video + audio** suggestion checks
+  both same-origin playlists. For finished single-file HLS, Klippo can
+  confirm an MP4 when the initialization and media ranges cover the
+  file from byte zero to its reported end. Separate fragments without
+  a retrievable playlist or complete file may need [player recording](#record-one-player).
   The extension never replays a form or sends its body to the desktop
   app. Choose **Check** beside
   **From page** or **Embedded player**, review the result and choose
@@ -601,16 +640,19 @@ alone does not update the installed desktop app.
   documents. The chosen media still needs a working download address.
 - On pages with several videos, hover over the one you want. The bar
   matches observed segments to HLS variables and DASH templates or lists.
-  It can follow cloned Fetch responses, Blob reads, explicit buffer
-  slices, stream pipelines and a new `Response` made from a known stream.
-  Independently rebuilt bytes can still require a manual choice.
+  It can follow cloned Fetch responses, early XHR reads, FileReader,
+  explicit buffer slices and transfers, a Blob rebuilt from a single
+  source, stream pipelines and a new `Response` made from a known stream.
+  Mixed or independently rebuilt bytes can still require a manual choice.
   A shared intro or advertisement cannot decide which playlist to save.
   If several players could own a stream, review the choice or play a
   little longer. **Show media** lists the whole tab.
-- The extension checks MP4 and WebM headers in player responses, including
-  unnamed addresses and `.php`, `.bin` or `.dat` endpoints. It can recognize
-  leading padding before the MP4 brand, large indexes and classic MOV
-  files without a brand header. It checks up to 4 MiB at the start
+- The extension checks player responses at unnamed addresses and
+  `.php`, `.bin` or `.dat` endpoints. It recognizes video in MP4, MOV,
+  WebM, Matroska, AVI, FLV, MPEG program streams and complete 188-byte
+  MPEG transport streams with a known length. For MP4 this includes
+  leading padding, large indexes and a final media box that runs to
+  the end of an unknown-length response. It checks up to 4 MiB at the start
   and can combine header and index observations for the same file.
   Audio matching checks the frame, name, duration, container and any
   conflicting lesson, recording, course, file or asset IDs.
@@ -1170,6 +1212,9 @@ klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls -
 # Record live HLS. Press Ctrl+C to save the complete segments.
 klippo.exe --cli --record-live -d "https://example.com/live/master.m3u8" -f broadcast.ts
 
+# Smooth Streaming requires desktop build 2026122906 or later.
+klippo.exe --cli -d "https://media.example.org/lesson.ism/Manifest#height=720" -f lesson.mp4 --hls
+
 # Live DASH requires the updated desktop source.
 klippo.exe --cli --record-live -d "https://example.com/live/stream.mpd#height=720" -f broadcast.mp4
 
@@ -1215,8 +1260,8 @@ instead of doing them.
   ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
   retry and resume, popup controls, presets, player matching, local files,
-  multipart lesson responses, XML documents, camera selection, signed
-  link renewal, padded MP4 and MOV files, split MP4 ranges,
+  multipart and streamed lesson responses, inline HLS pairs, XML documents,
+  camera selection, signed link renewal, legacy containers, split MP4 ranges,
   worker, canvas and tab recording,
   canceled saves and disk writes beyond the memory limit.
 - The Rust media tests serve local HLS and DASH fixtures. With FFmpeg
@@ -1224,8 +1269,10 @@ instead of doing them.
   periods, across HLS initialization changes and after the final live
   manifest update. Tests compare the saved bytes when HLS parts repeat,
   expire or get replaced by a complete segment. Local fixtures also
-  exercise HLS renewal after HTTP 403, declared gaps, DASH fallback
-  between locations and inclusive segment numbering.
+  exercise HLS renewal after HTTP 403, backup server failures, declared
+  gaps, DASH fallback, mixed-container audio and inclusive segment
+  numbering. A local Smooth Streaming test decodes finished and live
+  recordings and verifies frame count and audio duration.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS, live recording and chapter export. The media tests use local synthetic
@@ -1272,7 +1319,9 @@ src/
     ftp.rs                FTP download (passive/active, REST resume, SOCKS5)
     torrent.rs            BitTorrent (librqbit): magnet links, .torrent files, work folder, resume
     parts.rs              temporary directory for stream parts
-    dash.rs               DASH manifest (.mpd) reader: representations and segments
+    dash.rs               DASH representations and segments
+    dash/smooth.rs        Smooth Streaming track and chunk reader
+    video/xml.rs          SMIL and XSPF video links
     ts.rs                 joins TS video with separate TS or packed AAC/AC-3/E-AC-3 audio
     youtube.rs            YouTube SABR stream download (UMP parts, resume)
     mkvmux.rs             joins WebM / Matroska streams (VP9, Opus) into one WebM with cues

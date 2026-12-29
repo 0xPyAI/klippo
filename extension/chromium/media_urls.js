@@ -1,6 +1,8 @@
 // Shared by the content script and background worker. Use the same stream
 // identity in both places, preserving the original signed query fields.
 const HLS_MIMES = new Set(["application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl", "audio/mpegurl", "audio/x-mpegurl"]);
+const VERIFIED_VIDEO_TYPES = new Set(["video/mp4", "video/webm", "video/x-matroska", "video/x-msvideo",
+  "video/x-flv", "video/mpeg", "video/mp2t"]);
 const SEGMENT_MIMES = new Set(["video/mp2t", "video/iso.segment", "audio/iso.segment"]);
 const SEGMENT_EXTS = new Set(["ts", "m4s", "cmfv", "cmfa", "m4f"]);
 
@@ -35,12 +37,19 @@ function mediaPart(url, mime) {
   return SEGMENT_MIMES.has(mime) || SEGMENT_EXTS.has(extOf(url));
 }
 
+// Smooth Streaming shares the timed track picker and desktop handoff
+// with DASH. Keep the actual format visible to the user.
+function smoothAddress(url, mime) {
+  return mime === "application/vnd.ms-sstr+xml" ||
+    /\.(?:isml?\/manifest|ismc)(?:[?#]|$)/i.test(url.split("?")[0]);
+}
+
 // The network can identify manifests by response headers or API parameters.
 // The page fallback requires an observed manifest or an explicit player source.
 function manifestKind(url, mime, name = "", allowHints = false) {
   if (notMedia(mime)) return "";
   if (HLS_MIMES.has(mime)) return "hls";
-  if (mime === "application/dash+xml" || mime === "video/vnd.mpeg.dash.mpd") return "dash";
+  if (mime === "application/dash+xml" || mime === "video/vnd.mpeg.dash.mpd" || smoothAddress(url, mime)) return "dash";
   if (mediaPart(url, mime)) return "";
   const ext = extOf(url);
   if (["srt", "vtt", "ttml"].includes(ext)) return "";
@@ -77,8 +86,9 @@ function playlistSignature(text) {
   if (typeof text !== "string") return "";
   const start = text.slice(0, 2048).trimStart();
   if (/^#EXTM3U(?:\s|$)/.test(start) &&
-      /^#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE|PART-INF|ENDLIST|I-FRAME-STREAM-INF)\b/m.test(text)) return "hls";
+      /^#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE|PART-INF|ENDLIST|I-FRAME-STREAM-INF|IMAGE-STREAM-INF|I-FRAMES-ONLY|IMAGES-ONLY)\b/m.test(text)) return "hls";
   const xml = start.replace(/^<\?xml[^>]*>/i, "").replace(/<!--[\s\S]*?-->/g, "").trimStart();
+  if (/^<(?:\w+:)?SmoothStreamingMedia\b/.test(xml) && /<(?:\w+:)?StreamIndex\b/.test(text)) return "dash";
   if (/^<(?:\w+:)?MPD(?:\s|>)/.test(xml) &&
       /<(?:\w+:)?(?:Period|AdaptationSet|Representation)(?:\s|\/?>)/.test(text)) return "dash";
   return "";

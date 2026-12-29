@@ -1999,7 +1999,8 @@ pub enum StartMode {
 pub fn is_hls_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
-    path.ends_with(".m3u8") || path.ends_with(".m3u") || path.ends_with(".mpd")
+    path.ends_with(".m3u8") || path.ends_with(".m3u") || path.ends_with(".mpd") ||
+        path.ends_with(".ism/manifest") || path.ends_with(".isml/manifest") || path.ends_with(".ismc")
 }
 
 /// Whether a download that just finished is the one "Download File Info" started
@@ -2014,10 +2015,10 @@ fn early_download_waits(dialog_open: bool, started: Option<u64>, finished: u64) 
 pub fn hls_filename(name: &str) -> String {
     let lower = name.to_lowercase();
     // The download keeps the name; it becomes .mp4, .m4a or .ts to match the stream.
-    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") || lower.ends_with(".webm") {
+    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".m4a") || lower.ends_with(".webm") || lower.ends_with(".mkv") {
         return name.to_string();
     }
-    let stem = [".m3u8", ".m3u", ".mpd"]
+    let stem = [".m3u8", ".m3u", ".mpd", ".ismc"]
         .iter()
         .find_map(|ext| lower.ends_with(ext).then(|| &name[..name.len() - ext.len()]))
         .unwrap_or(name);
@@ -4318,6 +4319,10 @@ mod tests {
         assert_eq!(hls_filename("Part 1.5 (720p)"), "Part 1.5 (720p).ts");
         assert_eq!(hls_filename("clip.TS"), "clip.TS");
         assert_eq!(hls_filename("Clip.mp4"), "Clip.mp4");
+        assert_eq!(hls_filename("Clip.mkv"), "Clip.mkv");
+        assert_eq!(hls_filename("Lesson.ismc"), "Lesson.ts");
+        assert!(is_hls_url("https://media.example.org/live.isml/Manifest?auth=1"));
+        assert!(is_hls_url("https://media.example.org/v.ism/Manifest#height=720"));
         assert_eq!(hls_filename("Song.m4a"), "Song.m4a");
         assert_eq!(hls_filename(".m3u8"), "video.ts");
     }
@@ -4524,6 +4529,7 @@ mod tests {
     #[test]
     fn hls_detection() {
         assert!(is_hls_url("https://a.com/live/master.m3u8?token=1"));
+        assert!(is_hls_url("https://a.com/lecture.ism/Manifest?sig=abc#height=720"));
         assert!(!is_hls_url("https://a.com/file.mp4"));
     }
 

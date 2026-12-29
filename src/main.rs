@@ -62,11 +62,11 @@ struct Cli {
     #[arg(short = 's', long = "start-queue")]
     start_queue: bool,
 
-    /// Treat the URL as an HLS (.m3u8) or DASH (.mpd) stream
+    /// Treat the URL as an HLS, DASH or Smooth Streaming link
     #[arg(long = "hls")]
     hls: bool,
 
-    /// Record live HLS or DASH in the console until the stream ends or Ctrl+C saves it
+    /// Record live HLS, DASH or Smooth Streaming in the console until the stream ends or Ctrl+C saves it
     #[arg(long = "record-live", requires = "cli_mode", conflicts_with_all = ["sub_lang", "add_to_queue", "gui_mode"])]
     record_live: bool,
 
@@ -349,7 +349,7 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         if cli.record_live && (torrent::is_torrent_source(&url) || klippo::core::video::web_url(&url).is_none()) {
-            return Err("Record live requires an HTTP or HTTPS HLS playlist or DASH manifest.".into());
+            return Err("Live recording requires an HTTP or HTTPS link to HLS, DASH or Smooth Streaming.".into());
         }
         if torrent::is_torrent_source(&url) {
             // The torrent names the file or folder; until its metadata comes, the

@@ -12,7 +12,8 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122905;
+const EXTENSION_BUILD = 2026122906;
+const CAPTURE_FORMATS_BUILD = 2026122906;
 const TRACK_SELECTION_BUILD = 2026122905;
 const DASH_CAPTURE_BUILD = 2026122902;
 const HLS_SECTIONS_BUILD = 2026122903;
@@ -39,7 +40,7 @@ const MEDIA_EXTS = {
 };
 const MIME_EXTS = {
   "video/mp4": "mp4", "video/webm": "webm", "video/x-matroska": "mkv", "video/quicktime": "mov", "video/x-flv": "flv",
-  "video/x-msvideo": "avi", "video/x-ms-wmv": "wmv", "video/3gpp": "3gp", "video/ogg": "ogv", "video/mpeg": "mpg",
+  "video/mp2t": "ts", "video/x-msvideo": "avi", "video/x-ms-wmv": "wmv", "video/3gpp": "3gp", "video/ogg": "ogv", "video/mpeg": "mpg",
   "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/ogg": "ogg",
   "audio/opus": "opus", "audio/wav": "wav", "audio/x-wav": "wav", "audio/webm": "weba", "audio/flac": "flac",
 };
@@ -495,6 +496,7 @@ function classify(details) {
   const nameExt = (/\.([a-z0-9]{1,5})$/i.exec(base.name || "") || ["", ""])[1].toLowerCase();
   const kind = manifestKind(details.url, mime, base.name, !MEDIA_EXTS[ext] && !MEDIA_EXTS[nameExt]);
   if (kind) return { ...base, kind, mime: manifestMime(kind), size: null,
+    ...(smoothAddress(details.url, mime) && { smooth: true, needsCaptureFormats: true, unverified: true }),
     ...(kind === "hls" && needsHlsCheck(details.url, mime, base.name) && { unverified: true }) };
 
   // Octet or "force download" media: name the type from the address extension,
@@ -634,6 +636,17 @@ async function inspectPlaylist(tabId, key, original) {
   }
   let lines = text.split(/\r?\n/).map((l) => l.trim());
 
+  if (lines.some(l => /^#EXT-X-(?:I-FRAMES-ONLY|IMAGES-ONLY)$/.test(l)) ||
+      lines.some(l => /^#EXT-X-(?:I-FRAME|IMAGE)-STREAM-INF:/.test(l)) && !lines.some(l => l.startsWith("#EXT-X-STREAM-INF:"))) {
+    if (!master.parent) retireRenditions(tabId, key);
+    master.previewPlaylist = master.hidden = true;
+    changed(tabId);
+    return;
+  }
+  if (master.previewPlaylist) {
+    delete master.previewPlaylist;
+    master.hidden = false;
+  }
   if (lines.some((l) => l.startsWith("#EXT-X-STREAM-INF:"))) {
     try {
       lines = hlsVariants(lines, base);
@@ -664,15 +677,20 @@ async function inspectPlaylist(tabId, key, original) {
         });
         continue;
       }
-      if (attr(a, "TYPE") !== "AUDIO" || !attr(a, "URI")) continue;
-      const url = mediaKey(mediaAddress(attr(a, "URI"), base));
-      if (!url || url === key) continue;
-      tabSet(audioPlaylists, tabId).add(url);
+      if (attr(a, "TYPE") !== "AUDIO") continue;
       const group = attr(a, "GROUP-ID");
-      // "audio-128000" or "aac_128k": the group name usually carries the bitrate.
-      const rank = Math.max(0, ...(group.match(/\d+/g) || ["0"]).map(Number));
-      if (!audioDetails.has(tabId)) audioDetails.set(tabId, new Map());
-      audioDetails.get(tabId).set(url, { parent: key, rank });
+      const uri = attr(a, "URI");
+      if (!group || !uri && /(?:^|,)\s*URI\s*=/.test(a)) continue;
+      // A missing URI is a real in-band track. It participates in
+      // language selection but must never create another download.
+      const url = uri ? mediaKey(mediaAddress(uri, base)) : "";
+      if (uri && (!url || url === key)) continue;
+      if (url) {
+        tabSet(audioPlaylists, tabId).add(url);
+        const rank = Math.max(0, ...(group.match(/\d+/g) || ["0"]).map(Number));
+        if (!audioDetails.has(tabId)) audioDetails.set(tabId, new Map());
+        audioDetails.get(tabId).set(url, { parent: key, rank });
+      }
       if (!audioByGroup.has(group)) audioByGroup.set(group, []);
       audioByGroup.get(group).push({
         url, isDefault: attr(a, "DEFAULT") === "YES", lang: attr(a, "LANGUAGE"), name: attr(a, "NAME"),
@@ -725,19 +743,21 @@ async function inspectPlaylist(tabId, key, original) {
         }
         continue;
       }
-      const hasAudioCodec = /mp4a|ac-3|ec-3|opus|vorbis|flac|alac/.test(codecs);
+      const hasAudioCodec = /mp4a|ac-3|ec-3|ac-4|opus|vorbis|flac|alac|mp3/.test(codecs);
+      const audioOnly = !resolution && !group && !!codecs &&
+        codecs.split(",").every(c => /^(?:mp4a|ac-3|ec-3|ac-4|opus|vorbis|flac|alac|mp3)(?:\.|$)/.test(c.trim()));
       const variant = {
-        key: vkey,
+        key: vkey, audioOnly,
         angle: primary?.name || "",
-        withAudio: hasAudioCodec,
+        withAudio: !audioOnly && (hasAudioCodec || !!audio),
         noAudio: !audio && codecs !== "" && !hasAudioCodec,
         bandwidth,
         averageBandwidth,
         quality: height ? `${height}p` : "",
         codec: codecName(attr(attrs, "CODECS")),
         resolution,
-        audioUrl: audio ? audio.url : "",
-        audioGroup,
+        audioUrl: !audioOnly && audio ? audio.url : "",
+        audioGroup: audioOnly ? "" : audioGroup,
         aac,
       };
       seen.set(vkey, variant);
@@ -753,6 +773,7 @@ async function inspectPlaylist(tabId, key, original) {
     const list = media.get(tabId);
     const keep = new Set(seen.keys());
     for (const group of audioByGroup.values()) for (const track of group) {
+      if (!track.url) continue;
       replaced.get(tabId)?.delete(track.url);
       keep.add(track.url);
     }
@@ -793,6 +814,8 @@ async function inspectPlaylist(tabId, key, original) {
         fmp4: existing?.fmp4 ?? loaded?.fmp4,
         audioUrl: v.audioUrl,
         audioGroup: v.audioGroup,
+        audioOnly: v.audioOnly,
+        audioRank: v.audioOnly ? v.bandwidth : 0,
         withAudio: v.withAudio,
         noAudio: v.noAudio,
         parent: key,
@@ -974,8 +997,20 @@ function chooseDashAudio(audios, languages = hostConfig.audioLanguages || []) {
 /** Keep one bitrate per camera, height and container, each joined with the audio. */
 async function inspectManifest(tabId, key, original) {
   const source = original || await readManifest(tabId, key);
-  if (!source?.current() || !/<(\w+:)?MPD[\s>]/.test(source.text)) return;
-  const { entry: manifest, text, current } = source;
+  if (!source?.current()) return;
+  const { entry: manifest, current } = source;
+  const smooth = /<(?:\w+:)?SmoothStreamingMedia\b/.test(source.text.slice(0, 2048));
+  const text = smooth ? smoothManifest(source.text) : source.text;
+  if (smooth) {
+    manifest.smooth = manifest.needsCaptureFormats = true;
+    delete manifest.unverified;
+    if (!text) {
+      manifest.unsupported = "This Smooth Streaming format needs H.264 video and compatible AAC audio.";
+      changed(tabId);
+      return;
+    }
+  }
+  if (!/<(\w+:)?MPD[\s>]/.test(text)) return;
   const mpd = /<(?:\w+:)?MPD\b([^>]*)>/.exec(text);
   const periods = dashPeriods(text, mpd?.[1]);
   const live = xmlAttr(mpd?.[1], "type").toLowerCase() === "dynamic";
@@ -1015,6 +1050,15 @@ async function inspectManifest(tabId, key, original) {
     changed(tabId);
   }
   const isVideo = r => r.mime.startsWith("video/") || r.height > 0;
+  const filtered = dashPreview(text) || /\bmimeType\s*=\s*["']image\//i.test(text);
+  if (!drm && filtered && !reps.some(isVideo)) {
+    manifest.previewPlaylist = manifest.hidden = true;
+    changed(tabId);
+    return;
+  }
+  delete manifest.previewPlaylist;
+  manifest.inferredAudio = reps.some(r => r.inferredAudio);
+  const needsCaptureFormats = smooth || filtered || manifest.inferredAudio;
   const isMp4 = r => !r.mime || r.mime.endsWith("/mp4");
   const isWebm = r => r.mime.endsWith("/webm");
   const hasMp4 = reps.some(r => isVideo(r) && isMp4(r));
@@ -1025,16 +1069,22 @@ async function inspectManifest(tabId, key, original) {
   const bounded = /<(?:\w+:)?SegmentTemplate\b[^>]*\sendNumber\s*=/.test(text);
   const mirrors = /<\/(?:\w+:)?BaseURL>\s*<(?:\w+:)?BaseURL\b|<BaseURL\/>\s*<BaseURL\/>/.test(text);
   const advanced = views.size > 1 || bounded || mirrors;
-  if (advanced || hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
+  if (needsCaptureFormats || advanced || hasMp4 && reps.some(r => isVideo(r) && isWebm(r))) await loadConfig(false);
   const audioGroups = {};
   for (const container of ["mp4", "webm"]) {
     const family = container === "webm" ? isWebm : isMp4;
     const videos = reps.filter(r => isVideo(r) && family(r));
     if (!videos.length) continue;
-    const audios = reps.filter(r => r.mime.startsWith("audio/") && family(r));
+    let audios = reps.filter(r => r.mime.startsWith("audio/") && family(r));
     // Older hosts do not recognize the container selection. A WebM
     // alternative must also preserve sound when the MP4 offers audio.
     if (container === "webm" && hasMp4 && (!hostConfig.build || (hasMp4Audio && !audios.length))) continue;
+    const mixed = !audios.length && reps.some(r => /^audio\/(webm|mp4)$/.test(r.mime));
+    if (mixed) {
+      audios = reps.filter(r => /^audio\/(webm|mp4)$/.test(r.mime));
+      await loadConfig(false);
+      if (!current()) return;
+    }
     if (audios.length > 1) {
       await loadAudioPreferences(tabId);
       audioGroups[container] = audios;
@@ -1057,12 +1107,12 @@ async function inspectManifest(tabId, key, original) {
         key: url, url, kind: "dash", mime: "application/dash+xml", container,
         quality: short ? short + "p" : "",
         angle: v.angle || (cameras ? "Main camera" : ""),
-        advancedDash: advanced,
+        smooth, advancedDash: advanced, needsCaptureFormats: needsCaptureFormats || mixed, mixed,
         codec: codecName(v.codecs),
         videoBandwidth: v.bandwidth,
         bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
         duration: duration || null,
-        live, requiresDash: advanced || !!manifest.requiresDash, multiLive: live && periods.length > 1,
+        live, requiresDash: mixed || needsCaptureFormats || advanced || !!manifest.requiresDash, multiLive: live && periods.length > 1,
         withAudio: !!audio,
         encrypted: drm,
         parent: key,
@@ -1273,7 +1323,9 @@ function formatDuration(s) {
 }
 
 function formatName(item) {
+  if (item.smooth) return "Smooth Streaming";
   if (item.kind === "hls") return "HLS";
+  if (item.kind === "dash" && item.mixed) return "DASH · MKV (FFmpeg)";
   if (item.kind === "dash") return item.container === "webm" ? "DASH · WebM" : item.container === "mp4" ? "DASH · MP4" : "DASH";
   const ext = MEDIA_EXTS[extOf(item.url)] ? extOf(item.url) : MIME_EXTS[item.mime] || item.mime.split("/")[1] || "";
   return ext.toUpperCase();
@@ -1423,7 +1475,7 @@ function mediaSize(item, tabId) {
   const parent = item.parent && media.get(tabId)?.find(m => m.key === item.parent);
   const choices = parent?.audioGroups?.[item.audioGroup];
   const preferred = Array.isArray(choices) && (preferredAudio(choices, audioLanguages(tabId)) || choices[0]);
-  const audioUrl = preferred?.url || item.audioUrl || pairedAudio(tabId, item)?.url || "";
+  const audioUrl = preferred ? preferred.url : item.audioUrl || pairedAudio(tabId, item)?.url || "";
   if (item.live) return { bytes: null, estimated: true, audioUrl };
   const audio = audioUrl && (media.get(tabId) || []).find(m => m.url === audioUrl);
   let bytes;
@@ -1444,6 +1496,15 @@ function mediaSize(item, tabId) {
 }
 
 function streamUpdateReason(item, tabId, audioUrl) {
+  if (item.inlineAudio) {
+    const audio = media.get(tabId)?.find(a => a.key === audioUrl);
+    if (!audio || audio.encrypted || audio.unsupported || audio.previewPlaylist || !audio.audioOnly) {
+      return "The separate audio playlist is unavailable. Refresh the player and check again.";
+    }
+  }
+  if (hostConfig.build < CAPTURE_FORMATS_BUILD && item.needsCaptureFormats) {
+    return "Update Klippo on this PC to save this stream with the selected tracks.";
+  }
   if (hostConfig.build >= TRACK_SELECTION_BUILD) return "";
   if (item.advancedDash) return "Update Klippo on this PC to save the selected DASH stream.";
   if (item.kind !== "hls") return "";
@@ -2194,8 +2255,9 @@ function mediaFileName(item, title) {
   const siblings = (media.get(item.tabId) || []).filter((m) => m.parent && m.parent === item.parent);
   if (item.angle && item.kind === "dash") base += " (" + cleanName(item.angle) + ")";
   if (item.quality && siblings.length > 1) base += ` (${item.quality})`;
+  if (item.kind === "hls" && item.audioOnly) return base + ".m4a";
   if (item.kind === "hls") return item.fmp4 ? `${base}.mp4` : base; // Klippo picks .mp4 or .ts by content
-  if (item.kind === "dash") return base + (item.container === "webm" ? ".webm" : ".mp4");
+  if (item.kind === "dash") return base + (item.mixed ? ".mkv" : item.container === "webm" ? ".webm" : ".mp4");
   const ext = MEDIA_EXTS[extOf(item.url)] ? extOf(item.url) : MIME_EXTS[item.mime] || "mp4";
   return `${base}.${ext}`;
 }
@@ -2234,8 +2296,8 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
   try {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
-  if (item.kind === "dash" && !item.parent && (runningReads.has(item) || pendingPlaylists.get(tabId)?.has(key))) {
-    return { ok: false, error: "Still checking the DASH stream. Choose a quality in a moment." };
+  if ((item.kind === "dash" || item.kind === "hls" && !item.live) && !item.parent && (runningReads.has(item) || pendingPlaylists.get(tabId)?.has(key))) {
+    return { ok: false, error: "Still checking the stream. Choose a quality in a moment." };
   }
   if (item.kind === "file" && item.hasAudio !== true && !isAudioFile(item)) {
     if (!(await tracksReady(tabId, item))) return { ok: false, error: "Still checking the audio. Try again in a moment." };

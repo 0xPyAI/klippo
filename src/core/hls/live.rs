@@ -57,10 +57,12 @@ fn opening_skip(windows: &[MediaPlaylist], window_ms: u64) -> usize {
 impl RecordingTrack {
     fn new(dir: &Path, playlist: MediaPlaylist, stream: Stream) -> io::Result<Self> {
         let name = if stream == Stream::Video { "video.bin" } else { "audio.bin" };
+        let mut file = File::create_new(dir.join(name))?;
+        if let Some(bytes) = &playlist.smooth_header { file.write_all(bytes)?; }
         Ok(Self {
             playlist,
             stream,
-            file: File::create_new(dir.join(name))?,
+            file,
             scratch: dir.join(format!("{}.part", stream.prefix())),
             last: None,
             next: None,
@@ -428,7 +430,7 @@ impl RecordingTrack {
         let (text, base) = loop {
             match timeout(Duration::from_secs(15), fetch_if_playlist(&grabber.request, client, source)).await {
                 Ok(Ok(Some(text))) => break text,
-                Ok(Ok(None)) | Ok(Err(_)) if self.playlist.parent.is_some() && tries == 0 => {
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) if self.playlist.parent.is_some() && tries == 0 => {
                     // An expired URL can return an HTML error page with
                     // status 200. Ask the parent once before retrying.
                     if let Ok(next) = self.renew(grabber, client).await {
@@ -455,7 +457,7 @@ impl RecordingTrack {
     }
 
     async fn update(&mut self, grabber: &HLSGrabber, client: &Client, next: MediaPlaylist) -> Result<(), BoxError> {
-        if self.playlist.dash.is_some() != next.dash.is_some() || !next.period_ends.is_empty() {
+        if self.playlist.smooth_header != next.smooth_header || self.playlist.dash.is_some() != next.dash.is_some() || !next.period_ends.is_empty() {
             return Err("The broadcast changed playlist types.".into());
         }
         if next.dash.is_some() {
@@ -484,7 +486,7 @@ async fn refresh_dash(
     let mut tries = 0;
     let (text, base) = loop {
         match timeout(Duration::from_secs(15), fetch_if_playlist(&grabber.request, client, source)).await {
-            Ok(Ok(Some(data))) if dash::looks_like_mpd(&data.0) => break data,
+            Ok(Ok(Some(data))) if dash::adaptive_manifest(&data.0) => break data,
             Ok(Ok(_)) => return Err("The live address stopped returning a DASH manifest.".into()),
             Ok(Err(e)) if tries >= 2 => return Err(e),
             Err(_) if tries >= 2 => return Err("The live DASH manifest timed out.".into()),
@@ -651,7 +653,9 @@ impl HLSGrabber {
         let audio_ms = sound.as_mut().map(|track| std::mem::take(&mut track.section_ms)).unwrap_or_default();
         drop((picture, sound));
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
-        if video_ms.len() > 1 || audio_ms.len() > 1 {
+        let mixed = !hls && has_audio &&
+            mkvmux::looks_like_webm(&work.path().join("video.bin")) != mkvmux::looks_like_webm(&work.path().join("audio.bin"));
+        if mixed || video_ms.len() > 1 || audio_ms.len() > 1 {
             let audio = has_audio.then_some(audio_ms.as_slice());
             match self.join_sections(work.path(), &video_ms, audio, hls).await {
                 Ok(path) => return Ok(path),

@@ -79,6 +79,8 @@ pub fn decrypt_segment(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec
 
 #[derive(Debug, Clone, Default)]
 pub struct MediaPlaylist {
+    /// Smooth Streaming embeds codec configuration in the XML.
+    pub(crate) smooth_header: Option<Arc<Vec<u8>>>,
     /// `#EXT-X-MAP` initialization section (fragmented MP4 streams).
     pub init: Option<HlsSegment>,
     /// A new initialization section applies starting at this media segment.
@@ -469,7 +471,16 @@ impl HLSGrabber {
         let playlist = |rep| if self.finish_tx.is_some() { mpd.recording_playlist(rep) } else { mpd.playlist(rep) };
         let mut picture = playlist(video)?;
         picture.source = source.to_string();
-        let sound = selected.map(playlist).transpose()?;
+        let mut sound = selected.map(playlist).transpose()?;
+        if selected.is_some_and(|r| r.is_webm() != video.is_webm()) && !picture.live && picture.period_ends.is_empty() {
+            // The section joiner uses local files only and can copy
+            // unlike MP4/WebM tracks into a single Matroska container.
+            if let Some(track) = sound.as_mut() {
+                for list in [&mut picture, track] {
+                    list.period_ends.push(list.segments.len() + usize::from(list.init.is_some()));
+                }
+            }
+        }
         Ok((picture, sound, mpd.tracks_for(height, &langs)))
     }
 
@@ -481,36 +492,51 @@ impl HLSGrabber {
     /// and subtitle choices.
     async fn resolve_source(&self, client: &Client, url: &str) -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
         let master = self.master_url.as_ref().filter(|m| *m != url).map(|m| Parent::new(m.clone(), Definitions::new()));
-        self.resolve_with_parent(client, url, Definitions::new(), master).await
+        self.resolve_with_parent(client, url, Definitions::new(), master, Stream::Video).await
     }
 
-    async fn resolve_with_parent(&self, client: &Client, url: &str, mut parent: Definitions, mut master: Option<Arc<Parent>>)
+    async fn resolve_with_parent(&self, client: &Client, url: &str, mut parent: Definitions, mut master: Option<Arc<Parent>>, stream: Stream)
         -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
         let mut url = url.to_string();
         let mut audio = None;
         let mut found = StreamTracks::default();
         // Master playlists can nest; three levels is plenty.
         for _ in 0..3 {
-            let Some((text, parsed)) = fetch_if_playlist(&self.request, client, &url).await? else {
-                return Ok((MediaPlaylist { segments: vec![HlsSegment { url, mirrors: None, byte_range: None, key: None }], ..Default::default() }, audio, found));
-            };
-            if dash::looks_like_mpd(&text) {
-                let (video, audio, tracks) = self.dash_tracks(&text, &parsed, &url)?;
-                return Ok((video, audio.map(Box::new).map(AudioSource::Segments), tracks));
+            let mut response = fetch_if_playlist(&self.request, client, &url).await;
+            // Capture the actual stable IDs while a live browser choice is
+            // still current. Successful ordinary VOD needs no extra GET.
+            let need_parent = response.as_ref().ok().and_then(Option::as_ref).is_none_or(|(text, _)| {
+                self.finish_tx.is_some() || variables::imports(text)
+            });
+            if let Some(previous) = master.as_ref().filter(|m| !m.known() && need_parent) {
+                if let Ok((snapshot, defs)) = previous.read(&self.request, client).await {
+                    master = Some(snapshot);
+                    parent = defs;
+                }
             }
-            // A browser can select a rendition directly. Read the parent
-            // only when the child explicitly requests a variable from it.
-            if parent.is_empty() && variables::imports(&text) {
-                if let Some(master) = self.master_url.as_deref().filter(|m| *m != url) {
-                    if let Some((body, base)) = fetch_if_playlist(&self.request, client, master).await? {
-                        parent = variables::expand(&body, &base, &Definitions::new())?.1;
+            if !matches!(response, Ok(Some(_))) {
+                if let Some(snapshot) = master.as_ref() {
+                    for alternative in snapshot.backups(&url, stream) {
+                        if let Ok(Some(body)) = fetch_if_playlist(&self.request, client, &alternative).await {
+                            if !body.0.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") { continue; }
+                            url = alternative;
+                            response = Ok(Some(body));
+                            break;
+                        }
                     }
                 }
+            }
+            let Some((text, parsed)) = response? else {
+                return Ok((MediaPlaylist { segments: vec![HlsSegment { url, mirrors: None, byte_range: None, key: None }], ..Default::default() }, audio, found));
+            };
+            if dash::adaptive_manifest(&text) {
+                let (video, audio, tracks) = self.dash_tracks(&text, &parsed, &url)?;
+                return Ok((video, audio.map(Box::new).map(AudioSource::Segments), tracks));
             }
             let (expanded, defs) = variables::expand(&text, &parsed, &parent)?;
             match parse_expanded(&expanded, &parsed, &self.audio_langs, None)? {
                 Playlist::Master { video, audio: a, tracks } => {
-                    master = Some(Parent::new(url, parent));
+                    master = Some(Parent::capture(url, parent, &expanded, &parsed));
                     url = video;
                     parent = defs;
                     audio = audio.or_else(|| a.map(|url| AudioSource::Url(url, parent.clone(), master.clone())));
@@ -561,7 +587,7 @@ pub(crate) async fn stream_tracks_for(
         }
     }
     let Some((text, parsed)) = fetch_if_playlist(request, &client, url).await? else { return Ok(StreamTracks::default()) };
-    if dash::looks_like_mpd(&text) {
+    if dash::adaptive_manifest(&text) {
         let (height, audio) = dash::fragment_choice(&parsed);
         let langs: Vec<_> = audio.into_iter().chain(languages.iter().cloned()).collect();
         return Ok(dash::inspect(&text, &parsed)?.tracks_for(height, &langs));
@@ -606,7 +632,7 @@ async fn fetch_if_playlist(request: &RequestOptions, client: &Client, url: &str)
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    Ok((trimmed.starts_with("#EXTM3U") || dash::looks_like_mpd(trimmed)).then_some((text, base)))
+    Ok((trimmed.starts_with("#EXTM3U") || dash::adaptive_manifest(trimmed)).then_some((text, base)))
 }
 
 impl HLSGrabber {
@@ -655,12 +681,16 @@ impl HLSGrabber {
             }
             let preferred = tracks::choose_audio(&found.audio, &self.audio_langs).filter(|t| self.audio_langs.iter().any(|w| tracks::fits(t, w)));
             if let Some(track) = preferred.filter(|_| found.audio.len() > 1) {
-                audio_url = Some(track.url.clone());
+                audio_url = (!track.url.is_empty()).then(|| track.url.clone());
             }
         }
-        let audio = match audio_url.map(|url| AudioSource::Url(url, Definitions::new(), video.parent.clone())).or(master_audio) {
+        let embedded = Url::parse(&self.m3u8_url).ok().is_some_and(|url| {
+            url.fragment().is_some_and(|s| s.split('&').any(|part| part == "klippo-audio=embedded"))
+        });
+        let selected = audio_url.map(|url| AudioSource::Url(url, video.imports.clone(), video.parent.clone())).or(master_audio);
+        let audio = match selected.filter(|a| !embedded || matches!(a, AudioSource::Segments(_))) {
             Some(AudioSource::Url(url, imports, master)) => Some(tokio::select! {
-                p = self.resolve_with_parent(&client, &url, imports, master) => p?.0,
+                p = self.resolve_with_parent(&client, &url, imports, master, Stream::Audio) => p?.0,
                 _ = &mut stopped => return Err(Box::new(DownloadStopped)),
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
             }),
@@ -705,6 +735,9 @@ impl HLSGrabber {
         let keys = Arc::new(keys);
 
         let mut revision = Revision::default();
+        for playlist in std::iter::once(&video).chain(audio.as_ref()) {
+            if let Some(header) = &playlist.smooth_header { revision.initialization(header); }
+        }
         for (stream, index, part) in &parts {
             let key = part.key.as_ref().and_then(|k| keys.get(&k.uri));
             revision.segment(stream.prefix(), *index, part, key);
@@ -713,6 +746,8 @@ impl HLSGrabber {
         let semaphore = Arc::new(Semaphore::new(self.connections));
         let mut tasks: JoinSet<Result<(), String>> = JoinSet::new();
 
+        let video_backup = renewal::VodBackup::new(&video, Stream::Video);
+        let audio_backup = audio.as_ref().and_then(|a| renewal::VodBackup::new(a, Stream::Audio));
         for (stream, idx, part) in &parts {
             let part_path = self.part_path(*stream, *idx);
             if let Ok(meta) = fs::metadata(&part_path) {
@@ -738,6 +773,7 @@ impl HLSGrabber {
             let label = format!("{}{}", stream.prefix(), idx);
             let (stream, idx) = (*stream, *idx);
             let keys = keys.clone();
+            let backup = if stream == Stream::Video { video_backup.clone() } else { audio_backup.clone() };
             tasks.spawn(async move {
                 let _permit = permit;
                 let mut last_err = String::new();
@@ -750,7 +786,18 @@ impl HLSGrabber {
                         }
                     }
                     let res = tokio::select! {
-                        r = fetch_part(&client, &request, &part, &part_path, &progress, &keys) => r,
+                        r = async {
+                            let mut result = fetch_part(&client, &request, &part, &part_path, &progress, &keys).await;
+                            if let Some(plan) = &backup {
+                                let mut start = 0;
+                                while matches!(result, Err(PartError::Expired(_) | PartError::Retry(_))) {
+                                    let Some((slot, other)) = plan.part(&client, &request, idx, &part, start).await else { break };
+                                    start = slot + 1;
+                                    result = fetch_part(&client, &request, &other, &part_path, &progress, &keys).await;
+                                }
+                            }
+                            result
+                        } => r,
                         _ = wait_for_true(&mut stop_rx) => return Ok(()),
                     };
                     match res {
@@ -790,10 +837,9 @@ impl HLSGrabber {
             return Err(Box::new(DownloadStopped));
         }
 
-        let count = |s: Stream| parts.iter().filter(|(p, ..)| *p == s).count();
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         let (path, start) = if !sections {
-            self.assemble(count(Stream::Video), count(Stream::Audio)).await?
+            self.assemble(&video, audio.as_ref()).await?
         } else {
             (self.assemble_periods(&video, audio.as_ref()).await?, 0.)
         };
@@ -837,20 +883,17 @@ impl HLSGrabber {
 
     /// Joins the downloaded parts into the output file. Also returns the
     /// stream's first time (seconds), where the file starts: subtitles count from it.
-    async fn assemble(&self, video_parts: usize, audio_parts: usize) -> Result<(PathBuf, f64), BoxError> {
+    async fn assemble(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>) -> Result<(PathBuf, f64), BoxError> {
         if let Some(parent) = self.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let video_file = self.temp_dir.join("video.bin");
-        self.concat(Stream::Video, video_parts, &video_file)?;
-        let audio_file = self.temp_dir.join("audio.bin");
-        let has_audio = audio_parts > 0;
-        if has_audio {
-            self.concat(Stream::Audio, audio_parts, &audio_file)?;
+        self.concat(Stream::Video, video, &self.temp_dir.join("video.bin"))?;
+        if let Some(sound) = audio {
+            self.concat(Stream::Audio, sound, &self.temp_dir.join("audio.bin"))?;
         }
-
+        let has_audio = audio.is_some();
         let result = self.assemble_files(&self.temp_dir, has_audio).await?;
         let _ = resume::clear(&self.temp_dir, Source::Hls);
         Ok(result)
@@ -947,12 +990,13 @@ impl HLSGrabber {
     }
 
     /// Joins the parts of one stream in order.
-    fn concat(&self, stream: Stream, count: usize, to: &Path) -> io::Result<()> {
-        self.concat_range(stream, 0..count, to)
+    fn concat(&self, stream: Stream, list: &MediaPlaylist, to: &Path) -> io::Result<()> {
+        self.concat_range(stream, 0..list.parts().count(), to, list.smooth_header.as_deref().map(Vec::as_slice))
     }
 
-    fn concat_range(&self, stream: Stream, parts: std::ops::Range<usize>, to: &Path) -> io::Result<()> {
+    fn concat_range(&self, stream: Stream, parts: std::ops::Range<usize>, to: &Path, header: Option<&[u8]>) -> io::Result<()> {
         let mut out = io::BufWriter::with_capacity(1 << 20, File::create(to)?);
+        if let Some(bytes) = header { out.write_all(bytes)?; }
         for idx in parts {
             let mut part = File::open(self.part_path(stream, idx))?;
             io::copy(&mut part, &mut out)?;
@@ -1156,10 +1200,23 @@ fn parse_playlist(text: &str, base: &Url) -> Result<Playlist, BoxError> {
     parse_playlist_with(text, base, &[], None)
 }
 
-/// One `#EXT-X-STREAM-INF` entry: (AAC or unknown audio, bandwidth), address, audio group, subtitle group.
-type Variant = ((bool, u64), String, Option<String>, Option<String>, Option<String>);
-/// The VIDEO group links named camera angles to the same audio and captions.
-type VariantInfo = ((bool, u64), Option<String>, Option<String>, Option<String>);
+/// Require positive evidence for an audio-only variant. A missing resolution
+/// alone is common in real video playlists.
+pub(crate) fn audio_variant(attrs: &str) -> bool {
+    if attr_value(attrs, "RESOLUTION").is_some() || attr_value(attrs, "VIDEO").is_some() {
+        return false;
+    }
+    attr_value(attrs, "CODECS").is_some_and(|codecs| {
+        codecs.split(',').all(|codec| {
+            matches!(codec.trim().to_ascii_lowercase().split('.').next(),
+                Some("mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "vorbis" | "flac" | "alac" | "mp3"))
+        })
+    })
+}
+
+/// Prefer video, then AAC compatibility, then bitrate.
+type Variant = ((bool, bool, u64), String, Option<String>, Option<String>, Option<String>);
+type VariantInfo = ((bool, bool, u64), Option<String>, Option<String>, Option<String>);
 
 /// Parses a playlist. For a master playlist, `variant` names the variant to
 /// take (else the best one), and `audio_langs` the audio languages to choose first.
@@ -1176,9 +1233,10 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
     }
 
     let mut variants: Vec<Variant> = Vec::new();
+    let mut previews = false;
     let mut pending_variant: Option<VariantInfo> = None;
     let mut angles: Vec<(String, String)> = Vec::new();
-    // Renditions with their own playlist: (audio, group, track).
+    // An audio rendition without a URI is already in the video.
     let mut renditions: Vec<(bool, String, Track)> = Vec::new();
     let mut media = MediaPlaylist { source: base.to_string(), ..Default::default() };
     let mut segment_ms = 0;
@@ -1203,13 +1261,17 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
     };
 
     for line in lines {
-        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+        if matches!(line, "#EXT-X-I-FRAMES-ONLY" | "#EXT-X-IMAGES-ONLY") {
+            return Err("This HLS playlist contains only seek previews or thumbnails.".into());
+        } else if line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") || line.starts_with("#EXT-X-IMAGE-STREAM-INF:") {
+            previews = true;
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             let bandwidth = attr_value(attrs, "BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0);
             // AAC audio joins into MP4 and TS alike; AC-3/E-AC-3 variants come second.
             let codecs = attr_value(attrs, "CODECS").unwrap_or_default().to_ascii_lowercase();
             let aac = !(codecs.contains("ac-3") || codecs.contains("ec-3")) || codecs.contains("mp4a");
             pending_variant =
-                Some(((aac, bandwidth), attr_value(attrs, "AUDIO"), attr_value(attrs, "SUBTITLES"), attr_value(attrs, "VIDEO")));
+                Some(((!audio_variant(attrs), aac, bandwidth), attr_value(attrs, "AUDIO"), attr_value(attrs, "SUBTITLES"), attr_value(attrs, "VIDEO")));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
             let kind = attr_value(attrs, "TYPE").unwrap_or_default().to_ascii_uppercase();
             if kind == "VIDEO" {
@@ -1218,12 +1280,17 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
                         angles.push((group, base.join(&uri)?.to_string()));
                     }
                 }
-            } else if let (true, Some(uri)) = (kind == "AUDIO" || kind == "SUBTITLES", attr_value(attrs, "URI")) {
+            } else if kind == "AUDIO" || kind == "SUBTITLES" {
+                let url = match attr_value(attrs, "URI") {
+                    Some(uri) if !uri.trim().is_empty() => base.join(&uri)?.to_string(),
+                    None if kind == "AUDIO" => String::new(),
+                    _ => continue,
+                };
                 let yes = |key: &str| attr_value(attrs, key).is_some_and(|d| d.eq_ignore_ascii_case("YES"));
                 let track = Track {
                     name: attr_value(attrs, "NAME").unwrap_or_default(),
                     lang: attr_value(attrs, "LANGUAGE").unwrap_or_default(),
-                    url: base.join(&uri)?.to_string(),
+                    url,
                     default: yes("DEFAULT"),
                     forced: yes("FORCED"),
                     ..Default::default()
@@ -1308,6 +1375,7 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
 
     media.live = !ended;
     if variants.is_empty() {
+        if previews { return Err("This HLS master contains only seek previews or thumbnails.".into()); }
         return Ok(Playlist::Media(Box::new(media)));
     }
     // The variant asked for (the same address, or the same without the query), else the best.
@@ -1338,7 +1406,7 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
         out
     };
     let tracks = StreamTracks { audio: in_group(true, &chosen.2), subtitles: in_group(false, &chosen.3), ..Default::default() };
-    let audio = tracks::choose_audio(&tracks.audio, audio_langs).map(|t| t.url.clone());
+    let audio = tracks::choose_audio(&tracks.audio, audio_langs).filter(|t| !t.url.is_empty()).map(|t| t.url.clone());
     let video = angle.map(|(_, url)| url).unwrap_or(&chosen.1).clone();
     Ok(Playlist::Master { video, audio, tracks })
 }

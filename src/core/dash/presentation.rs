@@ -195,7 +195,7 @@ impl Mpd {
             let byte_range = range.map(|r| byte_range(Some(r)).ok_or("Invalid DASH byte range.")).transpose()?;
             rep.base.segment(u, byte_range)
         };
-        let mut media = MediaPlaylist { live: self.live, target_seconds: self.update_secs, ..Default::default() };
+        let mut media = MediaPlaylist { live: self.live, target_seconds: self.update_secs, smooth_header: rep.smooth_header.clone(), ..Default::default() };
         let scale = rep.template.as_ref().map(|t| t.timescale).or_else(|| rep.list.as_ref().map(|l| l.timescale)).unwrap_or(1);
         if scale == 0 {
             return Err(INVALID.into());

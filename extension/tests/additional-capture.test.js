@@ -25,7 +25,19 @@ function attach(ui, get) {
   class LocalURL extends URL {
     static createObjectURL() { return "blob:" + new URL(page).origin + "/" + ++next; }
   }
+  class LocalReader {
+    get result() { return this.data; }
+    readAsArrayBuffer(blob) {
+      return blob.arrayBuffer().then(value => { this.data = new Uint8Array(value).slice().buffer; });
+    }
+  }
+  class LocalEvents extends Element {
+    constructor(url) { super("events"); this.url = url; }
+    close() { this.closed = true; }
+  }
   class LocalXHR extends Element {
+    get response() { return this.data; }
+    set response(value) { this.data = value; }
     constructor() { super("xhr"); this.responseType = "json"; }
     open(method, url) { this.responseURL = url; }
     getResponseHeader(key) { return key === "content-type" ? this.type : ""; }
@@ -43,6 +55,9 @@ function attach(ui, get) {
   let next = 0;
   const { window, document } = ui;
   window.Response = LocalResponse;
+  window.Blob = class LocalBlob extends Blob {};
+  window.EventSource = LocalEvents;
+  window.structuredClone = structuredClone;
   window.fetch = async src => {
     const { body, type = octet, status = 200, headers, final } = get(src);
     const response = new LocalResponse(body, { status, headers: {
@@ -52,8 +67,10 @@ function attach(ui, get) {
     return response;
   };
   vm.runInNewContext(main, { window, document, location: new URL(page), URL: LocalURL, TextDecoder, setTimeout,
-    clearTimeout, CustomEvent, Blob, Response: LocalResponse, XMLHttpRequest: LocalXHR, MediaSource, SourceBuffer, HTMLVideoElement: Video });
-  return { fetch: window.fetch, object: LocalURL.createObjectURL, xhr: new LocalXHR(), MediaSource, Response: window.Response };
+    clearTimeout, CustomEvent, Blob, atob, TransformStream, WritableStream, FileReader: LocalReader,
+    Response: LocalResponse, XMLHttpRequest: LocalXHR, MediaSource, SourceBuffer, HTMLVideoElement: Video });
+  return { fetch: window.fetch, object: LocalURL.createObjectURL, xhr: new LocalXHR(), MediaSource, Response: window.Response,
+    Blob: window.Blob, clone: window.structuredClone, Reader: LocalReader };
 }
 
 function hints(ui) {
@@ -411,8 +428,8 @@ function binaryPlayer() {
     const bridge = attach(ui, () => reply);
     return {
       items: () => plain(bg.context.visibleItems(7)),
-      async read(src, body, range, etag) {
-        const headers = { ...(range && { "content-range": range }), ...(etag && { etag }) };
+      async read(src, body, range, etag, extra) {
+        const headers = { ...(range && { "content-range": range }), ...(etag && { etag }), ...extra };
         const status = range ? 206 : 200;
         reply = { body, status, headers };
         const received = { method: "GET", url: src, requestId: "observe", type: "xmlhttprequest", tabId: 7,
@@ -589,6 +606,29 @@ test("separate players retain the correct playlist through Fetch clones and stre
     async r => (await r.body.pipeThrough(new TransformStream()).getReader().read()).value,
     async (r, api) => new api.Response(r.body).arrayBuffer(),
     async (r, api) => new api.Response(await r.blob()).clone().arrayBuffer(),
+    async (r, api) => new api.Blob([await r.arrayBuffer()]).arrayBuffer(),
+    async (r, api) => {
+      const bytes = await r.arrayBuffer();
+      const moved = api.clone(bytes, { transfer: [bytes] });
+      assert.equal(bytes.byteLength, 0);
+      return moved;
+    },
+    async r => {
+      let bytes;
+      await r.body.pipeTo(new WritableStream({ write(chunk) { bytes = chunk; } }));
+      return bytes;
+    },
+    async (r, api) => {
+      const reader = new api.Reader();
+      await reader.readAsArrayBuffer(await r.blob());
+      return reader.result;
+    },
+    async (r, api) => {
+      const { xhr } = api;
+      xhr.open("GET", own);
+      Object.assign(xhr, { responseType: "arraybuffer", response: new ArrayBuffer(20), readyState: 4, status: 200, type: "video/mp4" });
+      return xhr.response; // The player reads the native getter before the extension's load event.
+    },
   ];
   if (Response.prototype.bytes) modes.push(r => r.bytes());
   for (const consume of modes) {
@@ -597,6 +637,9 @@ test("separate players retain the correct playlist through Fetch clones and stre
   }
   const copy = await twoPlayers({ parts: [own], manifest, consume: async r => new Uint8Array((await r.body.getReader().read()).value) });
   assert.deepEqual(copy.downloads(), [], "independent data without identity must still ask");
+  const mixed = await twoPlayers({ parts: [own], manifest, consume: async (r, api) =>
+    new api.Blob([await r.arrayBuffer(), new Uint8Array(8)]).arrayBuffer() });
+  assert.deepEqual(mixed.downloads(), [], "mixed-source Blobs stay ambiguous");
 });
 
 test("large leading MP4 indexes and padding are bounded and verified before reporting video", async () => {
@@ -726,4 +769,220 @@ test("a video player in a resolver response needs an explicit media type for an 
   await sleep(20);
   assert.deepEqual(hints(ui), [{ url: "https://cdn.example.org/watch.php?id=7", kind: "file", mime: "video/mp4" }]);
   assert.deepEqual(ui.downloads(), []);
+});
+
+function containerSamples(video) {
+  const avi = Buffer.alloc(400000);
+  avi.write("RIFF");
+  avi.writeUInt32LE(avi.length - 8, 4);
+  avi.write("AVI LIST", 8);
+  avi.writeUInt32LE(116, 16);
+  avi.write("hdrlavih", 20);
+  avi.write("strh", 80);
+  avi.writeUInt32LE(48, 84);
+  avi.write(video ? "vids" : "auds", 88);
+  avi.write("LIST", 136);
+  avi.write("movi", 144);
+  const flv = Buffer.alloc(400000);
+  flv.set([70, 76, 86, 1, video ? 5 : 4, 0, 0, 0, 9]);
+  flv.set([video ? 9 : 8, 0, 0, 16], 13);
+  flv[24] = 0x17;
+  const mpg = Buffer.alloc(400000);
+  mpg.set([0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xf8]);
+  mpg.set([0, 0, 1, video ? 0xe0 : 0xc0], 20);
+  if (video) mpg.set([0, 0, 1, 0xb3], 42);
+  const ts = Buffer.alloc(188 * 2400, 0xff);
+  for (let i = 0; i < ts.length; i += 188) ts.set([0x47, 0x1f, 0xff, 0x10], i);
+  // PAT -> PMT on PID 32 -> video or audio elementary stream on PID 256.
+  ts.set([0x47, 0x40, 0, 0x10, 0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe0, 32]);
+  ts.set([0x47, 0x40, 32, 0x10, 0, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 0, 0xf0, 0,
+    video ? 27 : 15, 0xe1, 0, 0xf0, 0], 188);
+  ts.set([0x47, 0x41, 0, 0x10, 0, 0, 1, video ? 0xe0 : 0xc0], 376);
+  return { avi, flv, mpg, ts };
+}
+
+test("unnamed legacy files require a video stream and transport fragments must never become downloads", async () => {
+  for (const [type, sample] of Object.entries(containerSamples(true))) {
+    const player = await binaryPlayer();
+    await player.read(url + ".bin", sample);
+    assert.equal(player.items()[0]?.type, type);
+    assert.equal(player.items()[0]?.size, sample.length);
+  }
+  const rejected = await binaryPlayer();
+  for (const [type, audio] of Object.entries(containerSamples(false))) await rejected.read(url + type + ".bin", audio);
+  const { ts } = containerSamples(true);
+  await rejected.read(url + ".dat", ts, "bytes 0-" + (ts.length - 1) + "/" + (ts.length * 2));
+  ts[188 * 6] = 0;
+  await rejected.read(url + ".bin", ts);
+  assert.deepEqual(rejected.items(), []);
+});
+
+test("a zero-length mdat extends to EOF with no Content-Length only after a validated movie index", async () => {
+  const data = Buffer.from(file);
+  data.writeUInt32BE(0, data.indexOf("mdat") - 4);
+  const player = await binaryPlayer();
+  const headers = { "content-length": "" };
+  await player.read(url + ".bin", data, null, null, headers);
+  assert.equal(player.items()[0]?.type, "mp4");
+  const unverified = await binaryPlayer();
+  await unverified.read(url, Buffer.concat([m.ftyp(), data.subarray(data.indexOf("mdat") - 4)]), null, null, headers);
+  await unverified.read(url + ".dat", data.subarray(0, data.indexOf("mdat") + 4), null, null, headers);
+  assert.deepEqual(unverified.items(), []);
+});
+
+test("streaming player records arrive before EOF without consuming or replaying the player's request", async () => {
+  const source = { data: { getLesson: { videoPlayer: { sources: [{ file: master }] } } } };
+  for (const [type, record] of [
+    ["text/event-stream", "event: next\r\ndata: " + JSON.stringify(source) + "\r\n\r\n"],
+    ["application/x-ndjson", "{invalid}\n" + JSON.stringify(source) + "\n"],
+    ["application/json-seq", "\x1e" + JSON.stringify(source, null, 2) + "\n"],
+  ]) {
+    const ui = await panel({ globals });
+    let requests = 0, writer;
+    const body = new ReadableStream({ start(c) { writer = c; } });
+    const bridge = attach(ui, () => { requests++; return { type, body, headers: { "content-length": "" } }; });
+    const reply = await bridge.fetch(url + "/graphql", { method: "POST" });
+    const result = reply.text();
+    const encoded = new TextEncoder().encode(record);
+    writer.enqueue(encoded.slice(0, -8));
+    await settle();
+    assert.deepEqual(hints(ui), []);
+    writer.enqueue(encoded.slice(-8));
+    await sleep(30);
+    const list = hints(ui);
+    writer.close();
+    assert.equal(await result, record);
+    assert.equal(requests, 1);
+    assert.deepEqual(list.map(i => i.url), [master], type);
+    assert.deepEqual(ui.downloads(), []);
+    assert.deepEqual(ui.reports(), []);
+  }
+});
+
+test("event and line streams stop after 24 records and ignore private, unrelated and protected data", async () => {
+  const initial = JSON.stringify({ player: { file: master }, private: "never-share" });
+  const extra = JSON.stringify({ player: { file: other } });
+  const body = initial + "\n" + "{}\n".repeat(23) + extra + "\n";
+  const ui = await panel({ globals });
+  const bridge = attach(ui, () => ({ type: "application/ndjson", body }));
+  const stream = new ui.window.EventSource(url + "/graphql");
+  const unrelated = new ui.window.EventSource("https://cdn.example.org/chat");
+  unrelated.fire("message", unrelated, { data: extra });
+  stream.fire("next", stream, { data: initial });
+  stream.fire("message", stream, { data: JSON.stringify({ player: { drm: true, file: other } }) });
+  stream.fire("complete");
+  assert.equal(stream.listeners.next.length, 0);
+  const streams = Array.from({ length: 5 }, () => new ui.window.EventSource(url + "/player"));
+  assert.equal(streams.filter(s => s.listeners.next?.length).length, 4);
+  for (const s of streams) {
+    s.close();
+    assert.ok(s.closed);
+    assert.ok(!s.listeners.next?.length);
+  }
+  stream.fire("next", stream, { data: extra });
+  assert.deepEqual(hints(ui).map(i => i.url), [master]);
+  assert.equal(await (await bridge.fetch(url + "/player")).text(), body);
+  bridge.xhr.open("GET", url + "/player");
+  bridge.xhr.responseType = "text";
+  bridge.xhr.finish("event: profile\ndata: " + extra + "\n\n", "text/event-stream");
+  bridge.xhr.finish("x".repeat(262144) + "\n" + extra, "application/x-ndjson");
+  await sleep(25);
+  assert.deepEqual(hints(ui).map(i => i.url), [master]);
+  assert.doesNotMatch(JSON.stringify(ui.messages), /never-share/);
+});
+
+test("inline HLS, XML playlists and quality maps offer only declared, checkable video links", async () => {
+  const body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,CODECS=\"mp4a.40.2\"\naudio.m3u8\n" +
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n" + master + "\n";
+  const smil = '<smil><body><switch><video src="' + master.replace("&", "&amp;") + '"/>' +
+    '<ref type="audio/mp4" src="/audio.mp4"/><audio src="/another.mp4"/></switch></body></smil>';
+  const xspf = '<playlist xmlns="http://xspf.org/ns/0/"><trackList><track><location><![CDATA[' +
+    master + ']]></location></track></trackList></playlist>';
+  const json = hls => JSON.stringify({ player: { hls } });
+  for (const [type, text, expected] of [
+    ["application/json", json(body), [master]],
+    ["application/json", json("data:application/vnd.apple.mpegurl;base64," + Buffer.from(body).toString("base64")), [master]],
+    ["application/json", json("data:audio/x-mpegurl," + encodeURIComponent(body)), [master]],
+    ["application/json", json(body + '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="/key"\n'), []],
+    ["application/json", json("#EXTM3U\n#EXTINF:4,\nlesson.ts\n#EXT-X-ENDLIST\n"), []],
+    ["application/json", JSON.stringify({ player: { sources: { "720p": { file: master }, hd: other, poster: "/ad.mp4" } } }), [master, other]],
+    ["application/smil+xml", smil, [master]],
+    ["application/smil+xml", '<smil><head><meta base="/classes/"/></head><body><video src="v.mp4"/></body></smil>',
+      [new URL("/classes/v.mp4", url).href]],
+    ["application/xspf+xml", xspf, [master]],
+    ["application/xspf+xml", xspf.replace("xspf.org", "example.org"), []],
+    ["application/smil+xml", "<!DOCTYPE smil>" + smil, []],
+    ["application/smil+xml", smil.replace("<body>", "<body><Protection/>"), []],
+  ]) {
+    const ui = await panel({ globals });
+    const bridge = attach(ui, () => ({ type, body: text }));
+    assert.equal(await (await bridge.fetch(url + "/player")).text(), text);
+    await sleep(20);
+    assert.deepEqual(hints(ui).map(i => i.url).sort(), expected.sort(), text.slice(0, 100));
+    assert.deepEqual(ui.downloads(), []);
+    assert.deepEqual(ui.reports(), []);
+  }
+});
+
+test("a DASH seek track, thumbnail or sparse audio never associates a video element with a second player", async () => {
+  const first = "https://cdn.example.org/a/view.mpd", second = "https://cdn.example.org/b/view.mpd";
+  const fragment = '<Representation id="r"><SegmentTemplate media="clip-$Number$.m4s"/></Representation>';
+  const seek = '<SupplementalProperty schemeIdUri="https://dashif.org/guidelines/trickmode" value="1"/>';
+  for (const body of [fragment + seek, fragment.replace("</Representation>", seek + "</Representation>"),
+    fragment + '<ContentComponent contentType="audio"/>', fragment.replace('id="r"', 'codecs="mp4a.40.2"'),
+    fragment.replace('id="r"', 'mimeType="image/jpeg"')]) {
+    const ui = await twoPlayers({ first, second, dash: true, parts: [new URL("clip-1.m4s", second).href],
+      manifest: () => '<MPD><Period><AdaptationSet>' + body + '</AdaptationSet></Period></MPD>' });
+    assert.deepEqual(ui.downloads(), [], body);
+  }
+});
+
+test("embedded HLS masters keep their own default audio URL and filter unrelated groups", async () => {
+  const playlist = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Commentary",URI="commentary.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Original",DEFAULT=YES,URI="audio.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=700000,AUDIO="sound",RESOLUTION=640x360\nvideo.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=750000,AUDIO="missing"\nother.m3u8\n';
+  const ui = await panel({ globals });
+  const api = attach(ui, () => { throw Error("must not fetch"); });
+  api.object(new api.Blob([playlist], { type: "application/vnd.apple.mpegurl" }));
+  await sleep(20);
+  const list = hints(ui);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].url, new URL("video.m3u8", page).href);
+  assert.equal(list[0].audio, new URL("audio.m3u8", page).href);
+  assert.deepEqual(ui.reports(), []);
+});
+
+test("an inline single-file HLS playlist needs every range and a matching complete MP4 response", async () => {
+  const map = file.indexOf("mdat") - 4;
+  const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI="show.mp4",BYTERANGE="' + map + '@0"\n' +
+    '#EXTINF:4,\n#EXT-X-BYTERANGE:300008@' + map + '\nshow.mp4\n#EXTINF:4,\n#EXT-X-BYTERANGE:400000\nshow.mp4\n#EXT-X-ENDLIST\n';
+  async function read(body) {
+    const ui = await panel({ globals });
+    const bridge = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { hls: body } }) }));
+    await (await bridge.fetch(url + "/player")).text();
+    await sleep(20);
+    return hints(ui);
+  }
+  for (const invalid of [playlist.replace("@0", "@20"), playlist.replace("300008@" + map, "300008@1"),
+    playlist.replace("#EXT-X-ENDLIST", ""), playlist.replace("\nshow.mp4", "\npart.mp4")]) {
+    assert.deepEqual(await read(invalid), []);
+  }
+  const suggestions = await read(playlist);
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].fullBytes, file.length);
+  let payload = Buffer.concat([file, Buffer.alloc(20)]);
+  const bg = loadBackground({
+    api: { "tabs.get": async () => tab, "tabs.sendMessage": async () => ({ page, hints: suggestions }) },
+    fetch: async () => new Response(payload, { headers: { "content-type": "video/mp4", "content-length": String(payload.length) } }),
+  });
+  const send = msg => bg.context.handleMessage({ ...msg, tabId: tab.id }, {});
+  const hint = (await send({ type: "page-suggestions" })).items[0];
+  const check = () => send({ type: "check-page-video", key: hint.key, page });
+  assert.equal((await check()).ok, false);
+  payload = file;
+  assert.equal((await check()).ok, true);
+  const [item] = bg.context.visibleItems(tab.id);
+  assert.equal(item.url, url + "/show.mp4");
+  assert.equal(item.size, file.length);
 });

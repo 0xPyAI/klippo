@@ -98,13 +98,17 @@ function observePlayerResources(notify) {
 function pageVideoHints() {
   const hints = new Map();
   const base = document.baseURI || location.href;
-  function add(value, type = "") {
+  function add(value, type = "", companion, fullBytes) {
     if (typeof value !== "string" || typeof type !== "string" || !value.trim() ||
         value.length > 8192 || hints.size >= 8) return;
     const url = playerAddress(value, base);
-    if (!url || url === mediaAddress(location.href) || hints.has(url)) return;
+    if (!url || url === mediaAddress(location.href) || hints.has(url) && !companion) return;
     const kind = pageVideoKind(url, type);
-    if (kind) hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120) });
+    if (!kind) return;
+    const audio = kind === "hls" && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion, base);
+    if (companion && (!audio || audio === url)) return;
+    const bounded = kind === "file" && Number.isSafeInteger(fullBytes) && fullBytes > 0;
+    hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }) });
   }
   let meta;
   const elements = document.querySelectorAll('meta[property^="og:video" i], meta[name^="og:video" i], meta[name^="twitter:player:stream" i], meta[property^="twitter:player:stream" i]');
@@ -136,7 +140,25 @@ function pageVideoHints() {
       field.getAttribute("type") || type || "");
   }
 
+  // Query explicit player elements, never arbitrary data-src attributes
+  // (image lazy-loaders and analytics pixels use the same name).
+  const players = document.querySelectorAll("video, video > source, video-js, hls-video, dash-video, media-player, video-player");
+  for (let i = 0; i < Math.min(players.length, 64); i++) {
+    const el = players[i];
+    if (el.mediaKeys || el.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
+    const declared = el.getAttribute("type") || (el.localName === "hls-video" ? manifestMime("hls") :
+      el.localName === "dash-video" ? manifestMime("dash") : "");
+    for (const key of ["src", "data-src", "data-lazy-src", "data-original", "data-video-src", "data-video-url"]) {
+      add(el.getAttribute(key), declared);
+    }
+    for (const [key, mime] of [["data-hls", manifestMime("hls")], ["data-hls-url", manifestMime("hls")],
+      ["data-dash", manifestMime("dash")], ["data-dash-url", manifestMime("dash")], ["data-mp4", "video/mp4"]]) {
+      add(el.getAttribute(key), mime);
+    }
+  }
+
   let nodes = 0;
+  const graph = new Map();
   function visit(data, depth = 0, encoding = false) {
     if (!data || typeof data !== "object" || depth > 8 || nodes++ >= 256 || hints.size >= 8) return;
     if (Array.isArray(data)) {
@@ -144,12 +166,20 @@ function pageVideoHints() {
       return;
     }
     if (data.drm || data.encrypted || data.has_drm || data.licenseUrl || data.keySystems) return;
+    if (encoding && typeof data["@id"] === "string" && Object.keys(data).length === 1) {
+      const linked = graph.get(data["@id"]);
+      if (linked && linked !== data) visit(linked, depth + 1, true);
+      return;
+    }
     const types = Array.isArray(data["@type"]) ? data["@type"].slice(0, 8) : [data["@type"]];
-    const video = types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?VideoObject$/i.test(t));
-    const media = encoding && (!data["@type"] || types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?MediaObject$/i.test(t)));
+    const video = types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/|schema:)?VideoObject$/i.test(t));
+    const media = encoding && (!data["@type"] || types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/|schema:)?MediaObject$/i.test(t)));
     if (video || media) {
       const urls = Array.isArray(data.contentUrl) ? data.contentUrl.slice(0, 8) : [data.contentUrl];
-      for (const url of urls) add(url, data.encodingFormat);
+      for (const url of urls) {
+        if (typeof url === "string") add(url, data.encodingFormat);
+        else if (url && Object.keys(url).length === 1) add(url["@id"], data.encodingFormat);
+      }
     }
     for (const field of ["@graph", "video", "itemListElement", "item", "mainEntity", "hasPart", "subjectOf", "encoding", "associatedMedia"]) {
       visit(data[field], depth + 1, video && (field === "encoding" || field === "associatedMedia"));
@@ -161,7 +191,16 @@ function pageVideoHints() {
     const text = scripts[i].textContent;
     if (!text || text.length > remaining) continue;
     remaining -= text.length;
-    try { visit(JSON.parse(text)); } catch {}
+    try {
+      const doc = JSON.parse(text);
+      graph.clear();
+      const entries = Array.isArray(doc) ? doc : doc?.["@graph"];
+      if (Array.isArray(entries)) for (const item of entries.slice(0, 64)) {
+        const id = item?.["@id"];
+        if (typeof id === "string" && id.length <= 1024) graph.set(id, graph.has(id) ? null : item);
+      }
+      visit(doc);
+    } catch {}
   }
   // Pull a bounded list of video addresses from the page world. A forged
   // response is still just a suggestion and cannot start a network request.
@@ -170,7 +209,7 @@ function pageVideoHints() {
       if (e.target !== window || typeof e.detail !== "string" || e.detail.length > 150000) return;
       try {
         const list = JSON.parse(e.detail);
-        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime);
+        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime, item?.audio, item?.fullBytes);
       } catch {}
     }
     window.addEventListener("klippo-config-list", receive, true);
@@ -191,7 +230,7 @@ function listenForPlaylists(resources, submit) {
     try {
       const { url, request, mime } = JSON.parse(event.detail);
       if (typeof url !== "string" || url !== playerAddress(url) || typeof request !== "string" ||
-          request !== playerAddress(request) || !["video/mp4", "video/webm"].includes(mime)) return;
+          request !== playerAddress(request) || !VERIFIED_VIDEO_TYPES.has(mime)) return;
       const entry = resources.latest(request);
       if (entry && (entry.responseStatus >= 300 || notMedia(mediaMime(entry.contentType)))) return;
       submit({ type: "video-signature", url, mime });

@@ -25,6 +25,10 @@ impl Revision {
     fn link(&mut self, link: &str) {
         self.field(super::identity(link).as_deref().unwrap_or(link).as_bytes());
     }
+    pub(crate) fn initialization(&mut self, header: &[u8]) {
+        self.field(b"smooth-init");
+        self.field(header);
+    }
     pub fn segment(&mut self, track: &str, index: usize, part: &HlsSegment, key: Option<&[u8; 16]>) {
         self.field(track.as_bytes());
         self.field(&(index as u64).to_le_bytes());

@@ -1,5 +1,5 @@
 //! Read declarative media only. Ignore script bodies except for JSON-LD.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use url::Url;
@@ -14,35 +14,88 @@ fn get<'a>(attrs: &'a Attrs, key: &str) -> &'a str {
     attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("").trim()
 }
 
+fn protected_element(attrs: &Attrs) -> bool {
+    attrs.iter().any(|(name, _)| matches!(name.as_str(), "data-drm" | "data-encrypted" | "data-license-url"))
+}
+
 fn source(v: &mut Video, base: &Url, attrs: &Attrs, audio: bool) {
-    if v.variants.len() >= 128 {
-        return;
-    }
-    let Some(url) = related(base, get(attrs, "src")).or_else(|| related(base, get(attrs, "data-src"))) else {
-        return;
-    };
-    let mut choice = variant(url, audio);
+    if protected_element(attrs) { return; }
     let mime = get(attrs, "type").to_ascii_lowercase();
-    if super::discover::manifest_type(&mime) {
-        choice.stream = true;
+    let fields = ["src", "data-src", "data-lazy-src", "data-original", "data-video-src", "data-video-url",
+        "data-hls", "data-hls-url", "data-dash", "data-dash-url", "data-mp4"];
+    for field in fields {
+        if v.variants.len() >= 128 { return; }
+        let value = get(attrs, field);
+        if value.is_empty() || value.starts_with(['#', '{', '[', '<']) || value.contains(['\n', '\r']) { continue; }
+        let Some(url) = related(base, value).filter(|u| u != base) else { continue };
+        let declared_stream = matches!(field, "data-hls" | "data-hls-url" | "data-dash" | "data-dash-url");
+        if !audio && field != "src" {
+            let before = v.variants.len();
+            let kind = if declared_stream { "application/vnd.apple.mpegurl" } else if field == "data-mp4" { "video/mp4" } else { &mime };
+            declared(v, base, value, kind, true);
+            if before == v.variants.len() { continue; }
+        } else {
+            let mut choice = variant(url, audio);
+            choice.stream |= super::discover::manifest_type(&mime) || declared_stream;
+            choice.audio_only |= mime.starts_with("audio/");
+            if mime.contains("webm") { choice.ext = "webm".into(); }
+            if mime.contains("audio/mpeg") { choice.ext = "mp3".into(); }
+            v.variants.push(choice);
+        }
+        let choice = v.variants.last_mut().unwrap();
+        for key in ["height", "data-height", "res", "size", "label", "data-quality"] {
+            if let Ok(height) = get(attrs, key).trim_end_matches(['p', 'P']).parse::<u32>() {
+                choice.height = height;
+                break;
+            }
+        }
+        choice.bytes = get(attrs, "data-size").parse().ok();
     }
-    if mime.starts_with("audio/") {
-        choice.audio_only = true;
-    }
-    if mime.contains("webm") {
-        choice.ext = "webm".into();
-    }
-    if mime.contains("audio/mpeg") {
-        choice.ext = "mp3".into();
-    }
-    for key in ["height", "data-height", "res", "size", "label", "data-quality"] {
-        if let Ok(height) = get(attrs, key).trim_end_matches(['p', 'P']).parse::<u32>() {
-            choice.height = height;
-            break;
+    if !audio {
+        for field in ["data-setup", "data-player-config", "data-plyr-config", "data-sources"] {
+            let text = get(attrs, field);
+            if text.is_empty() || text.len() > 256 * 1024 { continue; }
+            let Ok(data) = serde_json::from_str::<Value>(text) else { continue };
+            if protected(&data) { continue; }
+            let entries = if field == "data-sources" { &data } else { &data["sources"] };
+            configured(v, base, entries, 0, 0);
         }
     }
-    choice.bytes = get(attrs, "data-size").parse().ok();
-    v.variants.push(choice);
+}
+
+// Only inspect sources explicitly attached to a player. Keys such as
+// "poster" and "tracking" cannot turn a general object into a media list.
+fn configured(v: &mut Video, base: &Url, data: &Value, height: u32, depth: u8) {
+    if depth > 4 || v.variants.len() >= 128 || protected(data) { return; }
+    if let Some(list) = data.as_array() {
+        for item in list.iter().take(32) { configured(v, base, item, height, depth + 1); }
+        return;
+    }
+    let url = data.as_str().or_else(|| ["src", "file", "url"].iter().find_map(|k| data[*k].as_str()));
+    if let Some(value) = url {
+        if value.starts_with('#') || value.contains(['\n', '\r']) { return; }
+        let kind = data["type"].as_str().or_else(|| data["mimeType"].as_str()).unwrap_or_default();
+        let mime = match kind {
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
+            "hls" => "application/vnd.apple.mpegurl",
+            "dash" => "application/dash+xml",
+            _ => kind,
+        };
+        let before = v.variants.len();
+        declared(v, base, value, mime, false);
+        if let Some(choice) = v.variants.get_mut(before) {
+            choice.height = data["height"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(height);
+        }
+    } else if let Some(entries) = data.as_object() {
+        for (name, child) in entries.iter().take(48) {
+            let key = name.to_ascii_lowercase();
+            let height = key.trim_end_matches('p').parse::<u32>().ok().filter(|h| (16..=8640).contains(h));
+            if height.is_some() || matches!(key.as_str(), "auto" | "sd" | "hd" | "fhd" | "uhd" | "low" | "medium" | "high" | "original") {
+                configured(v, base, child, height.unwrap_or(0), depth + 1);
+            }
+        }
+    }
 }
 
 fn iso_time(s: &str) -> u64 {
@@ -72,7 +125,7 @@ fn values(value: &Value) -> &[Value] {
 }
 
 fn schema_type(value: &str, kind: &str) -> bool {
-    value.strip_prefix("https://schema.org/").or_else(|| value.strip_prefix("http://schema.org/"))
+    value.strip_prefix("https://schema.org/").or_else(|| value.strip_prefix("http://schema.org/")).or_else(|| value.strip_prefix("schema:"))
         .unwrap_or(value).eq_ignore_ascii_case(kind)
 }
 
@@ -87,20 +140,20 @@ fn protected(data: &Value) -> bool {
 
 // Only declarations pointing at actual media are considered. A .php URL
 // needs an explicit video type and still goes through the normal URL checks.
-fn declared(v: &mut Video, base: &Url, address: &str, mime: &str, direct: bool) {
+pub(super) fn declared(v: &mut Video, base: &Url, address: &str, mime: &str, direct: bool) {
     if v.variants.len() >= 128 {
         return;
     }
     let Some(url) = related(base, address).filter(|u| u != base) else { return };
     let ext = url_type(&url);
     let mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    let stream = super::discover::manifest_type(&mime);
+    let stream = super::discover::manifest_type(&mime) || super::discover::smooth_path(&url) || ext == "ismc";
     let video = matches!(mime.as_str(), "video/mp4" | "video/webm" | "video/ogg" | "video/quicktime" | "video/x-matroska");
     let opaque = matches!(ext.as_str(), "" | "php" | "asp" | "aspx" | "ashx" | "cgi" | "jsp" | "do" | "svc" | "bin" | "dat");
     // Preserve direct extensionless VideoObject sources even when
     // the page omits the optional encodingFormat.
     let explicit = direct && mime.is_empty() && ext.is_empty();
-    if !(explicit || media_extension(&ext) || opaque && (stream || video)) || ext == "ts"
+    if !(explicit || media_extension(&ext) || ext == "ismc" || opaque && (stream || video)) || ext == "ts"
         || mime.starts_with("audio/") || mime.starts_with("image/") || matches!(mime.as_str(), "text/html" | "application/json")
     {
         return;
@@ -122,23 +175,30 @@ fn declared(v: &mut Video, base: &Url, address: &str, mime: &str, direct: bool) 
     v.variants.push(choice);
 }
 
-fn json_ld(data: &Value, base: &Url, videos: &mut Vec<Video>, depth: u8) {
+type Graph<'a> = HashMap<&'a str, Option<&'a Value>>;
+
+fn json_ld(data: &Value, base: &Url, videos: &mut Vec<Video>, graph: &Graph<'_>, depth: u8) {
     if depth > 8 || videos.len() >= MAX_ENTRIES || (!data.is_array() && (!data.is_object() || protected(data))) {
         return;
     }
     if let Some(items) = data.as_array() {
         for item in items.iter().take(MAX_ENTRIES) {
-            json_ld(item, base, videos, depth + 1);
+            json_ld(item, base, videos, graph, depth + 1);
         }
     } else if typed(data, "VideoObject") {
         let mut v = Video::for_page(base);
         let encodings = ["encoding", "associatedMedia"].into_iter()
             .flat_map(|key| values(&data[key]).iter().take(32))
+            .filter_map(|item| {
+                if item.as_object().is_some_and(|obj| obj.len() == 1) && item["@id"].is_string() {
+                    graph.get(item["@id"].as_str()?).copied().flatten()
+                } else { Some(item) }
+            })
             .filter(|item| item.is_object() && !protected(item) &&
                 (item["@type"].is_null() || typed(item, "MediaObject") || typed(item, "VideoObject")));
         for (index, item) in std::iter::once(data).chain(encodings).enumerate() {
             let mime = item["encodingFormat"].as_str().unwrap_or_default();
-            for link in values(&item["contentUrl"]).iter().take(8).filter_map(Value::as_str) {
+            for link in values(&item["contentUrl"]).iter().take(8).filter_map(|v| v.as_str().or_else(|| v["@id"].as_str())) {
                 declared(&mut v, base, link, mime, index == 0);
             }
         }
@@ -160,7 +220,7 @@ fn json_ld(data: &Value, base: &Url, videos: &mut Vec<Video>, depth: u8) {
     } else {
         for child in ["@graph", "video", "itemListElement", "item", "mainEntity", "hasPart", "subjectOf", "encoding"] {
             if let Some(item) = data.get(child) {
-                json_ld(item, base, videos, depth + 1);
+                json_ld(item, base, videos, graph, depth + 1);
             }
         }
     }
@@ -196,7 +256,7 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
             if let Some(i) = scopes.iter().rposition(|(name, _)| name == &tag) {
                 scopes.truncate(i);
             }
-            if matches!(tag.as_str(), "video" | "audio") {
+            if matches!(tag.as_str(), "video" | "audio" | "video-js" | "hls-video" | "dash-video" | "media-player" | "video-player") {
                 active = None;
             }
             continue;
@@ -245,8 +305,15 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
                     page.title = decode_entities(body.trim());
                 }
                 if tag == "script" && get(&attrs, "type").eq_ignore_ascii_case("application/ld+json") && body.len() <= 1024 * 1024 {
-                    if let Ok(json) = serde_json::from_str(body) {
-                        json_ld(&json, base, &mut videos, 0);
+                    if let Ok(json) = serde_json::from_str::<Value>(body) {
+                        let mut graph = Graph::new();
+                        let entries = json.as_array().or_else(|| json["@graph"].as_array());
+                        for entry in entries.into_iter().flatten().take(64) {
+                            if let Some(id) = entry["@id"].as_str().filter(|s| s.len() <= 1024) {
+                                graph.entry(id).and_modify(|item| *item = None).or_insert(Some(entry));
+                            }
+                        }
+                        json_ld(&json, base, &mut videos, &graph, 0);
                     }
                 }
                 pos += end;
@@ -285,7 +352,11 @@ pub(super) fn parse(text: &str, base: &Url) -> (Vec<Video>, Media) {
                     _ => {}
                 }
             }
-            "video" | "audio" if videos.len() < MAX_ENTRIES => {
+            "video" | "audio" | "video-js" | "hls-video" | "dash-video" | "media-player" | "video-player" if videos.len() < MAX_ENTRIES => {
+                if protected_element(&attrs) {
+                    active = None;
+                    continue;
+                }
                 let mut v = Video::for_page(base);
                 v.info.title = get(&attrs, "title").into();
                 v.info.poster = related(&origin, get(&attrs, "poster")).map(Into::into).unwrap_or_default();
