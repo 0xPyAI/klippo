@@ -119,7 +119,7 @@
    * comes after the media data, or when a long first track hides the second.
    * `total` is the size of the file, when known.
    */
-  async function mp4Details(first, read, total) {
+  async function mp4Details(first, read, total, requirePayload = false) {
     let win = { b: first, base: 0 };
     let reads = 0;
     const has = (offset, length) => offset >= win.base && offset + length <= win.base + win.b.length;
@@ -131,7 +131,7 @@
       const b = await read(offset);
       if (!b || !b.length) return false;
       win = { b, base: offset };
-      return has(offset, Math.min(length, b.length));
+      return has(offset, Math.min(length, b.length)) && b.length >= Math.min(length, 8);
     };
     /** The box header at `offset`: { type, at, size, head }. */
     const boxAt = async (offset) => {
@@ -141,7 +141,7 @@
       const type = fourcc(win.b, i + 4);
       let head = 8;
       if (size === 1) {
-        if (!(await ensure(offset, 16))) return null;
+        if (!(await ensure(offset, 16)) || !has(offset, 16)) return null;
         i = offset - win.base;
         size = u64(win.b, i + 8);
         head = 16;
@@ -161,6 +161,7 @@
     // The top-level boxes, as far as "moov" (it can come after the media data).
     let pos = 0;
     let moov = null;
+    let payload = false;
     for (let n = 0; n < 32 && !moov; n++) {
       if (total && pos >= total) break;
       const box = await boxAt(pos);
@@ -168,6 +169,8 @@
       // A part of a stream (HLS or DASH segment), not a whole file.
       if (n === 0 && (box.type === "styp" || box.type === "moof")) return { segment: true };
       if (n === 0 && !MP4_FIRST.has(box.type)) return null;
+      if (requirePayload && (box.at + box.size > total || box.type === "pssh")) return null;
+      if (box.type === "mdat" && box.size > box.head) payload = true;
       if (box.type === "moov") moov = box;
       pos += box.size;
     }
@@ -209,6 +212,18 @@
       child = box.at + box.size;
     }
     const complete = child >= moovEnd;
+    // A separate init segment also has a moov and a video track. Only
+    // allow local saves when the same file contains actual media bytes.
+    if (requirePayload) {
+      if (child !== moovEnd || moovEnd > total) return null;
+      for (let n = 0; !payload && pos < total && n < 16; n++) {
+        const box = await boxAt(pos);
+        if (!box || pos + box.size > total || box.type === "pssh") return null;
+        payload = box.type === "mdat" && box.size > box.head;
+        pos += box.size;
+      }
+      if (!payload) return null;
+    }
 
     let length = movieSeconds || fragmentSeconds;
     // A fragmented file: the segment index after "moov" gives the length.
@@ -293,14 +308,15 @@
   const MASTERS = new Set([SEGMENT, 0x1549a966, 0x1654ae6b, TRACK_ENTRY, 0xe0, 0x6d80, 0x6240]);
 
   /** The details of a WebM or Matroska file from its start. */
-  function webmDetails(b) {
+  function webmDetails(b, requirePayload = false) {
     let scale = 1000000; // nanoseconds for one unit of Duration
     let duration = 0;
     let encrypted = false;
     let complete = false;
     const tracks = [];
     let current = null;
-    const walk = (from, to) => {
+    const walk = (from, to, depth = 0) => {
+      if (depth > 16) return;
       let i = from;
       while (i < to) {
         const id = ebmlId(b, i);
@@ -309,7 +325,7 @@
         const start = i + id.length + size.length;
         const end = size.unknown ? to : Math.min(start + size.value, to);
         if (id.id === CLUSTER) {
-          complete = true; // the media data starts: all details are before it
+          complete = !requirePayload || end > start; // track details precede the first cluster
           return;
         }
         if (id.id === TRACK_ENTRY) {
@@ -317,7 +333,7 @@
           tracks.push(current);
         }
         if (MASTERS.has(id.id)) {
-          walk(start, end);
+          walk(start, end, depth + 1);
           if (complete) return;
         } else if (id.id === 0x2ad7b1) scale = uint(b, start, end);
         else if (id.id === 0x4489) duration = float(b, start, end);
@@ -331,6 +347,7 @@
       }
     };
     walk(0, b.length);
+    if (requirePayload && !complete) return null;
     const video = tracks.find((t) => t.type === 1);
     const audio = tracks.find((t) => t.type === 2);
     return {
@@ -345,15 +362,51 @@
     };
   }
 
+  // Chromium's streaming WebM writer leaves out Duration. Patch only its
+  // unindexed layout (unknown Segment size, leading Info) and reuse all
+  // encoded chunks. Never shift existing indexes or rewrite a media frame.
+  async function recordingDuration(file, milliseconds) {
+    if (!(milliseconds > 0) || !Number.isFinite(milliseconds)) return file;
+    const b = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+    function element(at) {
+      const id = ebmlId(b, at);
+      if (!id) return;
+      const size = ebmlSize(b, at + id.length);
+      if (!size) return;
+      const start = at + id.length + size.length;
+      return { id: id.id, start, size, end: start + size.value };
+    }
+    const header = element(0);
+    if (header?.id !== 0x1a45dfa3 || header.size.unknown) return file;
+    const segment = element(header.end);
+    if (segment?.id !== SEGMENT || !segment.size.unknown) return file;
+    const info = element(segment.start);
+    if (info?.id !== 0x1549a966 || info.size.length !== 1 || info.size.unknown || info.end > b.length) return file;
+    let scale = 1000000;
+    for (let i = info.start; i < info.end;) {
+      const child = element(i);
+      if (!child || child.size.unknown || child.end > info.end || child.id === 0x4489 || child.id === 0xbf) return file;
+      if (child.id === 0x2ad7b1) scale = uint(b, child.start, child.end);
+      i = child.end;
+    }
+    const duration = new Uint8Array(11);
+    const size = info.size.value + duration.length;
+    if (size >= 127 || !scale) return file;
+    b[info.start - 1] = 0x80 | size;
+    duration.set([0x44, 0x89, 0x88]);
+    new DataView(duration.buffer).setFloat64(3, milliseconds * 1000000 / scale);
+    return new Blob([b.subarray(0, info.end), duration, file.slice(info.end)], { type: file.type });
+  }
+
   /** The details of a media file from its start (see mp4Details), or null for another format. */
-  async function mediaHeadDetails(first, read, total) {
+  async function mediaHeadDetails(first, read, total, requirePayload = false) {
     if (!first || first.length < 8) return null;
-    if (first[0] === 0x1a && first[1] === 0x45 && first[2] === 0xdf && first[3] === 0xa3) return webmDetails(first);
-    if (MP4_FIRST.has(fourcc(first, 4))) return mp4Details(first, read, total);
+    if (first[0] === 0x1a && first[1] === 0x45 && first[2] === 0xdf && first[3] === 0xa3) return webmDetails(first, requirePayload);
+    if (MP4_FIRST.has(fourcc(first, 4))) return mp4Details(first, read, total, requirePayload);
     return null;
   }
 
-  const exported = { HEAD_BYTES, mediaHeadDetails, mp4Details, webmDetails };
+  const exported = { HEAD_BYTES, mediaHeadDetails, mp4Details, webmDetails, recordingDuration };
   if (typeof module === "object" && module && module.exports) module.exports = exported;
   else globalThis.KlippoMediaHead = exported;
 })();

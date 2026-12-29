@@ -91,6 +91,7 @@ fn request(id: u64, url: &str, path: PathBuf) -> DownloadRequest {
         youtube: None,
         stream_estimate: None,
         record_live: false,
+        ffmpeg: String::new(),
         chapter_plan: None,
         audio_url: None,
         ftp: Default::default(),

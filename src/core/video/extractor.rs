@@ -54,12 +54,42 @@ fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
             expects_audio: (!field(f, "acodec").is_empty()).then_some(!silent),
             audio: None,
             stream: field(f, "protocol").starts_with("m3u8"),
-            master: None,
+            master: field(f, "protocol").starts_with("m3u8")
+                .then(|| related(base, field(f, "manifest_url"))).flatten()
+                .filter(|u| u.as_str() != field(f, "url")).map(Into::into),
             format_id: field(f, "format_id").to_string(),
         },
         silent,
     ))
 }
+// Use the live MPD itself. A single fragment from an extractor cannot
+// represent a moving window, and Klippo selects audio from the same MPD.
+fn live_dash(f: &Value, page: &Url) -> Option<Variant> {
+    if protected(f) || field(f, "vcodec") == "none" {
+        return None;
+    }
+    let manifest = field(f, "manifest_url");
+    let mut url = related(page, if manifest.is_empty() { field(f, "url") } else { manifest })?;
+    let explicit = !manifest.is_empty() && matches!(field(f, "protocol"), "http_dash_segments" | "dash");
+    if !url.path().to_ascii_lowercase().ends_with(".mpd") && !explicit {
+        return None;
+    }
+    let height = f["height"].as_u64().unwrap_or(0).min(32768) as u32;
+    let webm = field(f, "ext") == "webm";
+    let mut choice = if height > 0 { format!("height={height}") } else { String::new() };
+    if webm {
+        if !choice.is_empty() { choice.push('&'); }
+        choice.push_str("format=webm");
+    }
+    url.set_fragment((!choice.is_empty()).then_some(&choice));
+    Some(Variant {
+        url: url.into(), height, stream: true,
+        ext: if webm { "webm" } else { "mp4" }.into(),
+        format_id: field(f, "format_id").to_string(),
+        ..Default::default()
+    })
+}
+
 fn captions(data: &Value, page: &Url) -> Vec<crate::core::tracks::Track> {
     use crate::core::tracks::Track;
     let mut output = Vec::new();
@@ -151,10 +181,14 @@ fn parse_entry(data: &Value, original: &Url, flat: bool, languages: &[String]) -
         video.deferred = true;
         return Some(video);
     }
-    let formats: Vec<_> = data["formats"]
+    let candidates = data["formats"]
         .as_array()
-        .map_or_else(|| vec![data], |items| items.iter().take(512).collect())
-        .into_iter()
+        .map_or_else(|| vec![data], |items| items.iter().take(512).collect());
+    if video.info.live {
+        let mut seen = std::collections::HashSet::new();
+        video.variants.extend(candidates.iter().filter_map(|f| live_dash(f, &page)).filter(|v| seen.insert(v.url.clone())));
+    }
+    let formats: Vec<_> = candidates.into_iter()
         .filter(|f| (!video.info.live && !is_live(f)) || (video.info.live && field(f, "protocol").starts_with("m3u8")))
         .filter_map(|f| format(f, &page, video.duration_ms))
         .collect();
@@ -228,7 +262,7 @@ fn parse_with_languages(data: &[u8], base: &Url, languages: &[String]) -> Result
     };
     if videos.is_empty() {
         if is_live(&result) {
-            return Err("Recording requires an unprotected live HLS playlist. Try the browser extension while the broadcast plays.".into());
+            return Err("Recording requires an unprotected live HLS playlist or DASH manifest. Try the browser extension while the broadcast plays.".into());
         }
         return Err("No supported, unprotected formats found. Try capturing the video in your browser.".into());
     }
@@ -311,7 +345,26 @@ mod tests {
         assert!(parse(br#"{"has_drm":true}"#, &url).is_err());
     }
     #[test]
-    fn extractor_offers_live_hls_only_and_keeps_chapter_times_for_recorded_media() {
+    fn extractor_offers_live_dash_manifests_once_and_never_enqueues_individual_fragments() {
+        let page = Url::parse("https://site.test/watch").unwrap();
+        let body = br#"{"is_live":true,"formats":[
+            {"protocol":"http_dash_segments","url":"chunk.m4s","manifest_url":"/manifest.mpd","height":720,"ext":"mp4","fragments":[{}]},
+            {"protocol":"http_dash_segments","url":"other.m4s","manifest_url":"/manifest.mpd","height":720,"ext":"mp4"},
+            {"protocol":"http_dash_segments","url":"sound.m4s","manifest_url":"/manifest.mpd","vcodec":"none"},
+            {"protocol":"http_dash_segments","url":"fragment.m4s","fragments":[{}]},
+            {"protocol":"dash","url":"private.mpd","has_drm":true},
+            {"protocol":"dash","manifest_url":"http://127.0.0.1/file.mpd"},
+            {"protocol":"https","url":"https://site.test/live.mpd","ext":"webm","height":360}
+        ]}"#;
+        let live = parse(body, &page).unwrap();
+        assert_eq!(live[0].variants.len(), 2);
+        assert_eq!(live[0].variants[0].url, "https://site.test/manifest.mpd#height=720");
+        assert_eq!(live[0].variants[1].url, "https://site.test/live.mpd#height=360&format=webm");
+        assert!(live[0].metadata(0).live && live[0].metadata(0).estimate.is_none());
+    }
+
+    #[test]
+    fn extractor_offers_live_hls_and_keeps_chapter_times_for_recorded_media() {
         let url = Url::parse("https://site.test/video").unwrap();
         let live = parse(
             br#"{"live_status":"is_live","duration":10,"formats":[

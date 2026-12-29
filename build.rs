@@ -74,7 +74,7 @@ fn package_extension(browser: &str) -> Result<(), Box<dyn std::error::Error>> {
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for name in [
         "manifest.json", "background.js", "transfers.js", "content.js", "media_urls.js", "player_capture.js",
-        "playlist_main.js", "playlist_worker.js", "media_head.js", "popup.html", "popup.js",
+        "playlist_main.js", "playlist_worker.js", "media_head.js", "popup.html", "popup.js", "recorder.html", "recorder.js",
         "youtube_main.js", "icons/icon16.png", "icons/icon32.png", "icons/icon48.png", "icons/icon128.png",
     ] {
         let path = src.join(name);

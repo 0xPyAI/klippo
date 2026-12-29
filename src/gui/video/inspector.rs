@@ -364,7 +364,7 @@ fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool, style: vid
                     if duplicate { "Already in list".into() } else if similar { "Possible duplicate".into() } else { String::new() },
                     media.channel.clone(),
                     media.playlist.clone(),
-                    if media.live { "Live HLS".into() } else { String::new() },
+                    if media.live { "Live stream".into() } else { String::new() },
                     if media.chapters.is_empty() { String::new() } else { format!("{} chapters", media.chapters.len()) },
                     media.duration_text(),
                     media.estimate.map(|n| format!("~{}", format_bytes(n))).unwrap_or_default(),

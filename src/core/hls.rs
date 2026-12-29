@@ -20,10 +20,15 @@ use super::http::{self, RequestOptions};
 use super::tracks::{self, StreamTracks, Track};
 use super::{mkvmux, mp4mux};
 
+#[cfg(test)]
+mod capture_tests;
 mod live;
+mod periods;
+pub(crate) mod variables;
+use variables::Definitions;
 
 /// A live manifest requires a deliberate recording request, never a background download.
-pub const LIVE_STREAM: &str = "For live video, open an HLS (.m3u8) playlist and choose Record live in Download File Info.";
+pub const LIVE_STREAM: &str = "For a live HLS or DASH stream, choose Record live in Download File Info.";
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -79,6 +84,10 @@ pub struct MediaPlaylist {
     pub sequence: Option<u64>,
     pub target_seconds: u64,
     pub durations_ms: Vec<u64>,
+    pub(crate) imports: Definitions,
+    /// End part indices, including each period's own initialization section.
+    pub(crate) period_ends: Vec<usize>,
+    pub(crate) dash: Option<dash::Window>,
 }
 
 impl MediaPlaylist {
@@ -235,8 +244,8 @@ impl HlsControl {
 
 /// The separate audio of a video: an address still to read, or DASH segments.
 enum AudioSource {
-    Url(String),
-    Segments(MediaPlaylist),
+    Url(String, Definitions),
+    Segments(Box<MediaPlaylist>),
 }
 
 /// Which stream a part belongs to.
@@ -264,6 +273,7 @@ pub struct HLSGrabber {
     m3u8_url: String,
     audio_url: Option<String>,
     ts_to_mp4: bool,
+    ffmpeg: String,
     /// Audio languages in order of choice (empty: the stream's default).
     audio_langs: Vec<String>,
     /// Subtitles by language when none were chosen (None: no subtitles; empty: all).
@@ -294,6 +304,7 @@ impl HLSGrabber {
             m3u8_url: m3u8_url.to_string(),
             audio_url: None,
             ts_to_mp4: true,
+            ffmpeg: String::new(),
             audio_langs: Vec::new(),
             subtitle_langs: None,
             subtitles: None,
@@ -362,6 +373,11 @@ impl HLSGrabber {
         HlsControl { cancel_tx: self.cancel_tx.clone(), finish_tx: self.finish_tx.clone() }
     }
 
+    /// Used only when a DASH presentation needs separate files joined.
+    pub fn set_ffmpeg(&mut self, configured: &str) {
+        self.ffmpeg = configured.to_string();
+    }
+
     /// Enable before obtaining the control so Stop will finalize the recording.
     pub fn set_record_live(&mut self, enabled: bool) {
         self.finish_tx = enabled.then(|| Arc::new(watch::channel(false).0));
@@ -387,6 +403,20 @@ impl HLSGrabber {
         Ok(self.resolve_source(&client, &self.m3u8_url).await?.0)
     }
 
+    fn dash_tracks(&self, text: &str, base: &Url, source: &str) -> Result<(MediaPlaylist, Option<MediaPlaylist>, StreamTracks), BoxError> {
+        let (height, audio_choice) = dash::fragment_choice(base);
+        let langs: Vec<String> = audio_choice.into_iter().chain(self.audio_langs.iter().cloned()).collect();
+        let mpd = if self.finish_tx.is_some() { dash::inspect(text, base)? } else { dash::parse(text, base)? };
+        let (video, selected) = mpd.choose(height, &langs)?;
+        if mpd.multi_period() && height.is_some_and(|h| h != video.height) {
+            return Err("This quality is not available throughout the DASH video.".into());
+        }
+        let mut picture = mpd.playlist(video)?;
+        picture.source = source.to_string();
+        let sound = selected.map(|a| mpd.playlist(a)).transpose()?;
+        Ok((picture, sound, mpd.tracks_for(height, &langs)))
+    }
+
     /// A playlist's segments, or one "segment" for a plain media file. A master
     /// playlist resolves to its best variant and that variant's audio stream
     /// (in the first language of `audio_langs` that it has); a DASH manifest
@@ -394,32 +424,48 @@ impl HLSGrabber {
     /// (`#audio=es` chooses the language). The tracks are the stream's audio
     /// and subtitle choices.
     async fn resolve_source(&self, client: &Client, url: &str) -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
+        self.resolve_with_parent(client, url, Definitions::new()).await
+    }
+
+    async fn resolve_with_parent(&self, client: &Client, url: &str, mut parent: Definitions)
+        -> Result<(MediaPlaylist, Option<AudioSource>, StreamTracks), BoxError> {
         let mut url = url.to_string();
         let mut audio = None;
         let mut found = StreamTracks::default();
         // Master playlists can nest; three levels is plenty.
         for _ in 0..3 {
-            let Some(text) = fetch_if_playlist(&self.request, client, &url).await? else {
+            let Some((text, parsed)) = fetch_if_playlist(&self.request, client, &url).await? else {
                 return Ok((MediaPlaylist { segments: vec![HlsSegment { url, byte_range: None, key: None }], ..Default::default() }, audio, found));
             };
-            let parsed = Url::parse(&url)?;
             if dash::looks_like_mpd(&text) {
-                let (height, audio_choice) = dash::fragment_choice(&parsed);
-                let langs: Vec<String> = audio_choice.into_iter().chain(self.audio_langs.iter().cloned()).collect();
-                let mpd = dash::parse(&text, &parsed)?;
-                let (video, audio_rep) = mpd.choose(height, &langs)?;
-                let audio = audio_rep.map(|a| mpd.playlist(a)).transpose()?.map(AudioSource::Segments);
-                return Ok((mpd.playlist(video)?, audio, mpd.tracks_for(height, &langs)));
+                let (video, audio, tracks) = self.dash_tracks(&text, &parsed, &url)?;
+                return Ok((video, audio.map(Box::new).map(AudioSource::Segments), tracks));
             }
-            match parse_playlist_with(&text, &parsed, &self.audio_langs, None)? {
+            // A browser can select a rendition directly. Read the parent
+            // only when the child explicitly requests a variable from it.
+            if parent.is_empty() && variables::imports(&text) {
+                if let Some(master) = self.master_url.as_deref().filter(|m| *m != url) {
+                    if let Some((body, base)) = fetch_if_playlist(&self.request, client, master).await? {
+                        parent = variables::expand(&body, &base, &Definitions::new())?.1;
+                    }
+                }
+            }
+            let (expanded, defs) = variables::expand(&text, &parsed, &parent)?;
+            match parse_expanded(&expanded, &parsed, &self.audio_langs, None)? {
                 Playlist::Master { video, audio: a, tracks } => {
                     url = video;
-                    audio = audio.or(a.map(AudioSource::Url));
+                    parent = defs;
+                    audio = audio.or_else(|| a.map(|url| AudioSource::Url(url, parent.clone())));
                     if found == StreamTracks::default() {
                         found = tracks;
                     }
                 }
-                Playlist::Media(media) => return Ok((media, audio, found)),
+                Playlist::Media(mut media) => {
+                    // Let the original address issue a new redirect on reload.
+                    media.source = url;
+                    media.imports = parent;
+                    return Ok((*media, audio, found));
+                }
             }
         }
         Err("Too many nested master playlists".into())
@@ -439,26 +485,28 @@ pub(crate) async fn stream_tracks_for(
 ) -> Result<StreamTracks, BoxError> {
     let client = request.build_client()?;
     if let Some(master) = master_url.filter(|m| !m.is_empty() && *m != url) {
-        if let Some(text) = fetch_if_playlist(request, &client, master).await? {
-            if let Ok(Playlist::Master { mut tracks, .. }) = parse_playlist_with(&text, &Url::parse(master)?, &[], Some(url)) {
-                if check_live {
-                    tracks.live = is_live_playlist(request, &client, url).await;
+        if let Some((text, base)) = fetch_if_playlist(request, &client, master).await? {
+            if let Ok((expanded, defs)) = variables::expand(&text, &base, &Definitions::new()) {
+                if let Ok(Playlist::Master { mut tracks, .. }) = parse_expanded(&expanded, &base, &[], Some(url)) {
+                    if check_live {
+                        tracks.live = is_live_playlist(request, &client, url, &defs).await;
+                    }
+                    return Ok(tracks);
                 }
-                return Ok(tracks);
             }
         }
     }
-    let Some(text) = fetch_if_playlist(request, &client, url).await? else { return Ok(StreamTracks::default()) };
-    let parsed = Url::parse(url)?;
+    let Some((text, parsed)) = fetch_if_playlist(request, &client, url).await? else { return Ok(StreamTracks::default()) };
     if dash::looks_like_mpd(&text) {
         let (height, audio) = dash::fragment_choice(&parsed);
         let langs: Vec<_> = audio.into_iter().chain(languages.iter().cloned()).collect();
-        return Ok(dash::parse(&text, &parsed)?.tracks_for(height, &langs));
+        return Ok(dash::inspect(&text, &parsed)?.tracks_for(height, &langs));
     }
-    Ok(match parse_playlist_with(&text, &parsed, &[], None)? {
+    let (expanded, defs) = variables::expand(&text, &parsed, &Definitions::new())?;
+    Ok(match parse_expanded(&expanded, &parsed, &[], None)? {
         Playlist::Master { mut tracks, video, .. } => {
             if check_live && super::video::discover::related(&parsed, &video).is_some() {
-                tracks.live = is_live_playlist(request, &client, &video).await;
+                tracks.live = is_live_playlist(request, &client, &video, &defs).await;
             }
             tracks
         }
@@ -466,18 +514,20 @@ pub(crate) async fn stream_tracks_for(
     })
 }
 
-async fn is_live_playlist(request: &RequestOptions, client: &Client, url: &str) -> bool {
-    let Ok(base) = Url::parse(url) else { return false };
-    let Ok(Some(text)) = fetch_if_playlist(request, client, url).await else { return false };
-    media_playlist(&text, &base).is_ok_and(|list| list.live)
+async fn is_live_playlist(request: &RequestOptions, client: &Client, url: &str, parent: &Definitions) -> bool {
+    let Ok(Some((text, base))) = fetch_if_playlist(request, client, url).await else { return false };
+    let Ok((expanded, _)) = variables::expand(&text, &base, parent) else { return false };
+    matches!(parse_expanded(&expanded, &base, &[], None), Ok(Playlist::Media(list)) if list.live)
 }
 
 /// The text of `url` when it is an M3U8 playlist or a DASH manifest; None for media data.
-async fn fetch_if_playlist(request: &RequestOptions, client: &Client, url: &str) -> Result<Option<String>, BoxError> {
+async fn fetch_if_playlist(request: &RequestOptions, client: &Client, url: &str) -> Result<Option<(String, Url)>, BoxError> {
     let resp = request.get(client, url).send().await.map_err(|e| http::describe_error(&e))?;
     if !resp.status().is_success() {
         return Err(format!("Request failed: HTTP {}", resp.status().as_u16()).into());
     }
+    let mut base = resp.url().clone();
+    base.set_fragment(Url::parse(url)?.fragment());
     let mut stream = resp.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -492,7 +542,7 @@ async fn fetch_if_playlist(request: &RequestOptions, client: &Client, url: &str)
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    Ok((trimmed.starts_with("#EXTM3U") || dash::looks_like_mpd(trimmed)).then_some(text))
+    Ok((trimmed.starts_with("#EXTM3U") || dash::looks_like_mpd(trimmed)).then_some((text, base)))
 }
 
 impl HLSGrabber {
@@ -541,13 +591,13 @@ impl HLSGrabber {
                 audio_url = Some(track.url.clone());
             }
         }
-        let audio = match audio_url.map(AudioSource::Url).or(master_audio) {
-            Some(AudioSource::Url(url)) => Some(tokio::select! {
-                p = self.resolve_source(&client, &url) => p?.0,
+        let audio = match audio_url.map(|url| AudioSource::Url(url, Definitions::new())).or(master_audio) {
+            Some(AudioSource::Url(url, imports)) => Some(tokio::select! {
+                p = self.resolve_with_parent(&client, &url, imports) => p?.0,
                 _ = &mut stopped => return Err(Box::new(DownloadStopped)),
                 _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
             }),
-            Some(AudioSource::Segments(playlist)) => Some(playlist),
+            Some(AudioSource::Segments(playlist)) => Some(*playlist),
             None => None,
         };
 
@@ -561,6 +611,9 @@ impl HLSGrabber {
             return Err(LIVE_STREAM.into());
         }
 
+        if !video.period_ends.is_empty() {
+            self.check_periods(&video, audio.as_ref())?;
+        }
         let mut parts: Vec<(Stream, usize, HlsSegment)> = Vec::new();
         for (stream, playlist) in [(Stream::Video, Some(&video)), (Stream::Audio, audio.as_ref())] {
             if let Some(p) = playlist {
@@ -664,7 +717,11 @@ impl HLSGrabber {
 
         let count = |s: Stream| parts.iter().filter(|(p, ..)| *p == s).count();
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
-        let (path, start) = self.assemble(count(Stream::Video), count(Stream::Audio)).await?;
+        let (path, start) = if video.period_ends.is_empty() {
+            self.assemble(count(Stream::Video), count(Stream::Audio)).await?
+        } else {
+            (self.assemble_periods(&video, audio.as_ref()).await?, 0.)
+        };
         let chosen = match (&self.subtitles, &self.subtitle_langs) {
             (Some(list), _) => list.clone(),
             (None, Some(langs)) => tracks::choose_subtitles(&found.subtitles, langs),
@@ -816,8 +873,12 @@ impl HLSGrabber {
 
     /// Joins the parts of one stream in order.
     fn concat(&self, stream: Stream, count: usize, to: &Path) -> io::Result<()> {
+        self.concat_range(stream, 0..count, to)
+    }
+
+    fn concat_range(&self, stream: Stream, parts: std::ops::Range<usize>, to: &Path) -> io::Result<()> {
         let mut out = io::BufWriter::with_capacity(1 << 20, File::create(to)?);
-        for idx in 0..count {
+        for idx in parts {
             let mut part = File::open(self.part_path(stream, idx))?;
             io::copy(&mut part, &mut out)?;
         }
@@ -938,13 +999,13 @@ pub(crate) enum Playlist {
     /// The chosen variant (the highest bandwidth), its separate audio stream,
     /// if any, and the variant's audio and subtitle choices.
     Master { video: String, audio: Option<String>, tracks: StreamTracks },
-    Media(MediaPlaylist),
+    Media(Box<MediaPlaylist>),
 }
 
 /// A media playlist (a master playlist is an error here).
 pub(crate) fn media_playlist(text: &str, base: &Url) -> Result<MediaPlaylist, BoxError> {
     match parse_playlist(text, base)? {
-        Playlist::Media(media) => Ok(media),
+        Playlist::Media(media) => Ok(*media),
         Playlist::Master { .. } => Err("a master playlist where a media playlist was expected".into()),
     }
 }
@@ -992,6 +1053,11 @@ type VariantInfo = ((bool, u64), Option<String>, Option<String>);
 /// Parses a playlist. For a master playlist, `variant` names the variant to
 /// take (else the best one), and `audio_langs` the audio languages to choose first.
 fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: Option<&str>) -> Result<Playlist, BoxError> {
+    let (text, _) = variables::expand(text, base, &Definitions::new())?;
+    parse_expanded(&text, base, audio_langs, variant)
+}
+
+fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Option<&str>) -> Result<Playlist, BoxError> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
     match lines.peek() {
         Some(first) if first.trim_start_matches('\u{feff}').starts_with("#EXTM3U") => {}
@@ -1094,7 +1160,7 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
 
     media.live = !ended;
     if variants.is_empty() {
-        return Ok(Playlist::Media(media));
+        return Ok(Playlist::Media(Box::new(media)));
     }
     // The variant asked for (the same address, or the same without the query), else the best.
     let plain = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_string();

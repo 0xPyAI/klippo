@@ -1,0 +1,246 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+const { dir } = require("./panel");
+const code = fs.readFileSync(path.join(dir, "recorder.js"), "utf8");
+const html = fs.readFileSync(path.join(dir, "recorder.html"), "utf8");
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+class Events {
+  constructor() { this.handlers = {}; }
+  addEventListener(name, fn) { this.handlers[name] = fn; }
+  fire(name, event) { return this.handlers[name]?.(event); }
+}
+class Track extends Events {
+  constructor(kind, displaySurface) {
+    super();
+    this.kind = kind;
+    this.readyState = "live";
+    this.getSettings = () => ({ displaySurface });
+  }
+  stop() { this.readyState = "ended"; }
+  end() { this.stop(); this.fire("ended"); }
+}
+
+function fixture({ surface = "browser", audio = true, noSupport = false, failPicker, failStart, empty = false,
+  choose, confirm = true, state = "in_progress", failSave = false } = {}) {
+  const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], new Events()]));
+  const window = new Events();
+  window.confirm = () => confirm;
+  const document = { getElementById: id => elements[id], body: { dataset: {} } };
+  elements.audio.checked = true;
+  let now = 0, next = 0, change, tick;
+  const video = new Track("video", surface);
+  const sound = new Track("audio");
+  const tracks = audio ? [video, sound] : [video];
+  const stream = {
+    getVideoTracks: () => [video], getAudioTracks: () => tracks.filter(t => t.kind === "audio"),
+    getTracks: () => tracks, removeTrack(t) { tracks.splice(tracks.indexOf(t), 1); },
+  };
+  const pickers = [], downloads = [], blobs = [], revoked = [], encoders = [];
+  const browser = { downloads: {
+    async download(options) {
+      downloads.push(options);
+      if (failSave && downloads.length === 1) throw Error("dialog canceled");
+      return 7;
+    },
+    search: async () => [{ id: 7, state }],
+    onChanged: { addListener(fn) { change = status => fn({ id: 7, state: { current: status } }); } },
+  } };
+  class MediaRecorder {
+    constructor(stream, options) {
+      Object.assign(this, { stream, options, state: "inactive" });
+      encoders.push(this);
+    }
+    static isTypeSupported(t) { return t.startsWith("video/webm"); }
+    start(interval) {
+      if (failStart) throw Error("no encoder");
+      this.interval = interval;
+      this.state = "recording";
+    }
+    pause() { this.state = "paused"; }
+    resume() { this.state = "recording"; }
+    data(data) { this.ondataavailable?.({ data }); }
+    stop() {
+      this.state = "inactive";
+      queueMicrotask(() => {
+        if (!empty) this.data(new Blob(["last"]));
+        this.onstop?.();
+      });
+    }
+  }
+  const navigator = noSupport ? {} : { mediaDevices: { async getDisplayMedia(options) {
+    pickers.push(options);
+    if (failPicker) throw { name: failPicker };
+    return choose ? choose(stream) : stream;
+  } } };
+  vm.runInNewContext(code, {
+    navigator, window, document, browser, Blob, MediaRecorder, KlippoMediaHead: require(path.join(dir, "media_head.js")), performance: { now: () => now },
+    setInterval(fn) { tick = fn; return ++next; }, clearInterval() { tick = null; },
+    URL: { createObjectURL(file) { blobs.push(file); return "blob:" + blobs.length; }, revokeObjectURL(id) { revoked.push(id); } },
+  });
+  return {
+    elements, video, sound, encoders, pickers, downloads, window, blobs, revoked,
+    state: () => document.body.dataset.state, click: id => elements[id].fire("click"),
+    change: status => change(status), advance(ms) { now += ms; tick?.(); },
+    async start() { await this.click("choose"); await this.click("start"); },
+  };
+}
+
+test("chooser needs a click, preview needs a second click, pauses exclude time, and the final chunk survives Stop", async () => {
+  const f = fixture();
+  assert.equal(f.state(), "idle");
+  assert.equal(f.pickers.length, 0);
+  await f.click("choose");
+  assert.equal(f.state(), "ready");
+  assert.equal(f.encoders.length, 0);
+  assert.equal(f.pickers[0].audio, true);
+  assert.equal(f.pickers[0].video.displaySurface, "browser");
+  assert.equal(f.pickers[0].systemAudio, "exclude");
+  assert.equal(f.pickers[0].surfaceSwitching, "exclude");
+  assert.equal(f.elements.preview.muted, true);
+  f.click("start");
+  f.click("start");
+  assert.equal(f.encoders.length, 1);
+  const [encoder] = f.encoders;
+  assert.match(encoder.options.mimeType, /opus/);
+  assert.equal(encoder.interval, 1000);
+  encoder.data(new Blob(["first"]));
+  f.advance(3000);
+  f.click("pause");
+  f.advance(5000);
+  assert.equal(f.elements.time.textContent, "00:00:03");
+  assert.equal(encoder.state, "paused");
+  f.click("pause");
+  f.advance(2000);
+  f.click("stop");
+  await settle();
+  assert.equal(f.elements.time.textContent, "00:00:05");
+  assert.equal(f.video.readyState, "ended");
+  assert.equal(f.sound.readyState, "ended");
+  assert.equal(f.elements.preview.srcObject, null);
+  assert.equal(f.state(), "saving");
+  assert.equal(f.downloads.length, 1);
+  assert.equal(f.downloads[0].saveAs, true);
+  assert.match(f.downloads[0].filename, /^Klippo [\d-]+ UTC\.webm$/);
+  assert.equal(await f.blobs[0].text(), "firstlast");
+  assert.equal(f.revoked.length, 0);
+  f.change("complete");
+  assert.equal(f.state(), "saved");
+  assert.deepEqual(f.revoked, ["blob:1"]);
+});
+
+test("unsupported browsers, window or monitor, missing audio and denied grants cannot start recording", async () => {
+  for (const opts of [{ noSupport: true }, { surface: "window" }, { surface: "monitor" }, { surface: "" },
+    { audio: false }, { failPicker: "NotAllowedError" }, { failPicker: "AbortError" }, { failPicker: "Error" }]) {
+    const f = fixture(opts);
+    await f.start();
+    assert.equal(f.state(), opts.noSupport ? "unavailable" : "idle");
+    assert.equal(f.encoders.length, 0);
+    assert.equal(f.downloads.length, 0);
+    if (!opts.noSupport && !opts.failPicker) assert.equal(f.video.readyState, "ended");
+    if (opts.audio === false) assert.match(f.elements.message.textContent, /No tab audio/);
+  }
+});
+
+test("deliberately silent mode drops any audio before preview and encoder start", async () => {
+  const f = fixture();
+  f.elements.audio.checked = false;
+  f.elements.audio.fire("change");
+  await f.start();
+  assert.equal(f.pickers[0].audio, false);
+  assert.equal(f.sound.readyState, "ended");
+  assert.equal(f.encoders[0].stream.getAudioTracks().length, 0);
+  assert.doesNotMatch(f.encoders[0].options.mimeType, /opus/);
+  f.video.end();
+  await settle();
+  assert.equal(f.downloads.length, 1);
+});
+
+test("audio loss, browser stop, encoder failure and size cap stop once and keep collected data", async () => {
+  for (const reason of ["audio", "browser", "error", "limit"]) {
+    const f = fixture({ state: "complete" });
+    await f.start();
+    const [encoder] = f.encoders;
+    if (reason === "audio") f.sound.end();
+    if (reason === "browser") f.video.end();
+    if (reason === "error") encoder.onerror();
+    if (reason === "limit") encoder.data({ size: 512 * 1024 * 1024 });
+    f.click("stop");
+    await settle();
+    assert.equal(f.downloads.length, 1);
+    assert.equal(f.state(), "saved");
+    assert.equal(f.video.readyState, "ended");
+    assert.equal(f.sound.readyState, "ended");
+    assert.equal(f.revoked.length, 1);
+  }
+});
+
+test("an interrupted or canceled download remains retryable until the new download completes", async () => {
+  for (const failSave of [true, false]) {
+    const f = fixture({ failSave });
+    await f.start();
+    f.click("stop");
+    await settle();
+    if (!failSave) f.change("interrupted");
+    assert.equal(f.state(), "retry");
+    f.click("save");
+    await settle();
+    assert.equal(f.blobs[0], f.blobs[1]);
+    assert.deepEqual(f.revoked, ["blob:1"]);
+    f.change("complete");
+    assert.equal(f.state(), "saved");
+    assert.deepEqual(f.revoked, ["blob:1", "blob:2"]);
+  }
+});
+
+test("discard, page exit, failed start and a zero-frame session save nothing", async () => {
+  for (const mode of ["preview", "discard", "close", "fail", "empty"]) {
+    const f = fixture({ failStart: mode === "fail", empty: mode === "empty" });
+    await f.click("choose");
+    if (mode !== "preview") f.click("start");
+    if (mode === "close") f.window.fire("pagehide");
+    else if (mode === "empty") f.click("stop");
+    else f.click("discard");
+    await settle();
+    assert.equal(f.video.readyState, "ended");
+    assert.equal(f.sound.readyState, "ended");
+    assert.equal(f.downloads.length, 0);
+    assert.equal(f.state(), "idle");
+  }
+});
+
+test("a grant returned after leaving is immediately released, including its audio", async () => {
+  let resolve;
+  const f = fixture({ choose: stream => new Promise(done => { resolve = () => done(stream); }) });
+  const first = f.click("choose");
+  await f.click("choose");
+  assert.equal(f.pickers.length, 1);
+  f.window.fire("pagehide");
+  resolve();
+  await first;
+  assert.equal(f.state(), "idle");
+  assert.equal(f.video.readyState, "ended");
+  assert.equal(f.sound.readyState, "ended");
+  assert.equal(f.downloads.length, 0);
+});
+
+test("WebM duration is inserted once into a streaming header, preserving media bytes and existing durations", async () => {
+  const { recordingDuration, webmDetails } = require(path.join(dir, "media_head.js"));
+  const original = Buffer.from("1a45dfa3801853806701ffffffffffffff1549a966872ad7b1830f42401f43b6758180", "hex");
+  const file = new Blob([original], { type: "video/webm" });
+  const updated = await recordingDuration(file, 5220);
+  assert.equal(updated.size, file.size + 11);
+  const bytes = new Uint8Array(await updated.arrayBuffer());
+  assert.equal(webmDetails(bytes).duration, 5.22);
+  assert.deepEqual(Buffer.from(bytes.slice(-6)), original.subarray(-6));
+  assert.equal(await recordingDuration(updated, 9000), updated);
+  for (const raw of ["", "00000000", "1a45dfa38018538067811549a96680", "1a45dfa38018538067ff1549a96681",
+    "1a45dfa38018538067ff114d9b7480", "1a45dfa38018538067ff1549a96682bf80"]) {
+    const invalid = new Blob([Buffer.from(raw, "hex")]);
+    assert.equal(await recordingDuration(invalid, 5000), invalid);
+  }
+});

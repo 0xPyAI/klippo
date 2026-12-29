@@ -66,7 +66,7 @@ struct Cli {
     #[arg(long = "hls")]
     hls: bool,
 
-    /// Record live HLS in the console until the stream ends or Ctrl+C saves it
+    /// Record live HLS or DASH in the console until the stream ends or Ctrl+C saves it
     #[arg(long = "record-live", requires = "cli_mode", conflicts_with_all = ["sub_lang", "add_to_queue", "gui_mode"])]
     record_live: bool,
 
@@ -349,7 +349,7 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         if cli.record_live && (torrent::is_torrent_source(&url) || klippo::core::video::web_url(&url).is_none()) {
-            return Err("Record live requires an HTTP or HTTPS HLS playlist.".into());
+            return Err("Record live requires an HTTP or HTTPS HLS playlist or DASH manifest.".into());
         }
         if torrent::is_torrent_source(&url) {
             // The torrent names the file or folder; until its metadata comes, the
@@ -390,9 +390,9 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
             let subtitles = cli.sub_lang.as_deref().map(|l| if l.trim().eq_ignore_ascii_case("all") { Vec::new() } else { langs(l) });
             grabber.set_languages(cli.audio_lang.as_deref().map(langs).unwrap_or_default(), subtitles);
             if cli.record_live {
-                println!("Recording live HLS. Press Ctrl+C to stop and save.");
+                println!("Recording live stream. Press Ctrl+C to stop and save.");
             }
-            let label = if cli.record_live { "Live HLS" } else { "HLS" };
+            let label = if cli.record_live { "Live stream" } else { "Stream" };
             let result = run_parts(label, grabber.progress(), grabber.control(), grabber.run()).await;
             for note in grabber.take_notes() {
                 eprintln!("{}", note);

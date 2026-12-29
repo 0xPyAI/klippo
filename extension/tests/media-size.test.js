@@ -356,3 +356,34 @@ test("partial and malformed HTTP responses cannot supply a whole-file length", (
   assert.equal(length(200, null, "3000000", "identity"), 3000000);
   assert.equal(bg.context.formatBytes(1179648), "1.12 MB", "desktop rounding at a tie");
 });
+
+test("a second lesson in the same directory cannot supply the larger but unrelated soundtrack", async () => {
+  const { media, row, download } = session();
+  const video = { key: root + "lesson-a.mp4", url: root + "lesson-a.mp4", frames: [0], kind: "file",
+    mime: "video/mp4", hasAudio: false, duration: 12, size: 800000 };
+  const audio = (name, duration, size, frame = 0) => ({ key: root + name, url: root + name, frames: [frame],
+    kind: "file", mime: "audio/mp4", hasAudio: true, duration, size });
+  const matching = audio("lesson-a.m4a", 12.03, 100000);
+  media.push(video, matching, audio("lesson-b.m4a", 75, 650000), audio("lesson-a.m4a?different", 12, 350000, 1));
+  assert.equal(row(video.url).size, 900000);
+  assert.equal((await download(video.url)).audio_url, matching.url);
+  media.splice(1, 1);
+  assert.doesNotMatch(row(video.url).text, /with audio/);
+  media[1].duration = 12;
+  assert.doesNotMatch(row(video.url).text, /with audio/, "equal durations cannot override different lesson names");
+  media[1].duration = 75;
+  media.push(audio("english.m4a", 12, 200000), audio("other.m4a", 12, 500000));
+  assert.doesNotMatch(row(video.url).text, /with audio/);
+  media.push(matching);
+  assert.equal(row(video.url).size, 900000);
+});
+
+test("several silent videos cannot share an unidentified soundtrack or inherit an incompatible container", () => {
+  const { media, row } = session();
+  const video = { kind: "file", mime: "video/mp4", hasAudio: false, duration: 15, frames: [1] };
+  const one = root + "one.mp4";
+  media.push({ ...video, key: one, url: one }, { ...video, key: root + "two.mp4", url: root + "two.mp4" },
+    { kind: "file", key: root + "track.m4a", url: root + "track.m4a", mime: "audio/mp4", duration: 15 },
+    { kind: "file", key: root + "one.webm", url: root + "one.webm", mime: "audio/webm", duration: 15 });
+  assert.doesNotMatch(row(one).text, /with audio/);
+});

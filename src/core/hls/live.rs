@@ -1,4 +1,4 @@
-//! Follow a sliding HLS media playlist. Keep a single growing file per track
+//! Follow a sliding HLS playlist or a dynamic DASH presentation. Keep a single growing file per track
 //! and append only fully received segments. An interrupted request never
 //! contributes a partial segment to the recording.
 use super::*;
@@ -11,6 +11,7 @@ struct RecordingTrack {
     scratch: PathBuf,
     last: Option<HlsSegment>,
     next: Option<u64>,
+    next_tick: Option<u64>,
     window_ms: u64,
     init_digest: Option<[u8; 32]>,
     keys: HashMap<String, [u8; 16]>,
@@ -27,6 +28,7 @@ impl RecordingTrack {
             scratch: dir.join(format!("{}.part", stream.prefix())),
             last: None,
             next: None,
+            next_tick: None,
             window_ms: 0,
             init_digest: None,
             keys: HashMap::new(),
@@ -59,6 +61,16 @@ impl RecordingTrack {
             }
             return Ok(list.segments.len().saturating_sub(3));
         };
+        if let (Some(window), Some(tick)) = (&list.dash, self.next_tick) {
+            if window.starts.is_empty() && !list.segments.is_empty() {
+                return Err("The live DASH timeline changed.".into());
+            }
+            let index = window.starts.partition_point(|&start| start < tick);
+            if window.starts.get(index).is_some_and(|&start| start != tick) {
+                return Err("The live DASH window skipped part of the broadcast.".into());
+            }
+            return Ok(index);
+        }
         if let (Some(first), Some(next)) = (list.sequence, self.next) {
             let offset = next.checked_sub(first).ok_or("The live playlist skipped part of the broadcast.")?;
             return Ok(offset.min(list.segments.len() as u64) as usize);
@@ -130,6 +142,7 @@ impl RecordingTrack {
             self.append(grabber, bytes)?;
             self.last = Some(part);
             self.next = self.playlist.sequence.and_then(|first| first.checked_add(i as u64 + 1));
+            self.next_tick = self.playlist.dash.as_ref().and_then(|w| w.starts.get(i + 1).copied().or(w.end));
             self.updated = Instant::now();
             if self.stream == Stream::Video {
                 let ms = self.playlist.durations_ms.get(i).copied().unwrap_or(0);
@@ -146,7 +159,7 @@ impl RecordingTrack {
         }
         let source = &self.playlist.source;
         let mut tries = 0;
-        let text = loop {
+        let (text, base) = loop {
             match timeout(Duration::from_secs(15), fetch_if_playlist(&grabber.request, client, source)).await {
                 Ok(Ok(Some(text))) => break text,
                 Ok(Ok(None)) => return Err("The live address stopped returning a playlist.".into()),
@@ -157,7 +170,17 @@ impl RecordingTrack {
             tries += 1;
             sleep(Duration::from_millis(500 * tries)).await;
         };
-        let next = media_playlist(&text, &Url::parse(source)?)?;
+        let (expanded, _) = variables::expand(&text, &base, &self.playlist.imports)?;
+        let mut next = media_playlist(&expanded, &base)?;
+        next.source.clone_from(&self.playlist.source);
+        next.imports = self.playlist.imports.clone();
+        self.update(grabber, client, next).await
+    }
+
+    async fn update(&mut self, grabber: &HLSGrabber, client: &Client, next: MediaPlaylist) -> Result<(), BoxError> {
+        if self.playlist.dash.as_ref().map(|w| &w.identity) != next.dash.as_ref().map(|w| &w.identity) || !next.period_ends.is_empty() {
+            return Err("The live DASH period or track changed.".into());
+        }
         if self.last.is_some() && next.init != self.playlist.init {
             // Signed initialization URLs can change while the bytes stay the
             // same. Verify the new header without appending a second copy.
@@ -179,6 +202,38 @@ impl RecordingTrack {
     }
 }
 
+// Both tracks must see the same manifest revision. Reload the MPD once
+// per poll even when the player uses separate audio and video timelines.
+async fn refresh_dash(
+    grabber: &HLSGrabber,
+    client: &Client,
+    video: &mut RecordingTrack,
+    audio: Option<&mut RecordingTrack>,
+) -> Result<(), BoxError> {
+    let source = &video.playlist.source;
+    let mut tries = 0;
+    let (text, base) = loop {
+        match timeout(Duration::from_secs(15), fetch_if_playlist(&grabber.request, client, source)).await {
+            Ok(Ok(Some(data))) if dash::looks_like_mpd(&data.0) => break data,
+            Ok(Ok(_)) => return Err("The live address stopped returning a DASH manifest.".into()),
+            Ok(Err(e)) if tries >= 2 => return Err(e),
+            Err(_) if tries >= 2 => return Err("The live DASH manifest timed out.".into()),
+            _ => {}
+        }
+        tries += 1;
+        sleep(Duration::from_millis(500 * tries)).await;
+    };
+    let (next, sound, _) = grabber.dash_tracks(&text, &base, source)?;
+    match (audio, sound) {
+        (Some(track), Some(sound)) => {
+            tokio::try_join!(video.update(grabber, client, next), track.update(grabber, client, sound))?;
+        }
+        (None, None) => video.update(grabber, client, next).await?,
+        _ => return Err("The broadcast changed its audio layout.".into()),
+    }
+    Ok(())
+}
+
 async fn follow(
     grabber: &HLSGrabber,
     client: &Client,
@@ -186,7 +241,7 @@ async fn follow(
     mut audio: Option<&mut RecordingTrack>,
 ) -> Result<(), BoxError> {
     if let Some(track) = audio.as_mut() {
-        track.window_ms = video.playlist.durations_ms.iter().rev().take(3).sum();
+        track.window_ms = video.playlist.durations_ms.iter().rev().take(3).copied().fold(0, u64::saturating_add);
         tokio::try_join!(video.consume(grabber, client), track.consume(grabber, client))?;
     } else {
         video.consume(grabber, client).await?;
@@ -194,6 +249,11 @@ async fn follow(
     while video.playlist.live {
         let target = video.playlist.target_seconds;
         let pause = if target == 0 { 2 } else { target.clamp(1, 10) };
+        if video.playlist.dash.is_some() {
+            sleep(Duration::from_secs(pause)).await;
+            refresh_dash(grabber, client, video, audio.as_deref_mut()).await?;
+            continue;
+        }
         sleep(Duration::from_millis(pause * 500)).await;
         if let Some(track) = audio.as_mut() {
             tokio::try_join!(video.reload(grabber, client), track.reload(grabber, client))?;
@@ -523,7 +583,7 @@ mod tests {
         let video = RecordingTrack::new(dir.path(), playlist(6, 100), Stream::Video).unwrap();
         let mut audio = RecordingTrack::new(dir.path(), playlist(2, 300), Stream::Audio).unwrap();
         assert_eq!(video.first_new().unwrap(), 97);
-        audio.window_ms = video.playlist.durations_ms.iter().rev().take(3).sum();
+        audio.window_ms = video.playlist.durations_ms.iter().rev().take(3).copied().fold(0, u64::saturating_add);
         assert_eq!(audio.first_new().unwrap(), 291);
         audio.last = Some(audio.playlist.segments[295].clone());
         assert_eq!(audio.first_new().unwrap(), 296, "fallback without a media sequence");

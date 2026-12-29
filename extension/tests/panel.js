@@ -43,6 +43,14 @@ class Element {
   getAttribute(k) { return this[k] ?? null; }
   removeAttribute(k) { delete this[k]; }
   addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler); }
+  removeEventListener(type, handler) {
+    this.listeners[type] = (this.listeners[type] || []).filter(fn => fn !== handler);
+  }
+  dispatchEvent(event) {
+    const fields = { detail: event.detail, composedPath: () => [this] };
+    this.fire(event.type, this, fields);
+    if (event.bubbles) this.window?.fire(event.type, this, fields);
+  }
   fire(type, target = this, props) {
     for (const fn of this.listeners[type] || []) fn({ type, target, ...props });
   }

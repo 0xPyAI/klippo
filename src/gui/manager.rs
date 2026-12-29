@@ -47,6 +47,7 @@ pub struct DownloadRequest {
     /// Estimated input bytes for streams before the final container is written.
     pub stream_estimate: Option<u64>,
     pub record_live: bool,
+    pub ffmpeg: String,
     pub chapter_plan: Option<ChapterPlan>,
     /// Separate audio stream of an HLS or DASH-style video.
     pub audio_url: Option<String>,
@@ -533,6 +534,7 @@ fn build_job(mut req: DownloadRequest, global_limiter: TokenBucketLimiter, sink:
             grabber.set_audio_url(req.audio_url.clone());
             grabber.set_ts_to_mp4(req.ts_to_mp4);
             grabber.set_record_live(req.record_live);
+            grabber.set_ffmpeg(&req.ffmpeg);
             grabber.set_languages(req.audio_langs.clone(), req.subtitle_langs.clone());
             grabber.set_subtitles(req.subtitles.clone());
             grabber.set_master_url(req.master_url.clone());

@@ -350,7 +350,7 @@ pub fn render_grabber_dialog(app: &mut KlippoApp, ctx: &Context) {
             ui.set_max_width(520.0);
             page_header(ui, crate::gui::icons::PageIcon::Video, "Grab a video stream");
             let hint = |text| egui::RichText::new(text).color(crate::gui::theme::current(ctx).text_secondary);
-            let address = ui.label("HLS playlist link (.m3u8)");
+            let address = ui.label("HLS (.m3u8) or DASH (.mpd) link");
             let edit = fixed_width(ui, f32::INFINITY, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut app.grabber.url).margin(crate::gui::theme::EDIT_MARGIN).hint_text(hint("https://example.com/video/master.m3u8")).desired_width(f32::INFINITY))
             }).labelled_by(address.id);

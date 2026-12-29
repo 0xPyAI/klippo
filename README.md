@@ -9,7 +9,7 @@
 
 Klippo is a video download helper and multi-connection download manager for
 Windows, written in Rust. Capture videos from your browser, paste a link or
-grab an HLS playlist. The library keeps video streams, audio, files and
+grab an HLS or DASH stream. The library keeps video streams, audio, files and
 torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
@@ -18,7 +18,7 @@ Klippo is an independent, free project.
 
 [Standalone EXE](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe) · [EXE checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe.sha256) · [Browser extensions](extension/README.md) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4)
 
-[Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream)
+[Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream) · [Record a tab](#record-a-browser-tab)
 
 ## What's new in Klippo 1.9.4
 
@@ -260,7 +260,9 @@ full source. The finished size counts only the clips you kept.
 ### Supported sources, previews and conversion
 
 - Klippo can read direct media links, video sources embedded in HTML,
-  M3U lists, live and finished HLS streams and supported static DASH manifests.
+  M3U lists, live and finished HLS streams and static DASH manifests.
+  The [source changes after 1.9.4](#download-fixes-after-194) add HLS
+  variables, multi-period DASH and supported live DASH recordings.
   Dynamic or signed-in pages may require the browser extension. Klippo
   skips DRM-protected media.
 - Optional **yt-dlp** can inspect additional video pages and playlists.
@@ -350,13 +352,15 @@ conversion requires downloading the source again.
 ### Record a live stream
 
 Choose **LIVE · Record** in the browser or open a live HLS playlist
-(`.m3u8`) in Klippo. Choose a single broadcast and click **Record live**
+(`.m3u8`) in Klippo. A desktop app built from the current source can
+also record a live DASH manifest (`.mpd`). Select one broadcast and click **Record live**
 in **Download File Info**. Recording starts near the current broadcast
 position. Progress shows elapsed media time and bytes received. Click
 **Stop & save** to finish early, or let the broadcast end automatically.
 For a direct playlist, **Tasks > Grab video stream** also has a **Record live**
 button. If Klippo is still checking a playlist you know is live, you can
-select **Record as live HLS** in **Download File Info**.
+select **Record live HLS or DASH** in **Download File Info**. The
+1.9.4 installer calls this option **Record as live HLS**.
 
 If the playlist skips ahead, Klippo keeps the complete segments it received
 and shows a warning. If the audio and video cannot be joined, Klippo tries
@@ -364,8 +368,34 @@ to keep the original tracks as separate files.
 
 Recordings start immediately and cannot be queued or resumed. **Record again**
 starts a new recording near the current broadcast position. YouTube live
-recording requires an accessible HLS playlist. Live DASH, live SABR and
-DRM-protected broadcasts are unsupported.
+recording through the bundled player integration requires an accessible
+HLS playlist. Live SABR and DRM-protected broadcasts are unsupported.
+
+Live DASH requires one continuous period and a usable segment window.
+Klippo can follow a segment timeline, a timed segment list or numbered
+segments with a duration and an availability start time. Video and audio
+share a single manifest update. A finished manifest ends the recording.
+Changes of period, format or track can end it early.
+
+### Record a browser tab
+
+In extension build `2026122902`, open **Klippo Integration > Record a tab**
+to save what plays in a browser tab. Use this only for content you have
+permission to record. The browser must support sharing a single tab and
+recording WebM. This option works independently of live playlist recording.
+
+1. Click **Choose a tab**, select the video tab and enable tab audio in
+   the browser picker. Clear **Include tab audio** first for a silent file.
+2. Check the preview, click **Start recording** and play the video. The
+   whole selected tab is visible in the recording, including notifications.
+3. Return to the recorder to pause, resume, discard or **Stop and save**.
+   Keep it open until the browser finishes saving the WebM. If you cancel
+   the save dialog, choose **Save again** to retry.
+
+The recorder rejects window and desktop shares and never uses the microphone.
+It stops when sharing ends, the shared audio track ends or the next complete
+chunk takes the recording to about 512 MiB. Closing the recorder loses
+unsaved footage. See [tab recording limits](extension/README.md#record-a-tab).
 
 ### Private downloads
 
@@ -458,8 +488,21 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122901`. It works with the 1.9.4 desktop app. The ZIPs
-on the 1.9.4 release page and in that installer contain an earlier build.
+uses build `2026122902`. The 1.9.4 installer and its release ZIPs contain
+an earlier build. The browser changes below work with the 1.9.4 desktop
+app. **HLS variable imports, multi-period DASH and live DASH require
+a desktop app built from the updated source.** The extension marks live
+and multi-period DASH unavailable on older desktop builds.
+
+- HLS playlists can define names and values, read query parameters and
+  import values into child playlists. Signed addresses use the final
+  playlist location after redirects.
+- For a finished DASH video split across periods, Klippo selects compatible
+  tracks for the whole video. It calculates transfer estimates using the
+  duration and bitrate of each period. **FFmpeg** joins the local periods
+  without re-encoding. A quality or language that cannot continue through
+  the entire file may be unavailable. Separate subtitle files spanning
+  multiple periods are unsupported.
 
 - **Download this video** follows [Chart Academy lessons](extension/README.md#chart-academy-and-hls-video-players)
   and [other embedded players](extension/README.md#embedded-video-detection),
@@ -469,8 +512,10 @@ on the 1.9.4 release page and in that installer contain an earlier build.
   playlist the browser detected. Reload the updated extension and refresh
   open video tabs.
 - **Before playback**, open **Klippo Integration** and enable **Show media**.
-  If the page lists a video in its metadata, choose **Check** beside
-  **From page**. Review the results and choose **Download**. A check
+  Klippo can find video links in page and iframe metadata, JSON player
+  settings and eligible player API responses. Choose **Check** beside
+  **From page** or **Embedded player**, review the result and choose
+  **Download**. Checks omit cookies and refuse redirects. A check
   may fail if the site requires a session. Try playing the video instead.
 - Klippo checks for late and preloaded playlists. It recognizes HLS in
   `.m3u` responses and can identify HLS and DASH by their contents even
@@ -478,9 +523,16 @@ on the 1.9.4 release page and in that installer contain an earlier build.
   playlist the page read to find qualities without requesting a one-use
   link again. The chosen media still needs a working download address.
 - On pages with several videos, hover over the one you want. The bar
-  matches files, HLS qualities and static DASH streams to that player
-  when possible. If several players could own the stream, review the
-  choice before sending it. **Show media** lists the whole tab.
+  uses the player, frame, observed sources and timing to identify its
+  streams. If several players could own a stream, review the choice
+  before sending it. **Show media** lists the whole tab.
+- The extension can identify unnamed MP4 and WebM responses using
+  media headers the player already received. It checks separate audio
+  against the video’s frame, name, duration and container to reduce
+  incorrect matches on pages with several lessons.
+- A complete, unprotected MP4 or WebM held in a page’s `blob:` URL
+  can be saved by the browser from the floating bar. A streaming buffer
+  still needs a matching playlist or [manual tab recording](#record-a-browser-tab).
 - Confirmed short clips use the minimum size set in **Web players**.
   The extension also recognizes playlists without a filename extension,
   resolves HLS quality and audio links after redirects and rechecks the
@@ -605,7 +657,7 @@ older version, upgrade first to use this option.
   browser transfer recovery, queue priorities, scheduled downloads,
   playback checks, repair and protected backups.
 - **Klippo 1.9.3** adds [chapter export](#save-individual-chapters) and
-  [live HLS recording](#record-a-live-stream).
+  [live recording](#record-a-live-stream).
 - **Engine**: no write stall in large files, progress records that a power
   failure cannot spoil, a pause that works for streams and FTP, FTP with
   `--cli`, and settings and a download list that survive a damaged file.
@@ -1033,6 +1085,9 @@ klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls -
 # Record live HLS. Press Ctrl+C to save the complete segments.
 klippo.exe --cli --record-live -d "https://example.com/live/master.m3u8" -f broadcast.ts
 
+# Live DASH requires the updated desktop source.
+klippo.exe --cli --record-live -d "https://example.com/live/stream.mpd#height=720" -f broadcast.mp4
+
 # A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
 klippo.exe --cli -d "magnet:?xt=urn:btih:..." -p "D:\Downloads"
 klippo.exe "D:\Downloads\linux.torrent"
@@ -1074,7 +1129,11 @@ instead of doing them.
   form submissions, 403 and 416 responses, capped and inconsistent byte
   ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
-  retry and resume, popup controls, presets and build warnings.
+  retry and resume, popup controls, presets, player matching, local files,
+  metadata suggestions and tab recording with simulated sharing.
+- The Rust media tests serve local HLS and DASH fixtures. With FFmpeg
+  and FFprobe available, they verify audio and video across separate DASH
+  periods and decode a live recording after the final manifest update.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS, live recording and chapter export. The media tests use local synthetic
@@ -1112,7 +1171,9 @@ src/
     resume.rs             atomic .klippo.state files (older ones from earlier versions are renamed)
     rate_limiter.rs       token bucket (per file and shared)
     hls.rs                M3U8 grabber
-    hls/live.rs           live HLS recording and playlist updates
+    hls/live.rs           live HLS and DASH recording
+    hls/periods.rs        local assembly of finished DASH periods
+    hls/variables.rs      HLS definitions and imports
     video/                link inspection, format selection, stream revisions and local media processing
     video/chapters.rs     chapter selection and clip export with FFmpeg
     ftp.rs                FTP download (passive/active, REST resume, SOCKS5)

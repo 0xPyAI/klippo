@@ -27,6 +27,7 @@
       ],
       "js": [
         "media_urls.js",
+        "media_head.js",
         "player_capture.js",
         "content.js"
       ],

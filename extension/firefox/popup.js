@@ -73,6 +73,9 @@ function createRow(item) {
 
 function render(items) {
   latestItems = items;
+  const protectedVideo = items.some(item => item.encrypted);
+  byId("record").disabled = protectedVideo;
+  byId("recordLabel").textContent = protectedVideo ? "Recording unavailable for protected video" : "Record a tab";
   const first = items[0];
   const seen = new Set(items.flatMap(i => [i.url, i.masterUrl, i.requestUrl]));
   items = items.concat(suggestions.filter(i => !seen.has(i.url)));
@@ -176,6 +179,21 @@ async function editPreset(reset) {
   byId("presets").open = false;
   render(response.items || []);
 }
+
+byId("record").addEventListener("click", async () => {
+  if (byId("record").disabled) return;
+  try {
+    const url = api.runtime.getURL("recorder.html");
+    // Return to a recorder already open in this window. Never forward the
+    // page address or start sharing from the transient popup.
+    const open = (await api.tabs.query({ currentWindow: true })).find(t => t.url === url);
+    if (open) await api.tabs.update(open.id, { active: true });
+    else await api.tabs.create({ url });
+    window.close();
+  } catch {
+    showError("Could not open the recorder. Reopen Klippo and try again.");
+  }
+});
 
 byId("savePreset").addEventListener("click", () => editPreset(false));
 byId("resetPreset").addEventListener("click", () => editPreset(true));

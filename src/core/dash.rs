@@ -9,10 +9,14 @@
 //! WebM (Opus or Vorbis) audio.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use url::Url;
 
 use super::hls::{HlsSegment, MediaPlaylist};
 use super::tracks::{self, StreamTracks, Track};
+
+mod presentation;
+pub(crate) use presentation::Window;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -128,6 +132,9 @@ fn iso_duration(s: &str) -> Option<f64> {
     Some(total)
 }
 
+// A long timeline is frequently inherited by a dozen qualities.
+type Timeline = Arc<Vec<(Option<u64>, u64, i64)>>;
+
 #[derive(Debug, Clone, Default)]
 struct Template {
     media: Option<String>,
@@ -135,14 +142,19 @@ struct Template {
     start_number: u64,
     timescale: u64,
     duration: Option<u64>,
+    offset: u64,
     /// (t, d, r) entries of a SegmentTimeline.
-    timeline: Vec<(Option<u64>, u64, i64)>,
+    timeline: Timeline,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SegList {
+    start_number: Option<u64>,
+    duration: Option<u64>,
+    timescale: u64,
     init: Option<(String, Option<String>)>,
-    media: Vec<(String, Option<String>)>,
+    media: Arc<Vec<(String, Option<String>)>>,
+    timeline: Timeline,
 }
 
 /// One representation with everything inherited from its parents.
@@ -198,17 +210,33 @@ impl Representation {
 pub struct Mpd {
     pub duration: f64,
     pub representations: Vec<Representation>,
+    pub live: bool,
+    // Each period has a distinct set of alternatives and its own clock.
+    period_duration: f64,
+    period_id: String,
+    following: Vec<Mpd>,
+    update_secs: u64,
+    available_seconds: Option<f64>,
 }
 
 fn byte_range(spec: Option<&str>) -> Option<(u64, u64)> {
     let (a, b) = spec?.split_once('-')?;
     let start: u64 = a.trim().parse().ok()?;
     let end: u64 = b.trim().parse().ok()?;
-    Some((start, end.checked_sub(start)? + 1))
+    Some((start, end.checked_sub(start)?.checked_add(1)?))
 }
 
 /// Parses an MPD; `base` is the manifest address.
 pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
+    let mpd = inspect(xml, base)?;
+    if mpd.live {
+        return Err(super::hls::LIVE_STREAM.into());
+    }
+    Ok(mpd)
+}
+
+/// Metadata and explicit recording can inspect dynamic presentations.
+pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     let toks = tokens(xml);
     if !toks.iter().any(|t| matches!(t, Token::Open(tag) if tag.name == "MPD")) {
         return Err("The address is not a DASH manifest".into());
@@ -218,6 +246,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     }
 
     let mut mpd = Mpd::default();
+    let mut periods = Vec::new();
     // Context stack: (element name, base URL, template, list, adaptation-set attributes).
     struct Level {
         name: String,
@@ -232,37 +261,61 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     let mut current: Option<Representation> = None;
     let mut in_base_url = false;
     let mut in_timeline = false;
+    let mut in_list = false;
 
     for tok in toks {
         match tok {
             Token::Open(tag) => {
                 let parent = stack.last().unwrap();
-                let (base_now, template_now, list_now, set_now) = (parent.base.clone(), parent.template.clone(), parent.list.clone(), parent.set.clone());
+                // Only clone inherited state when opening a scope. Copying
+                // the accumulated timeline at every S tag is quadratic.
+                let (base_now, template_now, list_now, set_now) = match tag.name.as_str() {
+                    "MPD" | "Period" | "AdaptationSet" | "Representation" | "SegmentTemplate" | "SegmentList" =>
+                        (parent.base.clone(), parent.template.clone(), parent.list.clone(), parent.set.clone()),
+                    _ => Default::default(),
+                };
                 match tag.name.as_str() {
                     "MPD" => {
-                        // A live manifest lists only the segments of this moment: the
-                        // file would be a short piece of the stream that looks complete.
-                        if tag.get("type") == Some("dynamic") {
-                            return Err(super::hls::LIVE_STREAM.into());
-                        }
+                        mpd.live = tag.get("type") == Some("dynamic");
                         mpd.duration = tag.get("mediaPresentationDuration").and_then(iso_duration).unwrap_or(0.0);
+                        mpd.update_secs = tag.get("minimumUpdatePeriod").and_then(iso_duration).unwrap_or(2.0).ceil().clamp(1.0, 10.0) as u64;
+                        mpd.available_seconds = tag.get("availabilityStartTime")
+                            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                            .map(|at| (chrono::Utc::now().timestamp_millis() - at.timestamp_millis()) as f64 / 1000.);
                     }
                     "Period" => {
-                        if mpd.duration == 0.0 {
-                            mpd.duration = tag.get("duration").and_then(iso_duration).unwrap_or(0.0);
+                        if periods.len() >= 256 {
+                            return Err("Too many DASH periods.".into());
                         }
+                        periods.push(presentation::Period {
+                            first: mpd.representations.len(),
+                            start: tag.get("start").and_then(iso_duration),
+                            duration: tag.get("duration").and_then(iso_duration),
+                            id: tag.get("id").unwrap_or_default().to_owned(),
+                        });
                     }
                     "BaseURL" => in_base_url = true,
                     "Role" if current.is_none() => {
                         stack.last_mut().unwrap().role = tag.get("value").unwrap_or("").to_string();
                     }
-                    "SegmentTimeline" => in_timeline = true,
-                    "S" if in_timeline => {
-                        let t = tag.get("t").and_then(|v| v.parse().ok());
-                        let d = tag.get("d").and_then(|v| v.parse().ok()).unwrap_or(0);
-                        let r = tag.get("r").and_then(|v| v.parse().ok()).unwrap_or(0);
-                        if let Some(tpl) = current.as_mut().and_then(|c| c.template.as_mut()).or(stack.last_mut().unwrap().template.as_mut()) {
-                            tpl.timeline.push((t, d, r));
+                    "SegmentTimeline" | "S" if tag.name == "SegmentTimeline" || in_timeline => {
+                        let level = stack.last_mut().unwrap();
+                        let target = if in_list {
+                            current.as_mut().and_then(|c| c.list.as_mut()).or(level.list.as_mut()).map(|l| &mut l.timeline)
+                        } else {
+                            current.as_mut().and_then(|c| c.template.as_mut()).or(level.template.as_mut()).map(|t| &mut t.timeline)
+                        };
+                        let Some(timeline) = target else { continue };
+                        if tag.name == "SegmentTimeline" {
+                            in_timeline = !tag.self_closing;
+                            *timeline = Timeline::default();
+                        } else {
+                            let invalid = |_| "Invalid DASH segment timing.";
+                            let t = tag.get("t").map(str::parse).transpose().map_err(invalid)?;
+                            let d = tag.get("d").ok_or("Missing DASH segment duration.")?.parse().map_err(invalid)?;
+                            let r = tag.get("r").map(str::parse).transpose().map_err(invalid)?.unwrap_or(0);
+                            if timeline.len() >= 200_000 { return Err("Too many DASH timeline entries.".into()); }
+                            Arc::make_mut(timeline).push((t, d, r));
                         }
                     }
                     "SegmentTemplate" => {
@@ -273,22 +326,37 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                             start_number: tag.get("startNumber").and_then(|v| v.parse().ok()).unwrap_or(if inherited.start_number == 0 { 1 } else { inherited.start_number }),
                             timescale: tag.get("timescale").and_then(|v| v.parse().ok()).unwrap_or(if inherited.timescale == 0 { 1 } else { inherited.timescale }),
                             duration: tag.get("duration").and_then(|v| v.parse().ok()).or(inherited.duration),
-                            timeline: Vec::new(),
+                            offset: tag.get("presentationTimeOffset").and_then(|n| n.parse().ok()).unwrap_or(inherited.offset),
+                            timeline: inherited.timeline,
                         };
                         match current.as_mut() {
-                            Some(rep) => rep.template = Some(tpl),
-                            None => stack.last_mut().unwrap().template = Some(tpl),
+                            Some(rep) => { rep.template = Some(tpl); rep.list = None; }
+                            None => {
+                                let level = stack.last_mut().unwrap();
+                                level.template = Some(tpl);
+                                level.list = None;
+                            }
                         }
                     }
                     "SegmentList" => {
-                        let list = SegList::default();
+                        in_list = !tag.self_closing;
+                        let mut list = current.as_ref().and_then(|r| r.list.clone()).or(list_now).unwrap_or_default();
+                        list.start_number = tag.get("startNumber").and_then(|n| n.parse().ok()).or(list.start_number);
+                        list.duration = tag.get("duration").and_then(|n| n.parse().ok()).or(list.duration);
+                        list.timescale = tag.get("timescale").and_then(|n| n.parse().ok()).unwrap_or(list.timescale.max(1));
+                        if !tag.self_closing { list.media = Arc::default(); }
                         match current.as_mut() {
-                            Some(rep) => rep.list = Some(list),
-                            None => stack.last_mut().unwrap().list = Some(list),
+                            Some(rep) => { rep.list = Some(list); rep.template = None; }
+                            None => {
+                                let level = stack.last_mut().unwrap();
+                                level.list = Some(list);
+                                level.template = None;
+                            }
                         }
+                        continue;
                     }
                     "Initialization" => {
-                        let entry = tag.get("sourceURL").map(|u| (u.to_string(), tag.get("range").map(str::to_string)));
+                        let entry = Some((tag.get("sourceURL").unwrap_or("").to_string(), tag.get("range").map(str::to_string)));
                         let list = current.as_mut().and_then(|c| c.list.as_mut()).or(stack.last_mut().unwrap().list.as_mut());
                         if let (Some(list), Some(entry)) = (list, entry) {
                             list.init = Some(entry);
@@ -297,7 +365,8 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                     "SegmentURL" => {
                         let entry = (tag.get("media").unwrap_or("").to_string(), tag.get("mediaRange").map(str::to_string));
                         if let Some(list) = current.as_mut().and_then(|c| c.list.as_mut()).or(stack.last_mut().unwrap().list.as_mut()) {
-                            list.media.push(entry);
+                            if list.media.len() >= 200_000 { return Err("Too many DASH media segments.".into()); }
+                            Arc::make_mut(&mut list.media).push(entry);
                         }
                     }
                     "AdaptationSet" => {
@@ -307,6 +376,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                         continue;
                     }
                     "Representation" => {
+                        if mpd.representations.len() >= 4096 { return Err("Too many DASH tracks.".into()); }
                         let attr = |k: &str| tag.get(k).or(set_now.get(k)).unwrap_or("").to_string();
                         let mut mime = attr("mimeType");
                         if mime.is_empty() {
@@ -355,6 +425,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
             Token::Close(name) => match name.as_str() {
                 "BaseURL" => in_base_url = false,
                 "SegmentTimeline" => in_timeline = false,
+                "SegmentList" => in_list = false,
                 "Representation" => mpd.representations.extend(current.take()),
                 "AdaptationSet" | "Period" | "MPD" if stack.len() > 1 && stack.last().is_some_and(|l| l.name == name) => {
                     stack.pop();
@@ -363,6 +434,7 @@ pub fn parse(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
             },
         }
     }
+    mpd = mpd.split_periods(periods)?;
     // The fragment describes a local selection. It never changes the HTTP request.
     if base.fragment().is_some_and(|s| s.split('&').any(|pair| pair == "format=webm")) {
         mpd.select_webm();
@@ -393,7 +465,7 @@ fn fill(template: &str, rep: &Representation, number: u64, time: u64) -> String 
         };
         match value {
             Some(v) => {
-                let width: usize = format.trim_start_matches('0').trim_end_matches('d').parse().unwrap_or(0);
+                let width = format.trim_start_matches('0').trim_end_matches('d').parse::<usize>().unwrap_or(0).min(32);
                 out.push_str(&format!("{:0>width$}", v, width = width));
             }
             None => out.push_str(&format!("${}$", token)),
@@ -410,8 +482,8 @@ impl Mpd {
     pub(crate) fn select_webm(&mut self) -> bool {
         let reps = &self.representations;
         if !reps.iter().any(|r| r.is_video() && r.is_mp4())
-            || !reps.iter().any(|r| r.is_video() && r.is_webm())
-            || (reps.iter().any(|r| r.is_audio() && r.is_mp4()) && !reps.iter().any(|r| r.is_audio() && r.is_webm()))
+            || !reps.iter().any(|r| r.is_video() && r.is_webm() && self.fits_periods(r))
+            || (reps.iter().any(|r| r.is_audio() && r.is_mp4()) && !reps.iter().any(|r| r.is_audio() && r.is_webm() && self.fits_periods(r)))
         {
             return false;
         }
@@ -421,58 +493,7 @@ impl Mpd {
 
     /// Segment addresses of one representation.
     pub fn playlist(&self, rep: &Representation) -> Result<MediaPlaylist, BoxError> {
-        let base = Url::parse(&rep.base)?;
-        let abs = |u: &str| base.join(u).map(|x| x.to_string());
-        if let Some(ref t) = rep.template {
-            let media = t.media.as_deref().ok_or("The DASH template has no media address")?;
-            let init = match t.init.as_deref() {
-                Some(i) => Some(HlsSegment { url: abs(&fill(i, rep, 0, 0))?, byte_range: None, key: None }),
-                None => None,
-            };
-            let mut segments = Vec::new();
-            if !t.timeline.is_empty() {
-                let mut time = 0u64;
-                let mut number = t.start_number;
-                for &(start, d, r) in &t.timeline {
-                    if let Some(s) = start {
-                        time = s;
-                    }
-                    let repeat = if r < 0 {
-                        // Repeat until the end of the period.
-                        let end = (self.duration * t.timescale as f64) as u64;
-                        if d == 0 { 0 } else { end.saturating_sub(time).div_ceil(d).saturating_sub(1) }
-                    } else {
-                        r as u64
-                    };
-                    for _ in 0..=repeat {
-                        segments.push(HlsSegment { url: abs(&fill(media, rep, number, time))?, byte_range: None, key: None });
-                        time += d;
-                        number += 1;
-                    }
-                }
-            } else {
-                let d = t.duration.ok_or("The DASH template has no segment duration")?;
-                let count = ((self.duration * t.timescale as f64) / d as f64).ceil().max(1.0) as u64;
-                for i in 0..count {
-                    let number = t.start_number + i;
-                    segments.push(HlsSegment { url: abs(&fill(media, rep, number, i * d))?, byte_range: None, key: None });
-                }
-            }
-            return Ok(MediaPlaylist { init, segments, ..Default::default() });
-        }
-        if let Some(ref list) = rep.list {
-            let seg = |(u, r): &(String, Option<String>)| -> Result<HlsSegment, BoxError> {
-                let url = if u.is_empty() { rep.base.clone() } else { abs(u)? };
-                Ok(HlsSegment { url, byte_range: byte_range(r.as_deref()), key: None })
-            };
-            return Ok(MediaPlaylist {
-                init: list.init.as_ref().map(seg).transpose()?,
-                segments: list.media.iter().map(seg).collect::<Result<_, _>>()?,
-                ..Default::default()
-            });
-        }
-        // One file for the whole representation.
-        Ok(MediaPlaylist { segments: vec![HlsSegment { url: rep.base.clone(), byte_range: None, key: None }], ..Default::default() })
+        self.presentation_playlist(rep)
     }
 
     /// One playable representation per language and role, in manifest order.
@@ -481,6 +502,7 @@ impl Mpd {
         let mut indices = HashMap::new();
         let mut choices: Vec<&Representation> = Vec::new();
         for r in self.representations.iter().filter(|r| r.is_audio() && if webm { r.is_webm() } else { r.is_mp4() }) {
+            if !self.fits_periods(r) { continue; }
             let i = *indices.entry((r.audio_lang(), &r.role)).or_insert(choices.len());
             if i == choices.len() {
                 choices.push(r);
@@ -509,6 +531,14 @@ impl Mpd {
                 "The DASH manifest has no video".into()
             });
         }
+        videos.retain(|r| self.fits_periods(r));
+        if videos.is_empty() && !webm {
+            webm = true;
+            videos = self.representations.iter().filter(|r| r.is_video() && r.is_webm() && self.fits_periods(r)).collect();
+        }
+        if videos.is_empty() {
+            return Err("No compatible video track spans every DASH period.".into());
+        }
         // The closest height (the best bitrate among equals), or the largest.
         let video = match height {
             Some(h) => videos.iter().min_by_key(|r| (r.height.abs_diff(h), std::cmp::Reverse(r.bandwidth))),
@@ -517,6 +547,10 @@ impl Mpd {
         .copied()
         .ok_or("The DASH manifest has no video")?;
         let audios = self.audio_choices(webm);
+        if self.multi_period() && audios.is_empty() &&
+            self.following.iter().chain(std::iter::once(self)).any(|p| p.representations.iter().any(|r| r.is_audio())) {
+            return Err("No compatible audio track spans every DASH period.".into());
+        }
         let wanted = langs.iter().find_map(|w| {
             let (lang, role) = w.split_once(':').map_or((w.as_str(), None), |(l, r)| (l, Some(r)));
             audios.iter().copied()
@@ -540,9 +574,9 @@ impl Mpd {
     }
 
     pub(crate) fn tracks_for(&self, height: Option<u32>, langs: &[String]) -> StreamTracks {
-        use crate::core::video::discover::{estimate, track_bandwidth};
+        use crate::core::video::discover::estimate;
         let Ok((video, selected)) = self.choose(height, langs) else { return StreamTracks::default() };
-        let mut out = StreamTracks::default();
+        let mut out = StreamTracks { live: self.live, ..Default::default() };
         let duration_ms = (self.duration * 1000.).round() as u64;
         let audios = self.audio_choices(video.is_webm());
         // Several roles of one language need the role in the choice.
@@ -557,7 +591,7 @@ impl Mpd {
             if !r.role.is_empty() && !r.role.eq_ignore_ascii_case("main") {
                 name = format!("{} ({})", name, r.role);
             }
-            let download_estimate = estimate(track_bandwidth(video.bandwidth, Some(r.bandwidth)), duration_ms);
+            let download_estimate = estimate(self.presentation_bandwidth(video, Some(r)), duration_ms);
             if selected.is_some_and(|a| std::ptr::eq(a, r)) {
                 out.selected_audio = Some(out.audio.len());
             }
@@ -569,6 +603,10 @@ impl Mpd {
         if out.audio.len() < 2 {
             out.audio.clear(); // nothing to choose
             out.selected_audio = None;
+        }
+        // An isolated caption file in one period is not a complete subtitle.
+        if self.live || !self.following.is_empty() {
+            return out;
         }
         for r in self.representations.iter().filter(|r| r.is_text()) {
             if out.subtitles.iter().any(|t| t.url == r.base) {

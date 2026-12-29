@@ -172,7 +172,7 @@ fn info_step(app: &mut KlippoApp, ctx: &Context) {
                         _ => app.add.download_size().map(|n| format!("~{} to download", format_bytes(n))),
                     }.unwrap_or_else(|| "Size unknown".to_owned());
                     let kind = match app.add.kind {
-                        DownloadKind::Hls if app.add.media.live => "Live HLS".to_string(),
+                        DownloadKind::Hls if app.add.media.live => "Live stream".to_string(),
                         DownloadKind::Hls => "Media stream".to_string(),
                         DownloadKind::Torrent => "BitTorrent".to_string(),
                         DownloadKind::Youtube => "YouTube".to_string(),
@@ -429,11 +429,10 @@ fn chapter_rows(ui: &mut egui::Ui, media: &mut crate::core::video::Media, config
 /// The audio language and the subtitles of a video stream.
 fn tracks_rows(app: &mut KlippoApp, ui: &mut egui::Ui, label_w: f32) {
     if app.add.kind == DownloadKind::Hls && app.add.media.chapters.is_empty()
-        && !app.add.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".mpd")
         && !matches!(&app.add.tracks, TracksState::Done(t) if t.live)
         && (!matches!(app.add.tracks, TracksState::Done(_)) || app.add.media.live)
     {
-        ui.checkbox(&mut app.add.media.live, "Record as live HLS")
+        ui.checkbox(&mut app.add.media.live, "Record live HLS or DASH")
             .on_hover_text("For a live playlist, save new segments as they arrive. Finished videos use Start Download.");
     }
     let found = match &app.add.tracks {

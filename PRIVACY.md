@@ -25,7 +25,11 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   including videos inside open and browser-accessible closed shadow roots
   and frames created by a web page. Klippo uses browser frame IDs and
   references to media sources created by web workers to match a player
-  to its stream. It does not record the screen, microphone or camera.
+  to its stream. Automatic detection never starts tab sharing or recording.
+  The extension can match a Blob or media buffer to a player request using
+  local object references and the player's selected source. It can check a
+  local Blob's header and index to see whether the browser can save it as
+  a complete file. It does not send these bytes through page events.
   Temporary and inline frames use a web page address as the referrer.
 - browser resource timing entries. The extension watches new entries and
   checks recently buffered ones for late or preloaded playlists. It keeps
@@ -40,10 +44,20 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   URLs and license data from this event. It stores the resulting media
   entries in browser session storage when available. It does not save
   raw playlist bodies.
-- video links in the main page's Open Graph, Twitter stream and JSON-LD
-  metadata when you open the toolbar with **Show media** enabled.
-  Choosing **Check** verifies a suggestion without cookies or a referrer.
-  A separate click on **Download** sends a selected stream to Klippo.
+- small samples of unnamed binary GET responses. The page reader checks
+  up to 64 KiB at the start and, for a complete player-owned buffer or
+  Blob, up to 64 KiB at an MP4 index. It reports addresses and a media type
+  only. The worker matches the response within 30 seconds against at most
+  32 recent candidates per tab. These temporary records stay in memory.
+- video fields from eligible JSON player GET responses, limited to 256 KiB
+  for text and Fetch bodies. Structured XHR responses are inspected using
+  a bounded set of player fields. Up to 16 source hints per frame can be
+  reused for two minutes. Opening **Show media** also checks main-page and
+  embedded player metadata, including Open Graph, Twitter stream, JSON-LD
+  and embedded JSON player settings. Selected addresses and media types
+  can pass through local page events visible to scripts in that frame.
+  Raw JSON bodies are not stored. **Check** verifies a suggestion without
+  cookies or a referrer. **Download** sends a selected stream to Klippo.
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >
@@ -53,6 +67,21 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   stream request and subtitle token.
   These let you choose the quality, audio language, chapters and subtitles
   or record a live broadcast. The Chrome Web Store version omits YouTube support.
+
+**Optional tab recording.** Choosing **Record a tab** opens a separate
+extension page. You select a browser tab in the browser's sharing picker.
+The preview shows everything visible in that tab. If enabled, tab audio
+is included. Only **Start recording** starts the WebM encoder. Klippo
+rejects window and screen shares and never requests your microphone or
+camera. A shared page can itself display sensitive information or play
+a call. Check the preview before recording.
+
+The recorder holds unsaved chunks locally until saving, discarding or
+closing the page. Recording stops at about 512 MiB or when sharing ends.
+The browser saves the WebM file using its download dialog. As with other
+local files, the desktop app can import the finished file according to
+your capture settings. Klippo does not upload recording data or store
+recordings in extension settings.
 
 ## Where it goes
 

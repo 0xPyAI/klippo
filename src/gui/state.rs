@@ -3162,6 +3162,7 @@ impl KlippoApp {
             youtube: item.youtube.clone(),
             stream_estimate: item.media.estimate,
             record_live: item.media.live && item.kind == DownloadKind::Hls,
+            ffmpeg: self.settings.video.ffmpeg.clone(),
             chapter_plan: item.media.chapter_plan(&self.settings.video.ffmpeg),
             audio_url: item.audio_url.clone(),
             ftp,

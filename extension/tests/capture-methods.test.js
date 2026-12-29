@@ -497,3 +497,123 @@ test("a direct file mentioning a playlist and unrelated traffic never count as a
   ui.tick();
   assert.deepEqual(ui.reports(), []);
 });
+
+test("variable HLS tracks use only referenced values and preserve signed query bytes after redirects", async () => {
+  const url = "https://cdn.example.org/final/main.m3u8?ticket=one%252Btwo+three%2Ffour";
+  const text = '#EXTM3U\n#EXT-X-DEFINE:NAME="path",VALUE="lesson"\n#EXT-X-DEFINE:QUERYPARAM="ticket"\n' +
+    '#EXT-X-DEFINE:NAME="unused",VALUE="secret"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",URI="{$path}/en.m3u8"\n' +
+    '#EXT-X-STREAM-INF:RESOLUTION=1280x720,BANDWIDTH=1000000,AUDIO="stereo"\n{$path}/720.m3u8?token={$ticket}\n';
+  for (const original of [true, false]) {
+    const { bg, headers, handle, rows, reads, downloads } = setup({ fetch: async () => response(url, text) });
+    if (original) {
+      const resources = [];
+      const ui = await panel({ players: [player()], handle, resources });
+      headers(url);
+      await settled();
+      resources.push(loaded(master));
+      const main = pageWorld(async () => response(url, text), connect(ui));
+      await (await main.window.fetch(master)).text();
+      for (let i = 0; i < 15 && !main.events.length; i++) await sleep(10);
+      assert.equal(main.events.length, 1);
+      assert.ok(!main.events[0].text.includes("secret"));
+      assert.deepEqual(reads, []);
+    } else {
+      await handle({ type: "element-media", url: master, pageUrl: page });
+    }
+    await settled();
+    const [choice] = rows();
+    assert.equal(choice.url, "https://cdn.example.org/final/lesson/720.m3u8?token=one%2Btwo+three/four");
+    assert.equal((await bg.context.downloadMedia(tab.id, choice.key)).ok, true);
+    assert.equal(downloads[0].audio_url, "https://cdn.example.org/final/lesson/en.m3u8");
+  }
+});
+
+test("an unresolved HLS variable never becomes a literal placeholder in a download", async () => {
+  const { handle, rows, bg, downloads } = setup();
+  const text = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n{$missing}/stream.m3u8';
+  await handle({ type: "player-playlist", text, url: master, request: master, observed: true });
+  const [entry] = rows();
+  assert.ok(entry.disabled && !entry.url.includes("missing"));
+  assert.equal((await bg.context.downloadMedia(tab.id, entry.key)).ok, false);
+  assert.deepEqual(downloads, []);
+});
+
+function desktopDash(build, text) {
+  const url = "https://media.example.org/presentation.mpd";
+  let sent;
+  const bg = loadBackground({ api: {
+    "runtime.sendNativeMessage": async (_, msg) => {
+      if (msg.action === "config") return { status: "ok", extension_build: build };
+      if (msg.action === "download") sent = msg;
+      return { status: "ok" };
+    },
+  } });
+  return bg.context.handleMessage({ type: "player-playlist", text, url, request: url, observed: true }, sender).then(() => ({
+    items: plain(bg.context.visibleItems(tab.id)),
+    download: async key => ({ result: await bg.context.downloadMedia(tab.id, key), sent }),
+  }));
+}
+
+test("DASH periods share only compatible choices and use their combined duration for display and handoff", async () => {
+  const section = (time, rate, extra = "") => '<Period duration="PT' + time + 'S"><AdaptationSet mimeType="video/mp4">' +
+    '<Representation height="720" bandwidth="' + rate + '"/>' + extra + '</AdaptationSet></Period>';
+  const xml = "<MPD>" + section(30, 2000000, '<Representation height="1080"/>') + section(60, 1000000) + "</MPD>";
+  const { items, download } = await desktopDash(2026122902, xml);
+  assert.equal(items.length, 1);
+  assert.match(items[0].text, /720p.*1:30/);
+  const { sent } = await download(items[0].key);
+  assert.equal(sent.media.duration, 90);
+  assert.ok(Math.abs(sent.media.estimate - 15000000) < 10);
+  const legacy = await desktopDash(2026122901, xml);
+  assert.ok(legacy.items[0].disabled);
+  assert.equal((await legacy.download(legacy.items[0].key)).sent, undefined);
+  const mismatch = await desktopDash(2026122902, xml.replace('height="720"', 'height="360"'));
+  assert.ok(mismatch.items[0].disabled);
+});
+
+test("recordable dynamic DASH needs a compatible host and receives the live flag with no size", async () => {
+  const xml = '<MPD type="dynamic"><Period><AdaptationSet contentType="video">' +
+    '<SegmentTemplate media="$Time$.m4s"><SegmentTimeline><S t="0" d="4"/></SegmentTimeline></SegmentTemplate>' +
+    '<Representation height="720" bandwidth="2000000"/></AdaptationSet></Period></MPD>';
+  const { items, download } = await desktopDash(2026122902, xml);
+  assert.match(items[0].text, /LIVE · Record.*720p/);
+  const { sent } = await download(items[0].key);
+  assert.equal(sent.media.live, true);
+  assert.equal(sent.media.estimate, null);
+  assert.equal(sent.media.duration, 0);
+  for (const [version, body] of [[2026122901, xml], [2026122902, xml.replace("<Period>", "<Period><ContentProtection/>")],
+    [2026122902, xml.replace("<Period>", "<Period/><Period>")]]) {
+    const blocked = await desktopDash(version, body);
+    assert.ok(blocked.items[0].disabled);
+    assert.equal((await blocked.download(blocked.items[0].key)).sent, undefined);
+  }
+});
+
+test("DASH changes from live to finished or protected replace every stale quality immediately", async () => {
+  const url = "https://media.example.org/live.mpd";
+  const live = '<MPD type="dynamic"><Period><AdaptationSet contentType="video">' +
+    '<SegmentTemplate duration="1" media="$Number$.m4s"/><Representation height="720"/>' +
+    '<Representation height="360"/></AdaptationSet></Period></MPD>';
+  for (const protectedVideo of [true, false]) {
+    const { handle, rows, downloads } = setup({ api: {
+      "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: 2026122902 }),
+    } });
+    const submit = text => handle({ type: "player-playlist", url, request: url, text, observed: true });
+    await submit(live);
+    assert.equal(rows().length, 2);
+    assert.match(rows()[0].text, /LIVE/);
+    const first = rows()[0].key;
+    const next = protectedVideo ? live.replace("<Period>", "<Period><ContentProtection/>") :
+      live.replace('type="dynamic"', 'type="static" mediaPresentationDuration="PT42S"');
+    await submit(next.replace('<Representation height="720"/>', ""));
+    assert.equal(rows().length, 1);
+    assert.equal(rows()[0].disabled, protectedVideo);
+    if (protectedVideo) assert.match(rows()[0].note, /DRM/);
+    else {
+      assert.doesNotMatch(rows()[0].text, /LIVE/);
+      assert.equal(rows()[0].duration, 42);
+    }
+    assert.equal((await handle({ type: "download-media", key: first })).ok, false);
+    assert.deepEqual(downloads, []);
+  }
+});

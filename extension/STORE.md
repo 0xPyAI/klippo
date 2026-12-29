@@ -30,16 +30,17 @@ scripts. Increase `version` in both manifests before each new upload.
 2. Store listing: the description below, the icon `icons/icon128.png`, and
    at least one screenshot (1280x800 or 640x400).
 3. Privacy tab:
-   - Single purpose: "Hands downloads and video streams from the browser to
-     the Klippo download manager on the same computer."
+   - Single purpose: "Saves browser downloads, videos and user-selected
+     tab recordings locally with Klippo."
    - Permission justifications: see the table below.
    - Remote code: "No, I am not using remote code."
    - Data usage: Authentication information (site cookies), Web history (page
      and download addresses), User activity (it reads network responses,
      link clicks with special keys, and clicks on magnet links), Website
      content (links, video addresses, page titles, video metadata and playlist
-     fields). Then confirm the three statements (no sale, no use for other
-     purposes, no credit decisions).
+     fields). Describe the optional browser tab preview, shared tab audio
+     and local WebM recording in the privacy disclosure. Verify the
+     responses against the exact package being submitted.
    - Privacy policy: https://github.com/0xPyAI/klippo/blob/master/PRIVACY.md
 4. Choose the visibility (public, or unlisted for people with the link) and
    submit for review.
@@ -84,7 +85,10 @@ Long description:
 > them with several connections, resumes them after a break and sorts them
 > into folders. The Klippo button lists the videos and streams on a page
 > (MP4, WebM, HLS and DASH) with quality and size when available. You can
-> record supported live HLS broadcasts. Klippo skips DRM-protected streams.
+> record supported live HLS and DASH broadcasts with a compatible desktop
+> build. For permitted content, choose a browser tab, preview it and start
+> a local WebM recording with optional tab audio. Klippo skips DRM-protected
+> streams.
 >
 > The extension needs the Klippo program: https://github.com/0xPyAI/klippo
 > Klippo can inspect playlists and check a video link you select on its
@@ -95,11 +99,11 @@ Long description:
 
 | Permission | Justification |
 |---|---|
-| `downloads` | Sees the downloads that the browser starts, gives them to Klippo, and removes the browser's copy when Klippo takes the file. |
+| `downloads` | Tracks browser transfers, saves user-selected WebM recordings and hands eligible finished files to the desktop app. |
 | `nativeMessaging` | Talks to the Klippo program on the same computer: the purpose of the extension. |
 | `cookies` | Gives Klippo the cookies of the download's site, so that files behind a sign-in download as in the browser. |
 | `contextMenus` | Adds "Download with Klippo" items to the page's context menu. |
 | `storage` | Keeps the extension's settings and the list of videos found in each tab. |
 | `webRequest` | Reads the responses of pages to find video and audio streams and file downloads to offer in Klippo. |
 | `proxy` | Reads the browser's proxy setting, so that Klippo downloads through the same proxy. |
-| Host permission `<all_urls>` and the content scripts | Show the video button on embedded players, match observed media requests, reuse playlist details from eligible page responses, and check video links you select from page metadata. |
+| Host permission `<all_urls>` and the content scripts | Show the video button on embedded players, match observed media requests, identify media headers, reuse player configuration and playlist details from eligible page responses, and check video links you select from page or iframe metadata. |

@@ -40,10 +40,13 @@ async function popup({ url, incognito = false, site, visible = false, items = []
   const el = (id) => doc.getElementById(id);
   el("stream").content = { firstElementChild: { cloneNode: element } };
   let listener;
+  const opened = [];
   const browser = {
-    tabs: { query: async () => [{ id: 42, url, incognito }] },
+    tabs: { query: async () => [{ id: 42, url, incognito }],
+      create: async options => opened.push(options), update: async (id, options) => opened.push({ id, ...options }) },
     storage: { local: { get: async () => ({ showMedia: visible }), set: save } },
     runtime: {
+      getURL: file => "chrome-extension://klippo/" + file,
       onMessage: { addListener: (handler) => { listener = handler; } },
       async sendMessage(msg) {
         if (msg.type === "get-media") return { items, site };
@@ -56,7 +59,7 @@ async function popup({ url, incognito = false, site, visible = false, items = []
   };
   const window = { close() { this.closed = true; } };
   await vm.runInNewContext(script, { document: doc, window, browser, URL });
-  return { el, window, update: (items, tabId = 42) => listener({ type: "klippo-popup-media", tabId, items }) };
+  return { el, window, opened, update: (items, tabId = 42) => listener({ type: "klippo-popup-media", tabId, items }) };
 }
 
 test("Flaticon explains browser capture without exposing a private icon link", async () => {
@@ -274,4 +277,22 @@ test("a missed metadata check can be retried and a real stream replaces its hint
   update([{ ...movie, url: sound.url, masterUrl: movie.url }]);
   assert.equal(el("list").children.length, 1);
   assert.equal(el("list").children[0].querySelector("strong").textContent, movie.text);
+});
+
+test("recording opens a visible local page without the source URL or reuses the recorder tab", async () => {
+  const url = "chrome-extension://klippo/recorder.html";
+  const ui = await popup({ url: "https://example.org/watch?secret=private" });
+  assert.deepEqual(ui.opened, []);
+  await ui.el("record").click();
+  assert.deepEqual(ui.opened.map(x => ({ ...x })), [{ url }]);
+  assert.equal(ui.window.closed, true);
+  const existing = await popup({ url });
+  await existing.el("record").click();
+  assert.deepEqual(existing.opened, [{ id: 42, active: true }]);
+  const protectedTab = await popup({ items: [{ ...movie, disabled: true, encrypted: true }] });
+  assert.equal(protectedTab.el("record").disabled, true);
+  await protectedTab.el("record").click();
+  assert.deepEqual(protectedTab.opened, []);
+  protectedTab.update([]);
+  assert.equal(protectedTab.el("record").disabled, false);
 });

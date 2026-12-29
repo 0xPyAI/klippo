@@ -142,6 +142,20 @@ function pageVideoHints() {
     remaining -= text.length;
     try { visit(JSON.parse(text)); } catch {}
   }
+  // Pull a bounded list of video addresses from the page world. A forged
+  // response is still just a suggestion and cannot start a network request.
+  if (hints.size < 8 && typeof CustomEvent === "function") {
+    function receive(e) {
+      if (e.target !== window || typeof e.detail !== "string" || e.detail.length > 150000) return;
+      try {
+        const list = JSON.parse(e.detail);
+        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime);
+      } catch {}
+    }
+    window.addEventListener("klippo-config-list", receive, true);
+    try { window.dispatchEvent(new CustomEvent("klippo-read-config")); }
+    finally { window.removeEventListener("klippo-config-list", receive, true); }
+  }
   return [...hints.values()];
 }
 
@@ -149,6 +163,19 @@ function pageVideoHints() {
 // own resource history or let the worker require its matching frame record.
 function listenForPlaylists(resources, submit) {
   let start = 0, count = 0;
+  window.addEventListener("klippo-video-signature", event => {
+    if (event.target !== window || typeof event.detail !== "string" || event.detail.length > 18000) return;
+    if (Date.now() - start > 5000) { start = Date.now(); count = 0; }
+    if (++count > 32) return;
+    try {
+      const { url, request, mime } = JSON.parse(event.detail);
+      if (typeof url !== "string" || url !== playerAddress(url) || typeof request !== "string" ||
+          request !== playerAddress(request) || !["video/mp4", "video/webm"].includes(mime)) return;
+      const entry = resources.latest(request);
+      if (entry && (entry.responseStatus >= 300 || notMedia(mediaMime(entry.contentType)))) return;
+      submit({ type: "video-signature", url, mime });
+    } catch {}
+  }, true);
   window.addEventListener("klippo-playlist-response", event => {
     if (event.target !== window || typeof event.detail !== "string" || event.detail.length > 1024 * 1024) return;
     if (Date.now() - start > 5000) { start = Date.now(); count = 0; }
@@ -165,4 +192,100 @@ function listenForPlaylists(resources, submit) {
     const observed = !!entry && ["xmlhttprequest", "fetch"].includes(entry.initiatorType);
     submit({ type: "player-playlist", url, request, text: data.text, observed });
   }, true);
+}
+
+// The page may identify a player but cannot supply a new downloadable URL.
+// The caller only considers links already matched to this frame by Klippo.
+function playerOwner(video) {
+  let owner;
+  if (typeof CustomEvent !== "function" || !video.dispatchEvent) return;
+  function receive(e) {
+    if (e.target !== video || typeof e.detail !== "string" || e.detail.length > 10000) return;
+    try {
+      const info = JSON.parse(e.detail);
+      const url = typeof info.url === "string" && playerAddress(info.url);
+      owner = { key: url ? mediaKey(url) : "", blob: info.kind === "blob", stream: info.kind === "stream" };
+    } catch {}
+  }
+  video.addEventListener("klippo-player-owner", receive, true);
+  try { video.dispatchEvent(new CustomEvent("klippo-identify-player", { bubbles: true, composed: true })); }
+  finally { video.removeEventListener("klippo-player-owner", receive, true); }
+  return owner;
+}
+
+// Use range reads against the current document's Blob registry only. A
+// MediaSource URL, revoked Blob or local camera cannot supply a complete file.
+async function localVideo(url) {
+  const info = globalThis.KlippoMediaHead;
+  if (!info || !url.startsWith("blob:") || !/^https?:$/.test(location.protocol) ||
+      url.length > 8192 || new URL(url).origin !== location.origin) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  let size, mime;
+  async function range(start) {
+    const response = await fetch(url, { headers: { Range: "bytes=" + start + "-" + (start + info.HEAD_BYTES - 1) },
+      signal: controller.signal, redirect: "error", credentials: "omit" });
+    const header = response.headers.get("content-range");
+    const match = /^bytes (\d+)-\d+\/(\d+)$/i.exec(header || "");
+    if (response.status === 206 && match && +match[1] === start) size = +match[2];
+    else if (response.status === 200 && !start) size = Number(response.headers.get("content-length"));
+    else return;
+    if (!Number.isSafeInteger(size) || size <= 0 || start >= size || !response.body) return;
+    const reader = response.body.getReader();
+    const b = new Uint8Array(Math.min(size - start, info.HEAD_BYTES));
+    let pos = 0;
+    try {
+      while (pos < b.length) {
+        const part = await reader.read();
+        if (part.done) break;
+        const length = Math.min(part.value.length, b.length - pos);
+        b.set(part.value.subarray(0, length), pos);
+        pos += length;
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+    return b.subarray(0, pos);
+  }
+  try {
+    const head = await range(0);
+    if (!head || head.length < 12) return;
+    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) mime = "webm";
+    else if (String.fromCharCode(...head.subarray(4, 8)) === "ftyp") mime = "mp4";
+    else return;
+    const details = await info.mediaHeadDetails(head, range, size, true);
+    if (!details?.hasVideo || details.encrypted || details.segment) return;
+    return { local: true, url, key: url, type: mime, size, kind: "file",
+      text: "Save local " + mime.toUpperCase() + " · " + (size / 1048576).toFixed(2) + " MB" };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+// Resolve a unique group using video duration. Resolution is only a
+// tiebreaker, since a player can switch quality while the menu is open.
+function matchingRenditions(video, entries) {
+  const group = item => item.masterUrl || item.url;
+  const groups = new Map();
+  for (const item of entries) {
+    if (item.audioOnly || item.disabled) continue;
+    const id = group(item);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(item);
+  }
+  for (const [key, values] of groups) {
+    const known = values.filter(item => item.duration > 0);
+    if (!known.length) return []; // A competing player may have an unknown length.
+    if (!known.some(item => Math.abs(video.duration - item.duration) <= 1)) groups.delete(key);
+  }
+  if (groups.size > 1 && video.videoHeight && video.videoWidth) {
+    const height = Math.min(video.videoHeight, video.videoWidth);
+    for (const [key, values] of groups) {
+      if (values.every(item => item.height && item.height !== height)) groups.delete(key);
+    }
+  }
+  if (groups.size !== 1) return [];
+  const id = groups.keys().next().value;
+  return entries.filter(item => group(item) === id);
 }

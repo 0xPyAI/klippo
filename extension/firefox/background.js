@@ -12,7 +12,8 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122901;
+const EXTENSION_BUILD = 2026122902;
+const DASH_CAPTURE_BUILD = 2026122902;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -628,9 +629,16 @@ async function inspectPlaylist(tabId, key, original) {
     if (playlistSignature(text) !== "hls") return;
     delete master.unverified;
   }
-  const lines = text.split(/\r?\n/).map((l) => l.trim());
+  let lines = text.split(/\r?\n/).map((l) => l.trim());
 
   if (lines.some((l) => l.startsWith("#EXT-X-STREAM-INF:"))) {
+    try {
+      lines = hlsVariants(lines, base);
+    } catch {
+      master.unsupported = "This playlist has an unresolved address. Refresh the player and try again.";
+      changed(tabId);
+      return;
+    }
     const protectedMaster = lines.some(l => l.startsWith("#EXT-X-SESSION-KEY:") &&
       (!["NONE", "AES-128"].includes(attr(l.slice(19), "METHOD")) || !["", "identity"].includes(attr(l.slice(19), "KEYFORMAT"))));
     // Separate audio playlists (Klippo joins them to the video).
@@ -882,33 +890,33 @@ async function inspectManifest(tabId, key, original) {
   if (!source?.current() || !/<(\w+:)?MPD[\s>]/.test(source.text)) return;
   const { entry: manifest, text, current } = source;
   const mpd = /<(?:\w+:)?MPD\b([^>]*)>/.exec(text);
-  const period = /<(?:\w+:)?Period\b([^>]*)>/.exec(text);
-  const duration = isoSeconds(xmlAttr(mpd?.[1], "mediaPresentationDuration") || xmlAttr(period?.[1], "duration"));
+  const periods = dashPeriods(text, mpd?.[1]);
+  const live = xmlAttr(mpd?.[1], "type").toLowerCase() === "dynamic";
+  const duration = live ? 0 : isoSeconds(xmlAttr(mpd?.[1], "mediaPresentationDuration")) ||
+    (periods.every(p => p.seconds > 0) ? periods.reduce((sum, p) => sum + p.seconds, 0) : 0);
   const drm = /<(\w+:)?ContentProtection[\s>/]/.test(text);
-  if (!drm && xmlAttr(mpd?.[1], "type").toLowerCase() === "dynamic") {
-    manifest.unsupported = "Live DASH cannot be recorded. Choose an available live HLS stream.";
+  if (!drm && (live || periods.length > 1)) {
+    await loadConfig(false);
+    if (!current()) return;
+    manifest.live = live;
+    manifest.duration = duration;
+    manifest.requiresDash = true;
+    if (hostConfig.build < DASH_CAPTURE_BUILD) {
+      manifest.unsupported = live ? "Live DASH needs an updated Klippo desktop app." :
+        "Update Klippo on this PC to save every section of this video.";
+    } else if (live && (periods.length !== 1 || !/<(?:\w+:)?(?:SegmentTemplate|SegmentList)\b/.test(text))) {
+      manifest.unsupported = "Live DASH needs one continuous period with a segment list or template.";
+    }
+    if (manifest.unsupported) {
+      changed(tabId);
+      return;
+    }
+  }
+  const reps = periods.length ? commonDashTracks(periods) : [];
+  if (!drm && (!periods.length || periods.length > 1 && !reps.some(r => r.height || r.mime.startsWith("video/")))) {
+    manifest.unsupported = "No compatible tracks span all DASH periods.";
     changed(tabId);
     return;
-  }
-  const reps = [];
-  for (const set of text.matchAll(/<(?:\w+:)?AdaptationSet\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?AdaptationSet>/g)) {
-    const setAttrs = set[1];
-    const setMime = xmlAttr(setAttrs, "mimeType");
-    const contentType = xmlAttr(setAttrs, "contentType");
-    const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(set[2]);
-    for (const rep of set[2].matchAll(/<(?:\w+:)?Representation\b([^>]*)>/g)) {
-      const a = rep[1];
-      const get = (k) => xmlAttr(a, k) || xmlAttr(setAttrs, k);
-      reps.push({
-        mime: xmlAttr(a, "mimeType") || setMime || (contentType ? `${contentType}/mp4` : ""),
-        width: Number(get("width")) || 0,
-        height: Number(get("height")) || 0,
-        bandwidth: Number(get("bandwidth")) || 0,
-        codecs: get("codecs"),
-        lang: get("lang"),
-        role: xmlAttr(role?.[1], "value").toLowerCase(),
-      });
-    }
   }
   if (drm) {
     manifest.encrypted = true;
@@ -952,6 +960,7 @@ async function inspectManifest(tabId, key, original) {
         videoBandwidth: v.bandwidth,
         bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
         duration: duration || null,
+        live, requiresDash: !!manifest.requiresDash,
         withAudio: !!audio,
         encrypted: drm,
         parent: key,
@@ -1074,20 +1083,18 @@ function detailsOf(url, incognito) {
   return fileDetails.get(id);
 }
 
-// An early click can arrive before a short video/mp4 has been identified
-// as an audio track. Reuse the queued inspections for this Reel only.
-const instagramProbes = new WeakMap();
+// Hold a split-file selection until we know whether candidate tracks belong
+// together. Never let a later or larger audio file win by size alone.
+const trackProbes = new WeakMap();
 
 function learnDetails(tabId, item) {
   const job = { tabId, key: item.key };
-  if (item.instagram) {
-    instagramProbes.set(item, new Promise(resolve => {
-      job.done = () => {
-        instagramProbes.delete(item);
-        resolve();
-      };
-    }));
-  }
+  trackProbes.set(item, new Promise(resolve => {
+    job.done = () => {
+      trackProbes.delete(item);
+      resolve();
+    };
+  }));
   detailsQueue.push(job);
   pumpDetails();
 }
@@ -1194,30 +1201,57 @@ function sameReel(a, b) {
   return !!((a.igAsset && b.igAsset) || (a.igVideo && b.igVideo));
 }
 
-/** Instagram folders are shared by unrelated Reels. Other split files use the same folder. */
+function sameTrackFolder(a, b) {
+  if (a.frames?.length && b.frames?.length && !a.frames.some(id => b.frames.includes(id))) return false;
+  const folder = u => withoutQuery(u).slice(0, withoutQuery(u).lastIndexOf("/") + 1);
+  return !a.instagram && !b.instagram && folder(a.url) === folder(b.url);
+}
+
+function trackStem(url) {
+  // Keep asset numbers and IDs. Strip only conventional rendition suffixes.
+  return fileName(url).toLowerCase().replace(/\.[a-z0-9]{1,5}$/, "")
+    .replace(/(?:^|[-_.])(?:video|audio|dash|aac|opus|avc|h264|\d{2,4}[pk])(?=[-_.]|$)/g, "")
+    .replace(/[-_.]+$/, "");
+}
+
 function pairedAudio(tabId, item) {
   if (item.kind !== "file" || !(item.mime || "").startsWith("video/") || isAudioFile(item)) return null;
-  if (item.hasAudio === true) return null; // the file has its own sound
+  if (item.hasAudio === true) return null;
   if (item.instagram && item.hasAudio !== false && !item.igDash) return null;
-  const folder = (u) => withoutQuery(u).replace(/[^/]*$/, "");
-  const dir = folder(item.url);
-  const audios = (media.get(tabId) || []).filter(m => {
-    if (m.hidden || m.encrypted || m.hasAudio === false || !isAudioFile(m)) return false;
-    if (!item.instagram && !m.instagram) return folder(m.url) === dir;
-    if (!sameReel(item, m)) return false;
-    // MP4 track padding can differ slightly. Duration alone never establishes a match.
-    return !item.duration || !m.duration || Math.abs(item.duration - m.duration) <= 1;
+  const all = media.get(tabId) || [];
+  const compatible = m => !m.hidden && !m.encrypted && m.kind === "file" &&
+    (!item.duration || !m.duration || Math.abs(item.duration - m.duration) <= 1);
+  const audios = all.filter(m => {
+    if (!compatible(m) || m.hasAudio === false || !isAudioFile(m)) return false;
+    if (item.instagram) return sameReel(item, m);
+    if (!sameTrackFolder(item, m)) return false;
+    return /webm/.test(item.mime) === /webm/.test(m.mime || "");
   });
-  return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+  if (item.instagram) return audios.sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+  if (!audios.length || item.hasAudio !== false) return null;
+  const stem = trackStem(item.url);
+  const named = stem && audios.filter(m => trackStem(m.url) === stem);
+  if (named?.length) return named.length === 1 ? named[0] : null;
+  if (audios.length !== 1) return null;
+  const audioStem = trackStem(audios[0].url);
+  // Matching lengths alone do not override two different asset names.
+  // Generic labels such as track.m4a are common on single-video CDNs.
+  if (stem && audioStem && !/^(?:track|sound|main|default|original|stereo)$/.test(audioStem)) return null;
+  // A generic track in a folder shared by several videos is ambiguous.
+  const other = all.some(m => m !== item && compatible(m) && sameTrackFolder(m, item) &&
+    !isAudioFile(m) && m.hasAudio !== true && (!stem || trackStem(m.url) !== stem));
+  return other ? null : audios[0];
 }
 
 function instagramVideoOnly(item, audioUrl) {
   return item.instagram && !isAudioFile(item) && !audioUrl && !item.hasAudio && (item.hasAudio === false || item.igDash);
 }
 
-async function instagramReady(tabId, item) {
-  const pending = (media.get(tabId) || []).filter(m => m === item || sameReel(m, item))
-    .map(m => instagramProbes.get(m)).filter(Boolean);
+async function tracksReady(tabId, item) {
+  const candidates = (media.get(tabId) || []).filter(m =>
+    m.kind === "file" && (m === item || sameReel(m, item) || sameTrackFolder(m, item)));
+  if (!item.instagram && candidates.length < 2) return true;
+  const pending = candidates.map(m => trackProbes.get(m)).filter(Boolean);
   if (!pending.length) return true;
   let timer;
   try {
@@ -1276,7 +1310,7 @@ function describe(item, tabId) {
   const requestUrl = parent?.requestUrl || item.requestUrl;
   const parents = parent?.frames;
   const frames = parents && item.frames ? [...new Set([...parents, ...item.frames])] : parents || item.frames;
-  if (item.live) parts.push(item.encrypted ? "LIVE" : "LIVE · Record");
+  if (item.live) parts.push(item.encrypted || item.unsupported ? "LIVE" : "LIVE · Record");
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
@@ -1296,9 +1330,13 @@ function describe(item, tabId) {
     ...(requestUrl && { requestUrl }),
     ...(frames && { frames }),
     text: parts.join(" · "),
+    ...(item.duration && { duration: item.duration }),
+    ...(item.quality && { height: parseInt(item.quality, 10) || 0 }),
+    ...(isAudioFile(item) || item.audioOnly ? { audioOnly: true } : {}),
     type: panelType(item),
     size: bytes,
     disabled: !!item.encrypted || !!item.unsupported,
+    ...(item.encrypted && { encrypted: true }),
     ...(item.unsupported && { unsupported: true }),
     ...(videoOnly && { videoOnly: true }),
     note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" :
@@ -1552,6 +1590,7 @@ api.webRequest.onHeadersReceived.addListener(
       }
     }
     const item = classify(details);
+    if (!item) noteBinaryResponse(details);
     if (item) {
       awaitPlayerPlaylist(details, item);
       addMedia(details.tabId, item);
@@ -1790,7 +1829,7 @@ function youtubeItems(tabId) {
       text: ["Video", "MP4", "DRM-protected"].join(" · "),
       type: "mp4",
       size: null,
-      disabled: true,
+      disabled: true, encrypted: true,
       note: "DRM-protected video, Klippo cannot download it",
     }];
   }
@@ -2030,17 +2069,24 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
   // klippo:youtube-end
   await restored;
   const item = (media.get(tabId) || []).find((m) => m.key === key);
-  if (!item || item.unverified) return { ok: false, error: "This video is no longer in the list. Play it again." };
+  if (!item || item.unverified || item.hidden) return { ok: false, error: "This video is no longer in the list. Play it again." };
   let tab = null;
   try {
     tab = await api.tabs.get(tabId);
   } catch (e) {}
-  if (item.instagram) {
-    if (!(await instagramReady(tabId, item))) return { ok: false, error: "Still checking Instagram audio. Try again in a moment." };
-    if (!media.get(tabId)?.includes(item) || item.hidden) return { ok: false, error: "This Reel is no longer in the list. Play it again." };
+  if (item.kind === "dash" && !item.parent && (runningReads.has(item) || pendingPlaylists.get(tabId)?.has(key))) {
+    return { ok: false, error: "Still checking the DASH stream. Choose a quality in a moment." };
+  }
+  if (item.kind === "file" && item.hasAudio !== true && !isAudioFile(item)) {
+    if (!(await tracksReady(tabId, item))) return { ok: false, error: "Still checking the audio. Try again in a moment." };
+    if (!media.get(tabId)?.includes(item) || item.hidden) return { ok: false, error: "This video is no longer in the list. Play it again." };
   }
   if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
   if (item.unsupported) return { ok: false, error: item.unsupported };
+  if (item.requiresDash) {
+    await loadConfig(false);
+    if (hostConfig.build < DASH_CAPTURE_BUILD) return { ok: false, error: "Update Klippo to save this DASH stream." };
+  }
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
   // A stream shown with sound may have lost its companion since the last repaint.
@@ -2059,6 +2105,9 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     }
     if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
     if (item.unsupported) return { ok: false, error: item.unsupported };
+    if (item.kind === "file" && audioUrl !== mediaSize(item, tabId).audioUrl) {
+      return { ok: false, error: "The audio tracks changed. Choose the video again." };
+    }
     resp = await sendToHost({
       action: "download",
       force: true,
@@ -2073,7 +2122,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
         title: tab?.title || filename,
         poster: /^https?:/i.test(poster || "") ? poster : "",
         height: parseInt(item.quality || item.qualityHint || "", 10) || 0,
-        live: item.kind === "hls" && !!item.live,
+        live: (item.kind === "hls" || item.kind === "dash") && !!item.live,
         duration: item.live ? 0 : Math.max(0, Math.round(item.duration || 0)),
         estimate: bytes,
         audio_only: !!item.audioOnly || isAudioFile(item),
@@ -2132,10 +2181,15 @@ async function handleMessage(msg, sender) {
         return { ok: false, error: "Klippo is not reachable" };
       }
     }
+    case "frame-video-hints":
+      collectFrameHints(msg, sender);
+      return { ok: true };
     case "page-suggestions":
       return { items: sender.tab ? [] : await pageSuggestions(tabId) };
     case "check-page-video":
       return checkPageVideo(msg, sender);
+    case "video-signature":
+      return acceptVideoSignature(msg, sender);
     case "player-playlist":
       return playerPlaylist(msg, sender);
     case "element-media":

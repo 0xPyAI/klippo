@@ -68,6 +68,9 @@
   .hint { margin-top: 12px; font-size: 12px; border-radius: 9px; padding: 10px 12px; }
   #update { color: var(--blue); background: var(--tint); }
   #activity { margin-top: 12px; }
+  #record { width: 100%; margin-top: 12px; min-height: 38px; gap: 7px; background: var(--tint); color: var(--blue); }
+  #record:hover { box-shadow: inset 0 0 0 1px currentColor; }
+  #record:disabled { color: var(--muted); background: var(--surface); }
   #presets { margin-top: 12px; }
   #presetName { font-weight: 400; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .choices { border-top: 1px solid var(--line); padding: 12px; display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
@@ -147,6 +150,10 @@
     <ul id="recover" aria-label="Recovery options"></ul>
     <ul id="recent" aria-label="Recent capture decisions"></ul>
   </details>
+  <button type="button" id="record" disabled>
+    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/></svg>
+    <span id="recordLabel">Record a tab</span>
+  </button>
   <section id="media" aria-labelledby="mediaHead" hidden>
     <h2 id="mediaHead">Media on this page <span id="count" aria-live="polite">0</span></h2>
     <ul id="list" class="card" hidden></ul>

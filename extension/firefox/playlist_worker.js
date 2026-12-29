@@ -5,6 +5,7 @@ const originalReads = new WeakSet();
 const runningReads = new WeakMap();
 
 function forgetPlaylists(tabId) {
+  binaryResponses.delete(tabId);
   const waiting = pendingPlaylists.get(tabId);
   if (waiting) for (const record of waiting.values()) clearTimeout(record.timer);
   pendingPlaylists.delete(tabId);
@@ -81,11 +82,25 @@ async function playerPlaylist(msg, sender) {
   if (entry && (entry.kind !== kind || entry.encrypted || entry.unsupported)) return { ok: false };
   const request = msg.observed && typeof msg.request === "string" && msg.request.length <= 8192 && playerAddress(msg.request);
   if (request && request !== url && !record) return { ok: false };
-  // A live URL can acquire an end tag or a key system during playback.
-  // Ignore routine refreshes so segment tracking remains bounded.
+  // A live URL can finish or start signalling protection. Invalidate
+  // earlier choices before any async work so stale rows cannot be sent.
   if (originalReads.has(entry)) {
-    if (kind !== "hls" || !entry.live ||
-        !(msg.text.includes("#EXT-X-ENDLIST") || msg.text.includes("METHOD=SAMPLE-AES"))) return { ok: true };
+    const protection = kind === "hls" ? msg.text.includes("METHOD=SAMPLE-AES") : /<(?:\w+:)?ContentProtection[\s>/]/.test(msg.text);
+    const mpd = kind === "dash" && /<(?:\w+:)?MPD\b([^>]*)>/.exec(msg.text);
+    const finished = entry.live && (kind === "hls" ? msg.text.includes("#EXT-X-ENDLIST") :
+      mpd && xmlAttr(mpd[1], "type").toLowerCase() !== "dynamic");
+    const split = kind === "dash" && entry.live && /<(?:\w+:)?Period\b[\s\S]*<(?:\w+:)?Period\b/.test(msg.text);
+    if (!protection && !finished && !split) return { ok: true };
+    if (kind === "dash") {
+      const list = media.get(tabId) || [];
+      media.set(tabId, list.filter(item => item.parent !== key));
+      entry.hidden = false;
+      entry.encrypted = protection;
+      entry.live = false;
+      delete entry.requiresDash;
+      delete entry.dashAudio;
+      delete entry.duration;
+    }
     originalReads.delete(entry);
   }
   finishWaiting(tabId, key);
@@ -110,29 +125,76 @@ async function usePlaylist(tabId, item, text, base) {
   if (entry.kind === "dash") await inspectManifest(tabId, key, source);
 }
 
-// The toolbar can ask the current top frame for suggestions. A page cannot
-// initiate this action or provide arbitrary request headers to the worker.
+// A short request from the popup discovers embedded pages even after an
+// MV3 worker restart. Use the browser's sender frame ID, never a page ID.
+// No frame URLs or suggestion lists are persisted.
+const hintRequests = new Map();
+let hintSequence = 0;
+
+function collectFrameHints(msg, sender) {
+  const pending = hintRequests.get(msg.id);
+  if (!pending || pending.tabId !== sender.tab?.id || pending.frames.size >= 12 ||
+      !Number.isInteger(sender.frameId) || sender.frameId <= 0 || pending.frames.has(sender.frameId)) return;
+  const page = mediaAddress(sender.url);
+  if (!page || page !== msg.page || flaticonRequest(page) || !Array.isArray(msg.hints) || !msg.hints.length) return;
+  pending.frames.set(sender.frameId, { page, hints: msg.hints.slice(0, 8), id: sender.documentId || "" });
+}
+
+// Page metadata can point anywhere. Only the current origin may name
+// a local destination. A secure page must not direct a check to plain HTTP.
+function safeSuggestion(url, top, frame) {
+  try {
+    const target = new URL(url);
+    const page = new URL(top);
+    const source = new URL(frame);
+    if (target.origin === page.origin && target.origin === source.origin) return true;
+    if (target.protocol !== "https:" && [page, source].some(u => u.protocol === "https:")) return false;
+    const host = target.hostname.toLowerCase().replace(/\.$/, "");
+    if (host.startsWith("[")) return !/^\[(?:0*:|f[cd]|fe[89ab]|ff)/.test(host);
+    return host.includes(".") && !/\.(?:localhost|local|internal|home|lan)$/.test(host) &&
+      !/^(?:(?:0|10|127|22[4-9]|23\d|24\d|25[0-5])\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host);
+  } catch { return false; }
+}
+
 async function pageSuggestions(tabId) {
-  if (!Number.isInteger(tabId) || tabId < 0) return [];
+  if (!Number.isInteger(tabId) || tabId < 0 || hintRequests.size >= 8) return [];
+  const id = ++hintSequence;
+  const frames = new Map();
   try {
     const tab = await api.tabs.get(tabId);
     const page = mediaAddress(tab?.url);
     if (!page || flaticonRequest(page)) return [];
-    const data = await api.tabs.sendMessage(tabId, { type: "klippo-page-videos" }, { frameId: 0 });
-    if (!data || data.page !== page || !Array.isArray(data.hints)) return [];
+    hintRequests.set(id, { tabId, frames });
+    // tabs.sendMessage resolves with only one response. Children return
+    // their own messages during the same bounded scan.
+    const top = api.tabs.sendMessage(tabId, { type: "klippo-page-videos" }, { frameId: 0 }).catch(() => null);
+    Promise.resolve(api.tabs.sendMessage(tabId, { type: "klippo-frame-scan", id })).catch(() => {});
+    const wait = new Promise(resolve => setTimeout(resolve, 100));
+    const primary = await Promise.race([top, wait]);
+    await wait;
+    if (mediaAddress((await api.tabs.get(tabId))?.url) !== page) return [];
+    if (primary?.page === page && Array.isArray(primary.hints)) frames.set(0, primary);
     const found = [];
-    for (const hint of data.hints.slice(0, 8)) {
-      if (typeof hint?.url !== "string" || hint.url.length > 8192 || typeof hint.mime !== "string") continue;
-      const url = playerAddress(hint.url);
-      const kind = url && pageVideoKind(url, hint.mime);
-      if (!kind || kind !== hint.kind || url === page || flaticonRequest(url) || found.some(i => i.url === url)) continue;
-      const label = kind === "hls" ? "HLS" : kind === "dash" ? "DASH" : extOf(url).toUpperCase() || "Video";
-      found.push({ key: "page:" + url, url, kind, page, hint: true, text: label + " · From page",
-        note: "Listed by this page. Check it before downloading." });
+    for (const [frameId, data] of [...frames].sort(([a], [b]) => a - b)) {
+      for (const hint of data.hints.slice(0, 8)) {
+        if (typeof hint?.url !== "string" || hint.url.length > 8192 || typeof hint.mime !== "string") continue;
+        const url = playerAddress(hint.url);
+        const kind = url && pageVideoKind(url, hint.mime);
+        if (!kind || kind !== hint.kind || url === page || url === data.page || flaticonRequest(url) || found.some(i => i.url === url)) continue;
+        if (!safeSuggestion(url, page, data.page)) continue;
+        const label = kind === "hls" ? "HLS" : kind === "dash" ? "DASH" : extOf(url).toUpperCase() || "Video";
+        const key = frameId ? "frame:" + frameId + ":" + data.id + ":" + url : "page:" + url;
+        found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true,
+          text: label + (frameId ? " · Embedded player" : " · From page"),
+          note: "Listed by this page. Check it before downloading." });
+        if (found.length === 8) return found;
+      }
     }
     return found;
   } catch {
-    return []; // Restricted page or the extension was just reloaded.
+    return [];
+  } finally {
+    hintRequests.delete(id);
   }
 }
 
@@ -165,7 +227,7 @@ async function checkPageVideo(msg, sender) {
   if (sender.tab || typeof key !== "string") return expired;
   const hint = (await pageSuggestions(tabId)).find(i => i.key === key && i.page === msg.page);
   if (!hint) return expired;
-  const current = async () => (await pageSuggestions(tabId)).some(i => i.key === key && i.page === msg.page);
+  const current = async () => (await pageSuggestions(tabId)).some(i => i.key === key && i.page === msg.page && i.framePage === hint.framePage);
   const existing = () => visibleItems(tabId).some(i => [i.url, i.masterUrl, i.requestUrl].includes(hint.url));
   const result = () => ({ ok: true, items: visibleItems(tabId) });
   if (existing()) return result();
@@ -176,7 +238,7 @@ async function checkPageVideo(msg, sender) {
     const mime = mediaMime(response.headers.get("content-type"));
     if (response.status !== 200 || notMedia(mime) || mediaPart(hint.url, mime)) return unavailable;
     const url = mediaKey(hint.url);
-    const entry = { key: url, url, frames: [0], time: Date.now(), referer: hint.page, name: "" };
+    const entry = { key: url, url, frames: [hint.frameId], time: Date.now(), referer: hint.framePage, name: "" };
     const stream = manifestKind(hint.url, mime);
     if (stream || hint.kind !== "file") {
       const text = await manifestText(response, () => !controller.signal.aborted);
@@ -209,4 +271,162 @@ async function checkPageVideo(msg, sender) {
     clearTimeout(timer);
     controller.abort();
   }
+}
+
+// Expand a multivariant HLS playlist in declaration order. Decode percent
+// escapes once, preserving literal '+' in query values and signed paths.
+function hlsVariants(lines, base) {
+  if (!lines.some(l => l.includes("{$") || l.startsWith("#EXT-X-DEFINE:"))) return lines;
+  const definitions = new Map();
+  const raw = new URL(base).search.slice(1).split("&");
+  let remaining = 8 * 1024 * 1024;
+  function expand(line) {
+    let length = line.length;
+    const result = line.replace(/\{\$([A-Za-z0-9_-]+)\}/g, (ref, name) => {
+      const value = definitions.get(name);
+      if (value == null || (length += value.length - ref.length) > 16384) throw Error();
+      return value;
+    });
+    if (result.includes("{$") || (remaining -= result.length) < 0) throw Error();
+    return result;
+  }
+  return lines.map(line => {
+    if (line.startsWith("#EXT-X-DEFINE:")) {
+      const attrs = line.slice(14);
+      const name = attr(attrs, "NAME");
+      const query = attr(attrs, "QUERYPARAM");
+      const key = name || query;
+      if (!/^[A-Za-z0-9_-]{1,256}$/.test(key) || name && query || attr(attrs, "IMPORT") ||
+          definitions.has(key) || definitions.size >= 128) throw Error();
+      let value;
+      if (query) {
+        const pair = raw.find(p => p.includes("=") && decodeURIComponent(p.slice(0, p.indexOf("="))) === query);
+        if (!pair) throw Error();
+        value = decodeURIComponent(pair.slice(pair.indexOf("=") + 1));
+      } else {
+        if (!/(?:^|,)\s*VALUE=/.test(attrs)) throw Error();
+        value = expand(attr(attrs, "VALUE"));
+      }
+      if (value.length > 8192 || /["\x00-\x1f]/.test(value)) throw Error();
+      definitions.set(key, value);
+      return "";
+    }
+    return !line.startsWith("#") || /^#EXT-X-(?:MEDIA|STREAM-INF|SESSION-KEY):/.test(line) ? expand(line) : line;
+  });
+}
+
+// Parse each period independently. Its representations are alternatives for
+// that interval only. Reusing the first duration would truncate the estimate.
+function dashPeriods(text, attrs) {
+  const starts = Array.from(text.matchAll(/<(?:\w+:)?Period\b([^>]*)>/g));
+  if (starts.length > 256) return [];
+  const total = isoSeconds(xmlAttr(attrs, "mediaPresentationDuration"));
+  if (!starts.length) return [{ text, seconds: total }];
+  let cursor = 0;
+  return starts.map((m, i) => {
+    const next = starts[i + 1];
+    const at = xmlAttr(m[1], "start");
+    const start = at ? isoSeconds(at) : cursor;
+    const end = next ? isoSeconds(xmlAttr(next[1], "start")) : total;
+    const seconds = isoSeconds(xmlAttr(m[1], "duration")) || Math.max(0, end - start);
+    cursor = start + seconds;
+    return { text: text.slice(m.index, next?.index), seconds };
+  });
+}
+
+// Match the downloader's continuity checks. A quality or language only
+// available for the opening period must not be offered for the whole movie.
+function commonDashTracks(periods) {
+  const signature = r => JSON.stringify([r.mime, r.height, r.width, r.lang, r.role, r.codecs.split(".")[0]]);
+  const tracks = periods.map(p => {
+    const best = new Map();
+    for (const r of dashRepresentations(p.text)) {
+      const key = signature(r);
+      if (!best.has(key) || best.get(key).bandwidth < r.bandwidth) best.set(key, r);
+    }
+    return best;
+  });
+  if (tracks.length === 1) return [...tracks[0].values()];
+  const total = periods.reduce((n, p) => n + p.seconds, 0);
+  const result = [];
+  for (const [key, rep] of tracks[0]) {
+    if (!tracks.every(t => t.has(key))) continue;
+    const known = tracks.every((t, i) => t.get(key).bandwidth && periods[i].seconds);
+    const bits = tracks.reduce((n, t, i) => n + t.get(key).bandwidth * periods[i].seconds, 0);
+    result.push({ ...rep, bandwidth: known ? Math.round(bits / total) : 0 });
+  }
+  if (tracks.some(t => [...t.values()].some(r => r.mime.startsWith("audio/"))) &&
+      !result.some(r => r.mime.startsWith("audio/"))) return [];
+  return result;
+}
+
+function dashRepresentations(text) {
+  const reps = [];
+  for (const set of text.matchAll(/<(?:\w+:)?AdaptationSet\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?AdaptationSet>/g)) {
+    const setAttrs = set[1];
+    const setMime = xmlAttr(setAttrs, "mimeType");
+    const contentType = xmlAttr(setAttrs, "contentType");
+    const role = /<(?:\w+:)?Role\b([^>]*)>/.exec(set[2]);
+    for (const rep of set[2].matchAll(/<(?:\w+:)?Representation\b([^>]*)>/g)) {
+      const a = rep[1];
+      const get = (k) => xmlAttr(a, k) || xmlAttr(setAttrs, k);
+      reps.push({
+        mime: xmlAttr(a, "mimeType") || setMime || (contentType ? `${contentType}/mp4` : ""),
+        width: Number(get("width")) || 0,
+        height: Number(get("height")) || 0,
+        bandwidth: Number(get("bandwidth")) || 0,
+        codecs: get("codecs"),
+        lang: get("lang"),
+        role: xmlAttr(role?.[1], "value").toLowerCase(),
+      });
+    }
+  }
+  return reps;
+}
+
+// A page can invent a DOM event. It cannot invent a media response in
+// webRequest. Keep at most 32 recent candidates per tab, without headers.
+// Observing the signature must never request the file a second time.
+const binaryResponses = new Map();
+function noteBinaryResponse(details) {
+  const { frameId, tabId, documentId, statusCode, method, type } = details;
+  if (tabId < 0 || !(frameId >= 0) || method !== "GET" || type !== "xmlhttprequest" ||
+      ![200, 206].includes(statusCode)) return;
+  const h = headerMap(details.responseHeaders);
+  const address = playerAddress(details.url);
+  if (!address || address.length > 8192 || extOf(address) || flaticonRequest(address) ||
+      !OCTET_MIMES.has(mediaMime(h["content-type"])) || attachmentDisposition(h["content-disposition"]) ||
+      hasRangeParams(address) || statusCode === 206 && !/^bytes 0-/i.test(h["content-range"] || "")) return;
+  const size = responseSize(statusCode, h["content-range"], h["content-length"], h["content-encoding"], false);
+  if (size && size < MIN_FILE_SIZE) return;
+  if (!binaryResponses.has(tabId)) binaryResponses.set(tabId, new Map());
+  const candidates = binaryResponses.get(tabId);
+  const key = frameId + ":" + address;
+  const now = Date.now();
+  for (const [id, entry] of candidates) if (now - entry.time > 30000) candidates.delete(id);
+  candidates.delete(key);
+  candidates.set(key, { size, documentId, time: now });
+  while (candidates.size > 32) candidates.delete(candidates.keys().next().value);
+}
+
+async function acceptVideoSignature(msg, sender) {
+  const tabId = sender.tab?.id, frame = sender.frameId;
+  if (!Number.isInteger(frame) || !["video/mp4", "video/webm"].includes(msg.mime) ||
+      typeof msg.url !== "string" || msg.url.length > 8192) return { ok: false };
+  await restored;
+  const entries = binaryResponses.get(tabId);
+  const key = frame + ":" + msg.url;
+  const match = entries?.get(key);
+  if (!match || Date.now() - match.time > 30000 ||
+      match.documentId && match.documentId !== sender.documentId ||
+      segmentFiles.get(tabId)?.has(withoutQuery(msg.url))) return { ok: false };
+  entries.delete(key);
+  if (entries.size === 0) binaryResponses.delete(tabId);
+  if (media.get(tabId)?.some(i => i.key === msg.url && i.kind !== "file")) return { ok: false };
+  await addMedia(tabId, {
+    key: msg.url, url: msg.url, kind: "file", mime: msg.mime, size: match.size,
+    frames: [frame], referer: mediaAddress(sender.url), time: match.time, hasVideo: true,
+    binary: true,
+  }, true);
+  return { ok: true };
 }

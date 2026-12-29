@@ -208,6 +208,7 @@
   const remembered = new WeakSet();
   const sources = new WeakMap();
   const encrypted = new WeakMap();
+  const localFiles = new WeakMap();
   let frameId = window === window.top ? 0 : null;
 
   // Chromium exposes a special extension method. Firefox exposes a property.
@@ -425,6 +426,15 @@
       if (!source && (owner || tags.length)) source = { key: "" };
       if (!source && refresh) source = soleManifest(video);
     }
+    if (refresh && configReady && current.startsWith("blob:") && !blocked(video) && !siteMatches(panelCfg?.exceptions)) {
+      const identity = playerOwner(video);
+      if (identity?.key && items.some(i => inFrame(i) && matchesPlayer(i, identity.key))) {
+        source = { key: identity.key, observed: true };
+      }
+      if (!identity?.stream && (identity?.blob || !source && !items.some(inFrame))) {
+        probeLocal(video, current);
+      }
+    }
     sources.set(video, { current, object: video.srcObject, source, owner, raw });
     return source;
   }
@@ -487,14 +497,24 @@
   // ---- Options > General > "Customize download panels in browsers" ----
 
   let panelCfg = null;
+  let configReady = false;
 
   function loadPanelConfig() {
     send({ type: "get-panel-config" }).then((resp) => {
+      const first = !configReady;
+      configReady = true;
       magnetCapture = !!(resp && resp.magnet);
       if (resp && resp.panel) {
         panelCfg = resp.panel;
         wrap.classList.toggle("mini", !!panelCfg.mini);
         linksWrap.classList.toggle("mini", !!panelCfg.links_mini);
+      }
+      if (first && !siteMatches(panelCfg?.exceptions)) {
+        for (const video of playerVideos()) {
+          if (video.readyState >= 1 && video.currentSrc?.startsWith("blob:")) playerSource(video, true);
+        }
+      }
+      if (first || resp?.panel) {
         render();
         schedule();
       }
@@ -525,11 +545,46 @@
     return true;
   }
 
+  function probeLocal(video, url) {
+    if (typeof fetch !== "function" || video.readyState < 1 || localFiles.get(video)?.url === url) return;
+    const record = { url };
+    localFiles.set(video, record);
+    localVideo(url).then(file => {
+      if (!file || !alive() || localFiles.get(video) !== record || !video.isConnected ||
+          video.currentSrc !== url || blocked(video) || !allowed(file) || siteMatches(panelCfg?.exceptions)) return;
+      record.file = file;
+      if (!target || target === video) {
+        target = video;
+        shownUntil = Date.now() + SHOW_MS;
+        render();
+        schedule();
+      }
+    }).catch(() => {}); // The browser may have released a MediaSource URL.
+  }
+
+  function saveLocal(video, file) {
+    if (blocked(video) || file.url !== video.currentSrc || !file.url.startsWith("blob:") ||
+        localFiles.get(video)?.file !== file || siteMatches(panelCfg?.exceptions)) return;
+    const link = document.createElement("a");
+    link.href = file.url;
+    const name = (document.title || "Video").replace(/[\x00-\x1f\\/:*?"<>|]/g, "_").trim().slice(0, 120);
+    link.download = (name || "Video") + "." + file.type;
+    link.hidden = true;
+    // Keep the Blob in its owning frame. The browser saves it using its
+    // own download manager and the existing file import flow.
+    root.append(link);
+    try { link.click(); }
+    finally { link.remove(); }
+    showStatus("Saving in browser…", "ok", 2500);
+  }
+
   function choices() {
     if (!target || (target.srcObject && !workerPlayer(target))) return [];
     const local = items.filter(i => inFrame(i) && (!target.srcObject || i.kind === "hls" || i.kind === "dash"));
     const found = local.filter(i => allowed(i) && (!blocked(target) || i.disabled));
     const source = playerSource(target);
+    const file = localFiles.get(target)?.file;
+    if (file && file.url === target.currentSrc && !blocked(target) && allowed(file)) return [file];
     if (source) {
       if (!source.key) return [];
       const matches = i => matchesPlayer(i, source.key);
@@ -543,9 +598,16 @@
     const ids = posterIds(target);
     const mine = ids.length ? found.filter(i => ids.some(id => (i.url || "").includes(id))) : [];
     if (mine.length) return mine;
+    if (found.length > 1 && Number.isFinite(target.duration) && target.duration > 0) {
+      const group = matchingRenditions(target, found);
+      if (group.length) return group;
+    }
     if (found.length === 1 && playerVideos().length > 1 && !found[0].disabled) {
       // A lone stream in a feed can belong to a different video.
       return [{ ...found[0], confirm: true, note: found[0].note || "Several players share this frame. Check this stream before downloading." }];
+    }
+    if (found.length > 1 && playerVideos().length > 1) {
+      return found.map(i => ({ ...i, confirm: true, note: i.note || "Several players share this frame. Check the stream before downloading." }));
     }
     return found;
   }
@@ -701,6 +763,11 @@
       schedule();
       return;
     }
+    if (item.local) {
+      try { saveLocal(target, item); }
+      catch { showStatus("Could not save. Play this video again.", "err", 4000); }
+      return;
+    }
     if (lastSend.key === item.key && Date.now() - lastSend.time < 4000) return;
     lastSend = { key: item.key, time: Date.now() };
     showStatus("Sending to Klippo…", "", 15000);
@@ -801,12 +868,14 @@
       tree && discover(tree).find(m => m.tagName === "VIDEO");
     if (!media) return;
     if (e.type === "encrypted") {
+      localFiles.delete(media);
       encrypted.set(media, media.currentSrc);
       render();
       schedule();
       return;
     }
     if (e.type === "emptied") {
+      localFiles.delete(media);
       sources.delete(media);
       reported.delete(media);
       encrypted.delete(media);
@@ -1020,10 +1089,13 @@
       receivedUpdate = true;
       setItems(msg.items);
     }
-    if (msg?.type === "klippo-page-videos" && window === window.top) {
+    if ((msg?.type === "klippo-page-videos" && window === window.top) ||
+        (msg?.type === "klippo-frame-scan" && window !== window.top)) {
       const skip = !/^https?:/i.test(location.href) || [...playerVideos()].some(blocked) ||
         siteMatches(panelCfg?.exceptions) || /(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname);
-      sendResponse({ page: mediaAddress(location.href), hints: skip ? [] : pageVideoHints() });
+      const response = { page: mediaAddress(location.href), hints: skip ? [] : pageVideoHints() };
+      if (window === window.top) sendResponse(response);
+      else if (response.hints.length) send({ type: "frame-video-hints", id: msg.id, ...response });
     }
     if (msg?.type === "klippo-player-download") {
       downloadClickedVideo();
