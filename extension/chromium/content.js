@@ -403,7 +403,7 @@
   // null means a player without a declared address (use this frame's streams).
   // An unresolved declaration must not inherit an unrelated player’s results.
   function playerSource(video, refresh = false) {
-    if (!video) return null;
+    if (!video || video.tagName === "CANVAS") return null;
     const current = video.srcObject ? "" : video.currentSrc || video.src || "";
     const cached = sources.get(video);
     if (!refresh && cached?.current === current && cached.object === video.srcObject &&
@@ -613,7 +613,7 @@
   }
 
   function choices() {
-    if (!target || (target.srcObject && !workerPlayer(target))) return [];
+    if (!target || target.tagName === "CANVAS" || (target.srcObject && !workerPlayer(target))) return [];
     const local = items.filter(i => inFrame(i) && (!target.srcObject || i.kind === "hls" || i.kind === "dash"));
     const found = local.filter(i => allowed(i) && (!blocked(target) || i.disabled));
     const source = playerSource(target);
@@ -649,9 +649,17 @@
     return found;
   }
 
+  let canvasUntil = 0;
+
+  function canvasAllowed() {
+    return configReady && alive() && allowed({ type: "webm" }) && !siteMatches(panelCfg?.exceptions) &&
+      !items.some(i => i.encrypted && inFrame(i)) && !Array.from(playerVideos()).some(blocked);
+  }
+
   const playerRecorder = createPlayerRecorder({
-    el, style,
+    el, style, workerPlayer,
     permitted(video) {
+      if (video.tagName === "CANVAS") return canvasAllowed();
       if (!configReady || !alive() || blocked(video) || siteMatches(panelCfg?.exceptions)) return false;
       const source = sources.get(video)?.source;
       return !items.some(i => i.encrypted && inFrame(i) && (!source?.key || matchesPlayer(i, source.key)));
@@ -661,7 +669,8 @@
 
   function recordable(list) {
     // Do not unhide a player explicitly filtered by the user's settings.
-    return (list.length || !items.some(inFrame) && allowed({ type: "webm" })) && playerRecorder.available(target);
+    const isolated = target && (target.tagName === "CANVAS" || workerPlayer(target));
+    return (list.length || (isolated || !items.some(inFrame)) && allowed({ type: "webm" })) && playerRecorder.available(target);
   }
 
   function wanted(now) {
@@ -696,7 +705,8 @@
     frame = 0;
     const now = Date.now();
     if (pointer) {
-      const v = videoAt(pointer.x, pointer.y);
+      const canvas = pointer.canvas?.deref();
+      const v = canvas?.isConnected ? canvas : videoAt(pointer.x, pointer.y);
       if (v) {
         if (v !== target && !menuOpen) setTarget(v);
         if (v === target) lastHover = now;
@@ -722,7 +732,10 @@
   function hide() {
     host.style.setProperty("display", "none", "important");
     closeMenu();
-    if (target && !target.isConnected) target = null;
+    if (target && (!target.isConnected || target.tagName === "CANVAS")) {
+      if (pointer?.canvas) pointer = null;
+      target = null;
+    }
   }
 
   function setTarget(video) {
@@ -735,6 +748,8 @@
     const list = choices();
     const hasMenu = list.length > 0 && !singleDownload(list);
     const canRecord = recordable(list);
+    record.title = target?.tagName === "CANVAS" ? "Record this canvas" : "Record this player";
+    record.setAttribute("aria-label", record.title);
     record.hidden = !list.length || !canRecord;
     arrow.style.display = hasMenu ? "" : "none";
     if (hasMenu) {
@@ -852,7 +867,10 @@
     // A new segment can distinguish the player since the bar appeared.
     if (target) playerSource(target, true);
     const list = choices();
-    if (!list.length && recordable(list)) playerRecorder.open(target, e);
+    if (!list.length && recordable(list)) {
+      if (e.isTrusted) canvasUntil = 0;
+      playerRecorder.open(target, e);
+    }
     else if (singleDownload(list)) download(list[0]);
     else if (menuOpen) closeMenu();
     else if (list.length) openMenu();
@@ -865,7 +883,7 @@
   // ---- page events ----
 
   function report(video, refresh = false) {
-    if (blocked(video)) return;
+    if (video.tagName === "CANVAS" || blocked(video)) return;
     const source = playerSource(video, refresh);
     if (!source?.key || reported.get(video) === source.key) return;
     const alreadyListed = items.some(i => inFrame(i) && matchesPlayer(i, source.key));
@@ -916,8 +934,28 @@
   document.addEventListener(
     "pointermove",
     (e) => {
-      if (!videos.length && !shadowVideos.size && !target) return;
-      pointer = { x: e.clientX, y: e.clientY };
+      // Only a user-selected canvas can show the recording bar. Never
+      // scan, inspect pixels or attach capture streams to decorative canvases.
+      let canvas;
+      if (e.isTrusted && !menuOpen && (e.shiftKey || canvasUntil > Date.now() || target?.tagName === "CANVAS")) {
+        const path = e.composedPath();
+        if (path.includes(host)) {
+          pointer = null;
+          return;
+        }
+        const candidate = path.find(el => el.tagName === "CANVAS") ||
+          document.elementsFromPoint?.(e.clientX, e.clientY)?.find(el => el.tagName === "CANVAS");
+        if (candidate && (e.shiftKey || canvasUntil > Date.now() || candidate === target) &&
+            bigEnough(candidate.getBoundingClientRect()) && playerRecorder.available(candidate)) {
+          canvas = new WeakRef(candidate);
+          if (candidate !== target) {
+            dismissed.delete(candidate);
+            shownUntil = Date.now() + SHOW_MS;
+          }
+        }
+      }
+      if (!canvas && !videos.length && !shadowVideos.size && !target) return;
+      pointer = { x: e.clientX, y: e.clientY, canvas };
       schedule();
     },
     { capture: true, passive: true }
@@ -986,6 +1024,10 @@
   document.addEventListener(
     "keydown",
     (e) => {
+      if (e.key === "Escape") {
+        canvasUntil = 0;
+        if (target?.tagName === "CANVAS") hide();
+      }
       if (e.key === "Escape" && menuOpen) {
         closeMenu();
         if (e.composedPath().includes(host)) main.focus({ preventScroll: true });
@@ -1159,6 +1201,11 @@
       const response = { page: mediaAddress(location.href), hints: skip ? [] : pageVideoHints() };
       if (window === window.top) sendResponse(response);
       else if (response.hints.length) send({ type: "frame-video-hints", id: msg.id, ...response });
+    }
+    if (msg?.type === "klippo-select-canvas") {
+      const ok = canvasAllowed();
+      canvasUntil = ok ? Date.now() + 30000 : 0;
+      if (window === window.top) sendResponse({ ok });
     }
     if (msg?.type === "klippo-player-download") {
       downloadClickedVideo();

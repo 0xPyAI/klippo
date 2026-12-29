@@ -13,6 +13,8 @@ const MAX_INFO: usize = 4 * 1024 * 1024;
 pub struct Variant {
     pub url: String,
     pub language: String,
+    /// Display name of a camera in the selected HLS video group.
+    pub angle: String,
     pub ext: String,
     pub height: u32,
     pub bandwidth: u64,
@@ -238,6 +240,7 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
     let text = expanded.as_ref();
     let mut video = Video::for_page(url);
     let mut audio = Vec::new();
+    let mut angles = Vec::new();
     let mut streams = Vec::new();
     let mut pending = None;
     let mut seconds = 0.;
@@ -245,7 +248,19 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
         if let Some(a) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             pending = Some(a);
         } else if let Some(a) = line.strip_prefix("#EXT-X-MEDIA:") {
-            if attr(a, "TYPE").as_deref() == Some("AUDIO") && audio.len() < 80 {
+            let kind = attr(a, "TYPE");
+            if kind.as_deref() == Some("VIDEO") && angles.len() < 80 {
+                let Some(group) = attr(a, "GROUP-ID") else { continue };
+                let target = match attr(a, "URI") {
+                    None => None, // A camera multiplexed in the associated variant.
+                    Some(uri) => {
+                        let Some(link) = related(url, &uri) else { continue };
+                        Some(link.to_string())
+                    }
+                };
+                let name = attr(a, "NAME").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Camera {}", angles.len() + 1));
+                angles.push((group, target, name.chars().filter(|c| !c.is_control()).take(64).collect::<String>()));
+            } else if kind.as_deref() == Some("AUDIO") && audio.len() < 80 {
                 if let Some(audio_url) = attr(a, "URI").and_then(|s| related(url, &s)) {
                     audio.push((attr(a, "GROUP-ID"), tracks::Track {
                         url: audio_url.into(),
@@ -274,7 +289,11 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
     }
     video.set_duration(seconds);
     if streams.is_empty() {
-        let media = hls::media_playlist(text, url).map_err(|e| e.to_string())?;
+        let mut media = hls::media_playlist(text, url).map_err(|e| e.to_string())?;
+        let trailing_ms = media.finish_parts().map_err(|e| e.to_string())?;
+        if trailing_ms > 0 {
+            video.set_duration(seconds + trailing_ms as f64 / 1000.);
+        }
         if media.live {
             video.info.live = true;
             video.set_duration(0.);
@@ -288,6 +307,7 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
         if !defs.is_empty() {
             scopes.insert(url.to_string(), defs);
         }
+        let mut offered: HashSet<String> = streams.iter().map(|(_, target)| target.to_string()).collect();
         for (attrs, target) in streams {
             let group = attr(attrs, "AUDIO");
             let choices: Vec<_> = audio.iter().filter(|(g, _)| g.is_some() && *g == group).map(|(_, t)| t.clone()).collect();
@@ -297,7 +317,7 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
             let height = attr(attrs, "RESOLUTION").and_then(|res| res.split_once(['x', 'X'])?.1.parse().ok()).unwrap_or_default();
             let average = attr(attrs, "AVERAGE-BANDWIDTH").and_then(|n| n.parse().ok()).filter(|&n| n > 0);
             let bandwidth = average.or_else(|| attr(attrs, "BANDWIDTH").and_then(|n| n.parse().ok())).unwrap_or(0);
-            video.variants.push(Variant {
+            let mut main = Variant {
                 url: target.into(),
                 stream: true,
                 ext: "mp4".into(),
@@ -309,7 +329,20 @@ fn inspect_hls(text: &str, url: &Url, languages: &[String], scopes: &mut HlsScop
                 expects_audio: has_audio.then_some(true),
                 master: Some(url.to_string()),
                 ..Default::default()
-            });
+            };
+            if let Some(group) = attr(attrs, "VIDEO") {
+                for (_, address, name) in angles.iter().filter(|(g, _, _)| g == &group) {
+                    if let Some(link) = address.as_ref().filter(|link| **link != main.url) {
+                        if offered.insert(link.clone()) {
+                            video.variants.push(Variant { url: link.clone(), angle: name.clone(), ..main.clone() });
+                        }
+                    } else {
+                        main.angle.clone_from(name);
+                    }
+                }
+            }
+            // With equal quality and bitrate the last entry is preferred.
+            video.variants.push(main);
         }
         video.variants.sort_by_key(|v| std::cmp::Reverse((v.height, v.bandwidth)));
         let all: Vec<_> = audio.into_iter().map(|(_, track)| track).collect();
@@ -361,7 +394,7 @@ pub(super) async fn read_limited(mut response: reqwest::Response, limit: usize) 
 
 async fn fetch(client: &reqwest::Client, url: &Url, options: &RequestOptions) -> Result<reqwest::Response, String> {
     let resp = client
-        .get(url.clone())
+        .get(hls::playlist_url(url.as_str()).as_ref())
         .header(reqwest::header::USER_AGENT, &options.user_agent)
         .timeout(Duration::from_secs(15))
         .send()
@@ -757,6 +790,30 @@ mod tests {
         let hls = hls_video(master, &url, &prefs).unwrap();
         assert_eq!(hls.variants[0].audio.as_deref(), Some("https://media.example.org/fr.m3u8"));
         assert_eq!(hls.variants[1].url, "https://media.example.org/fr.m3u8");
+    }
+
+    #[test]
+    fn hls_angles_keep_their_group_and_the_main_camera_remains_preferred() {
+        let url = Url::parse("https://media.example.org/main.m3u8").unwrap();
+        let master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="g",NAME="Front"
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="g",NAME="Side",URI="side.m3u8"
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="g",NAME="Duplicate",URI="side.m3u8"
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="g",NAME="Invalid",URI="file:///tmp/x"
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="unused",NAME="Rear",URI="rear.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="en",URI="sound.m3u8"
+#EXT-X-STREAM-INF:VIDEO="g",AUDIO="a",RESOLUTION=1280x720,BANDWIDTH=500000
+main-camera.m3u8"#;
+        let item = hls_video(master, &url, &[]).unwrap();
+        assert_eq!(item.variants.len(), 3);
+        let side = &item.variants[0];
+        assert_eq!(side.angle, "Side");
+        assert_eq!(side.height, 720);
+        assert_eq!(side.language, "en");
+        assert_eq!(side.master.as_deref(), Some(url.as_str()));
+        assert_eq!(side.audio.as_deref(), Some("https://media.example.org/sound.m3u8"));
+        assert!(side.url.ends_with("/side.m3u8"));
+        assert_eq!(item.variants[item.preferred(Quality::Hd)].angle, "Front");
     }
 
     #[test]

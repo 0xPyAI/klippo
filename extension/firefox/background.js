@@ -12,9 +12,10 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122903;
+const EXTENSION_BUILD = 2026122904;
 const DASH_CAPTURE_BUILD = 2026122902;
 const HLS_SECTIONS_BUILD = 2026122903;
+const ADVANCED_LIVE_BUILD = 2026122904;
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 
@@ -636,6 +637,8 @@ async function inspectPlaylist(tabId, key, original) {
     try {
       lines = hlsVariants(lines, base);
     } catch {
+      retireRenditions(tabId, key);
+      master.hidden = false;
       master.unsupported = "This playlist has an unresolved address. Refresh the player and try again.";
       changed(tabId);
       return;
@@ -644,9 +647,22 @@ async function inspectPlaylist(tabId, key, original) {
       (!["NONE", "AES-128"].includes(attr(l.slice(19), "METHOD")) || !["", "identity"].includes(attr(l.slice(19), "KEYFORMAT"))));
     // Separate audio playlists (Klippo joins them to the video).
     const audioByGroup = new Map();
+    const angles = new Map();
     for (const l of lines) {
       if (!l.startsWith("#EXT-X-MEDIA:")) continue;
       const a = l.slice(13);
+      if (attr(a, "TYPE") === "VIDEO") {
+        const group = attr(a, "GROUP-ID");
+        const uri = attr(a, "URI");
+        const target = uri ? playerAddress(uri, base) : "";
+        if (!group || (uri && !target) || angles.size >= MAX_ITEMS && !angles.has(group)) continue;
+        if (!angles.has(group)) angles.set(group, []);
+        const alternatives = angles.get(group);
+        if (alternatives.length < MAX_ITEMS) alternatives.push({
+          key: target && mediaKey(target), name: attr(a, "NAME").slice(0, 80), main: attr(a, "DEFAULT") === "YES",
+        });
+        continue;
+      }
       if (attr(a, "TYPE") !== "AUDIO" || !attr(a, "URI")) continue;
       const url = mediaKey(mediaAddress(attr(a, "URI"), base));
       if (!url || url === key) continue;
@@ -697,6 +713,9 @@ async function inspectPlaylist(tabId, key, original) {
       const rank = (a, isAac) => (a ? (isAac ? 1e9 : 0) + audioScore(a.url || a) : -1);
       const bandwidth = validBytes(Number(attr(attrs, "BANDWIDTH"))) || 0;
       const averageBandwidth = validBytes(Number(attr(attrs, "AVERAGE-BANDWIDTH"))) || 0;
+      const group = attr(attrs, "VIDEO");
+      const alternatives = group && angles.get(group);
+      const primary = alternatives && (alternatives.find(a => a.key === vkey) || alternatives.find(a => !a.key));
       const known = seen.get(vkey);
       if (known) {
         // The same quality listed for another audio group: keep the better audio.
@@ -708,6 +727,7 @@ async function inspectPlaylist(tabId, key, original) {
       const hasAudioCodec = /mp4a|ac-3|ec-3|opus|vorbis|flac|alac/.test(codecs);
       const variant = {
         key: vkey,
+        angle: primary?.name || "",
         withAudio: hasAudioCodec,
         noAudio: !audio && codecs !== "" && !hasAudioCodec,
         bandwidth,
@@ -721,10 +741,24 @@ async function inspectPlaylist(tabId, key, original) {
       };
       seen.set(vkey, variant);
       variants.push(variant);
+      for (const camera of alternatives || []) {
+        if (!camera.key || camera.key === key || seen.has(camera.key) || variants.length >= MAX_ITEMS - 1) continue;
+        const alternate = { ...variant, key: camera.key, angle: camera.name };
+        seen.set(camera.key, alternate);
+        variants.push(alternate);
+      }
+      if (variants.length >= MAX_ITEMS - 1) break;
     }
     const list = media.get(tabId);
+    const keep = new Set(seen.keys());
+    for (const group of audioByGroup.values()) for (const track of group) {
+      replaced.get(tabId)?.delete(track.url);
+      keep.add(track.url);
+    }
+    retireRenditions(tabId, key, keep);
     if (protectedMaster) master.encrypted = true;
     if (!variants.length) {
+      master.hidden = false;
       changed(tabId);
       return; // keep the original playlist if none of its entries are usable
     }
@@ -739,12 +773,15 @@ async function inspectPlaylist(tabId, key, original) {
     for (const v of variants) {
       if (!current()) return;
       const existing = list.find(m => m.key === v.key);
+      // A renewed master can also drop a language or camera name.
+      if (existing) Object.assign(existing, { audioUrl: v.audioUrl, audioGroup: v.audioGroup, angle: v.angle });
       await addMedia(tabId, {
         key: v.key,
         url: v.key,
         kind: "hls",
         mime: "application/vnd.apple.mpegurl",
         quality: v.quality,
+        angle: v.angle,
         codec: v.codec,
         resolution: v.resolution,
         bandwidth: v.bandwidth,
@@ -763,13 +800,16 @@ async function inspectPlaylist(tabId, key, original) {
         time: Date.now(),
       }, !!original);
     }
+    if (current()) changed(tabId);
     return;
   }
 
   // Media playlist: length, container, live or encrypted.
   let duration = 0;
   let initBytes = 0, segmentBytes = 0, nextRange = null;
-  let activeMap, usedMap, boundary = false, sections = 0;
+  let activeMap, usedMap, boundary = false, sections = 0, partial = false, firstBoundary = false;
+  let hasSegments = false, trailingSeconds = 0, skipped = false;
+  const previous = liveHeaders.get(master);
   const parts = tabSet(segmentFiles, tabId);
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
@@ -777,15 +817,23 @@ async function inspectPlaylist(tabId, key, original) {
     if (m) duration += Number(m[1]);
     if (l.startsWith("#EXT-X-BYTERANGE:")) nextRange = byteRangeLength(l.slice(17).trim());
     if (l === "#EXT-X-DISCONTINUITY") boundary = true;
+    if (l.startsWith("#EXT-X-SKIP:")) skipped = true;
+    const chunk = l.startsWith("#EXT-X-PART:");
+    if (chunk) {
+      partial = true;
+      const seconds = Number(attr(l.slice(12), "DURATION"));
+      if (seconds > 0 && seconds <= 600) trailingSeconds += seconds;
+    }
     const map = l.startsWith("#EXT-X-MAP:") && attr(l.slice(11), "URI");
-    const uri = map || (l && !l.startsWith("#") ? l : "");
-    if (uri) {
+    const uri = map || (chunk ? attr(l.slice(12), "URI") : l && !l.startsWith("#") ? l : "");
+    if (uri || chunk) {
       // Only a map followed by a segment is used. Repeated declarations
       // don't add bytes unless a discontinuity starts a fresh section.
       if (map) {
         const spec = attr(l.slice(11), "BYTERANGE");
         activeMap = { url: mediaAddress(map, base) || map, spec };
       } else {
+        if (!sections && boundary) firstBoundary = true;
         if (activeMap && (boundary || activeMap.url !== usedMap?.url || activeMap.spec !== usedMap?.spec)) {
           const length = byteRangeLength(activeMap.spec);
           initBytes = initBytes !== null && length ? initBytes + length : null;
@@ -793,8 +841,14 @@ async function inspectPlaylist(tabId, key, original) {
           usedMap = activeMap;
         } else if (!activeMap && !sections) sections++;
         boundary = false;
-        segmentBytes = segmentBytes !== null && nextRange ? segmentBytes + nextRange : null;
-        nextRange = null;
+        // Complete segments replace their parts. Never count both.
+        if (!chunk) {
+          hasSegments = true;
+          partial = false;
+          trailingSeconds = 0;
+          segmentBytes = segmentBytes !== null && nextRange ? segmentBytes + nextRange : null;
+          nextRange = null;
+        }
       }
       const part = mediaAddress(uri, base);
       if (part) parts.add(withoutQuery(part));
@@ -812,10 +866,15 @@ async function inspectPlaylist(tabId, key, original) {
   const list = media.get(tabId) || [];
   const item = list.find((m) => m.key === key);
   if (!item) return;
-  item.duration = live ? null : duration;
-  item.rangeBytes = !live && segmentBytes && initBytes !== null ? validBytes(initBytes + segmentBytes) : null;
-  if (sections > 1 && !encrypted) {
-    item.hlsSections = true;
+  item.duration = live ? null : duration + trailingSeconds;
+  item.rangeBytes = !live && !partial && segmentBytes && initBytes !== null ? validBytes(initBytes + segmentBytes) : null;
+  const seq = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(text);
+  if (seq) item.hlsSequence = +seq[1];
+  if (sections > 1 || previous && usedMap && (firstBoundary || previous.url !== usedMap.url ||
+      previous.spec !== usedMap.spec || lines.includes("#KLIPPO-MAP-CHANGED"))) item.hlsSections = true;
+  if (live && usedMap) liveHeaders.set(item, usedMap);
+  item.hlsPartsOnly = skipped || partial && (!hasSegments || !live);
+  if ((item.hlsSections || item.hlsPartsOnly) && !encrypted) {
     await loadConfig(false);
     if (!current()) return;
   }
@@ -918,11 +977,16 @@ async function inspectManifest(tabId, key, original) {
     manifest.live = live;
     manifest.duration = duration;
     manifest.requiresDash = true;
+    manifest.multiLive = live && periods.length > 1;
     if (hostConfig.build < DASH_CAPTURE_BUILD) {
       manifest.unsupported = live ? "Live DASH needs an updated Klippo desktop app." :
         "Update Klippo on this PC to save every section of this video.";
-    } else if (live && (periods.length !== 1 || !/<(?:\w+:)?(?:SegmentTemplate|SegmentList)\b/.test(text))) {
-      manifest.unsupported = "Live DASH needs one continuous period with a segment list or template.";
+    } else if (live && periods.length > 1 && hostConfig.build < ADVANCED_LIVE_BUILD) {
+      manifest.unsupported = "Update Klippo on this PC to record multiple live DASH periods.";
+    } else if (live && periods.some(p => p.invalidBoundary)) {
+      manifest.unsupported = "The live DASH periods have a missing or overlapping boundary.";
+    } else if (live && (!periods.length || periods.some(p => !/<(?:\w+:)?(?:SegmentTemplate|SegmentList)\b/.test(p.text)))) {
+      manifest.unsupported = "Every live DASH period needs a timed segment list or template.";
     }
     if (manifest.unsupported) {
       changed(tabId);
@@ -977,7 +1041,7 @@ async function inspectManifest(tabId, key, original) {
         videoBandwidth: v.bandwidth,
         bandwidth: v.bandwidth && (!audio || audio.bandwidth) ? v.bandwidth + (audio ? audio.bandwidth : 0) : 0,
         duration: duration || null,
-        live, requiresDash: !!manifest.requiresDash,
+        live, requiresDash: !!manifest.requiresDash, multiLive: live && periods.length > 1,
         withAudio: !!audio,
         encrypted: drm,
         parent: key,
@@ -998,6 +1062,11 @@ async function addMedia(tabId, item, skipInspection = false) {
   markAudio(tabId, item);
   const list = media.get(tabId) || [];
   const existing = list.find((m) => m.key === item.key);
+  if (!existing) {
+    if (item.parent) replaced.get(tabId)?.delete(item.key);
+    else if (staleLink(tabId, item.key, item.frames?.[0])) return;
+    replaceSignedLink(tabId, list, item);
+  }
   // A player asks for the same file many times (one part at a time): tell the
   // page only about a real change.
   let fresh = !existing;
@@ -1230,10 +1299,10 @@ function assetIds(url) {
   const ids = new Map();
   try {
     for (const [name, value] of new URL(url).searchParams) {
-      const match = /^(lesson|asset|video|episode|clip|movie|content|media|reel|lecture|chapter|post)(?:id)?$/.exec(
-        name.toLowerCase().replace(/[-_]/g, ""));
-      if (!match || !value) continue;
-      const key = match[1];
+      const field = name.toLowerCase().replace(/[-_]/g, "");
+      const match = /^(lesson|asset|video|episode|clip|movie|content|media|reel|lecture|chapter|post|recording|course|module|entry|object|resource|file|event|sessionvideo|presentation|webinar|broadcast|stream)(?:id|uuid)?$/.exec(field);
+      if (!value || !match && field !== "id" && field !== "v") continue;
+      const key = match?.[1] || field;
       ids.set(key, ids.has(key) && ids.get(key) !== value ? null : value);
     }
   } catch {}
@@ -1354,8 +1423,10 @@ function mediaSize(item, tabId) {
 }
 
 function hlsUpdateReason(item, tabId, audioUrl) {
-  if (item.kind !== "hls" || hostConfig.build >= HLS_SECTIONS_BUILD) return "";
-  if (item.hlsSections || audioUrl && media.get(tabId)?.some(a => a.url === audioUrl && a.hlsSections)) {
+  if (item.kind !== "hls" || hostConfig.build >= ADVANCED_LIVE_BUILD) return "";
+  const audio = audioUrl && media.get(tabId)?.find(a => a.url === audioUrl);
+  if (item.hlsPartsOnly || audio?.hlsPartsOnly) return "Update Klippo on this PC to record low-latency HLS parts.";
+  if (hostConfig.build < HLS_SECTIONS_BUILD && (item.hlsSections || audio?.hlsSections)) {
     return "Update Klippo on this PC to join the sections of this HLS stream.";
   }
   return "";
@@ -1372,6 +1443,7 @@ function describe(item, tabId) {
   const frames = parents && item.frames ? [...new Set([...parents, ...item.frames])] : parents || item.frames;
   if (item.live) parts.push(item.encrypted || unsupported ? "LIVE" : "LIVE · Record");
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
+  if (item.angle) parts.push(item.angle);
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
   if (item.codec) parts.push(item.codec);
   parts.push(formatName(item));
@@ -1652,6 +1724,7 @@ api.webRequest.onHeadersReceived.addListener(
     const item = classify(details);
     if (!item) noteBinaryResponse(details);
     if (item) {
+      if (staleLink(details.tabId, item.key, details.frameId)) return;
       awaitPlayerPlaylist(details, item);
       addMedia(details.tabId, item);
     }
@@ -2040,6 +2113,7 @@ async function addElementMedia(tabId, msg, frameId) {
   const stream = manifestKind(url, declared);
   const list = media.get(tabId);
   const known = list?.find(m => m.key === url);
+  if (staleLink(tabId, url, frameId)) return "";
   const short = msg.width && msg.height ? Math.min(msg.width, msg.height) : msg.height || 0;
   const quality = short ? short + "p" : "";
   if (known && (!stream || known.kind !== "file")) {
@@ -2145,7 +2219,9 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
   if (item.unsupported) return { ok: false, error: item.unsupported };
   if (item.requiresDash) {
     await loadConfig(false);
-    if (hostConfig.build < DASH_CAPTURE_BUILD) return { ok: false, error: "Update Klippo to save this DASH stream." };
+    if (hostConfig.build < (item.multiLive ? ADVANCED_LIVE_BUILD : DASH_CAPTURE_BUILD)) {
+      return { ok: false, error: "Update Klippo to save this DASH stream." };
+    }
   }
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
   const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
@@ -2161,7 +2237,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     const cookies = await cookieHeader(item.url, privateTab);
     // The tab or media list may have changed while looking up the frame,
     // language, matched audio and cookies. Never hand off a stale selection.
-    if (!media.get(tabId)?.includes(item) || item.hidden ||
+    if (!media.get(tabId)?.includes(item) || item.hidden || playlistBusy(tabId, item) ||
         (item.kind === "file" && segmentFiles.get(tabId)?.has(withoutQuery(item.url)))) {
       return { ok: false, error: "The available streams changed. Choose the current video again." };
     }

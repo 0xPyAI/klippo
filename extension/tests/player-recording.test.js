@@ -8,14 +8,15 @@ function click(button, trusted = true) {
   button.fire("click", button, { isTrusted: trusted });
 }
 
-async function fixture({ audio = true, items = [item(master)], config, props, denied, picker } = {}) {
+async function fixture({ audio = true, items = [item(master)], config, props, denied, picker, peers = [], globals } = {}) {
   const player = Object.assign(new Video({}), { paused: false }, props);
   const encoders = [], downloads = [], streams = [];
   let host, tick, now = 0;
   function track(kind) {
     return Object.assign(new Element("track"), { kind, readyState: "live", muted: false, stop() { this.readyState = "ended"; } });
   }
-  player.captureStream = () => {
+  player.captureStream = rate => {
+    player.captureRate = rate;
     if (denied) throw Error("cross origin");
     const stream = new Element("stream");
     const tracks = [track("video")];
@@ -46,8 +47,8 @@ async function fixture({ audio = true, items = [item(master)], config, props, de
       });
     }
   }
-  const ui = await panel({ globals: { Blob, MediaRecorder, setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; } },
-    videos: [player], items, config, now: () => now });
+  const ui = await panel({ globals: { ...globals, Blob, MediaRecorder, setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; } },
+    videos: player.tagName === "CANVAS" ? peers : [player, ...peers], items, config, now: () => now });
   ui.window.confirm = () => true;
   ui.window.showSaveFilePicker = picker;
   const create = ui.document.createElement;
@@ -67,7 +68,7 @@ async function fixture({ audio = true, items = [item(master)], config, props, de
     note: () => box().children[1].textContent,
     sound: () => box().children[2].children[0].children[0],
     disk: () => box().children[2].children[1].children[0],
-    open: trusted => click(items.length ? ui.record : ui.main, trusted),
+    open: trusted => click(ui.record.hidden ? ui.main : ui.record, trusted),
     primary: trusted => click(action(2), trusted), pause: () => click(action(1)), dismiss: () => click(action(0)),
     advance(ms) { now += ms; tick?.(); },
   };
@@ -199,5 +200,104 @@ test("player disk mode closes after the last frame, abandoning the picker aborts
     assert.equal(closed, 1);
     assert.equal(f.state(), "saved");
     assert.deepEqual(f.downloads, []);
+  }
+});
+
+const canvas = { tagName: "CANVAS", localName: "canvas", currentSrc: undefined, readyState: undefined, width: 640, height: 360 };
+
+test("canvas selection is explicit, video only, and never inherits a page download", async () => {
+  for (const viaPopup of [true, false]) {
+    const f = await fixture({ props: canvas });
+    assert.equal(f.ui.visible(), false);
+    if (viaPopup) {
+      let ready;
+      f.ui.receive({ type: "klippo-select-canvas" }, {}, reply => { ready = reply.ok; });
+      assert.equal(ready, true);
+    }
+    f.ui.hover(100, f.player, { isTrusted: false, shiftKey: true });
+    assert.equal(f.ui.visible(), false);
+    f.ui.hover(100, f.player, { isTrusted: true, shiftKey: !viaPopup });
+    assert.equal(f.ui.visible(), true);
+    assert.equal(f.ui.main.title, "Record this canvas");
+    assert.deepEqual(f.ui.reports(), []);
+    f.open(false);
+    assert.equal(f.state(), null);
+    f.open();
+    assert.match(f.note(), /video only.*Record a tab/);
+    f.primary(false);
+    assert.equal(f.streams.length, 0);
+    f.primary();
+    assert.equal(f.player.captureRate, 30);
+    assert.equal(f.state(), "recording");
+    assert.equal(f.streams[0].getAudioTracks().length, 0);
+    assert.doesNotMatch(f.encoders[0].options.mimeType, /opus/);
+    f.pause();
+    assert.equal(f.state(), "paused");
+    f.pause();
+    assert.equal(f.state(), "recording");
+    f.player.isConnected = false;
+    f.advance(500);
+    await settle();
+    assert.equal(f.state(), "retry");
+    assert.equal(f.downloads.length, 1);
+    assert.deepEqual(f.ui.downloads(), []);
+    URL.revokeObjectURL(f.downloads[0]);
+    f.dismiss();
+  }
+});
+
+test("canvas respects exclusions, protected frames, device streams, browser denials and Escape", async () => {
+  for (const opts of [{ config: { exceptions: ["example.org"] } }, { config: { types: ["mp4"] } },
+    { items: [{ ...item(master), encrypted: true }] }, { peers: [Object.assign(new Video({}), { mediaKeys: {} })] },
+    { peers: [Object.assign(new Video({}), { srcObject: {} })] }]) {
+    const f = await fixture({ props: canvas, ...opts });
+    let allowed;
+    f.ui.receive({ type: "klippo-select-canvas" }, {}, reply => { allowed = reply.ok; });
+    assert.equal(allowed, false);
+    f.ui.hover(100, f.player, { isTrusted: true, shiftKey: true });
+    assert.notEqual(f.ui.main.title, "Record this canvas");
+    assert.equal(f.streams.length, 0);
+  }
+  const f = await fixture({ props: canvas, denied: true });
+  f.ui.receive({ type: "klippo-select-canvas" }, {}, () => {});
+  f.ui.hover(100, f.player, { isTrusted: true });
+  f.ui.document.fire("keydown", f.ui.document, { key: "Escape" });
+  f.ui.hover(100, f.player, { isTrusted: true });
+  assert.equal(f.ui.visible(), false);
+  f.ui.hover(100, f.player, { isTrusted: true, shiftKey: true });
+  f.open();
+  f.primary();
+  assert.match(f.note(), /canvas does not allow/);
+  assert.equal(f.state(), "ready");
+  assert.equal(f.encoders.length, 0);
+  f.dismiss();
+});
+
+test("worker MediaSourceHandle recordings keep only their original player, including audio", async () => {
+  class MediaStream {}
+  class MediaSourceHandle {}
+  const globals = { MediaSourceHandle, MediaStream };
+  for (const items of [[], [item(master)], [{ ...item(master), kind: "file" }]]) {
+    const f = await fixture({ items, props: { currentSrc: "", srcObject: new MediaSourceHandle() }, globals });
+    assert.equal(f.ui.visible(), true);
+    f.open();
+    assert.equal(f.state(), "ready");
+    f.primary();
+    assert.equal(f.state(), "recording");
+    assert.match(f.encoders[0].options.mimeType, /opus/);
+    f.player.srcObject = new MediaSourceHandle();
+    f.advance(500);
+    await settle();
+    assert.equal(f.state(), "retry");
+    assert.equal(f.downloads.length, 1);
+    assert.ok(f.streams[0].tracks.every(t => t.readyState === "ended"));
+    assert.deepEqual(f.ui.downloads(), []);
+    URL.revokeObjectURL(f.downloads[0]);
+    f.dismiss();
+  }
+  for (const srcObject of [new MediaStream(), { [Symbol.toStringTag]: "MediaSourceHandle" }]) {
+    const f = await fixture({ props: { currentSrc: "", srcObject }, globals });
+    f.open();
+    assert.equal(f.state(), null);
   }
 });

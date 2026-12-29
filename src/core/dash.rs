@@ -150,6 +150,7 @@ struct Template {
 #[derive(Debug, Clone, Default)]
 struct SegList {
     start_number: Option<u64>,
+    offset: u64,
     duration: Option<u64>,
     timescale: u64,
     init: Option<(String, Option<String>)>,
@@ -214,6 +215,8 @@ pub struct Mpd {
     // Each period has a distinct set of alternatives and its own clock.
     period_duration: f64,
     period_id: String,
+    period_start: f64,
+    period_closed: bool,
     following: Vec<Mpd>,
     update_secs: u64,
     available_seconds: Option<f64>,
@@ -342,6 +345,7 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
                         in_list = !tag.self_closing;
                         let mut list = current.as_ref().and_then(|r| r.list.clone()).or(list_now).unwrap_or_default();
                         list.start_number = tag.get("startNumber").and_then(|n| n.parse().ok()).or(list.start_number);
+                        list.offset = tag.get("presentationTimeOffset").and_then(|n| n.parse().ok()).unwrap_or(list.offset);
                         list.duration = tag.get("duration").and_then(|n| n.parse().ok()).or(list.duration);
                         list.timescale = tag.get("timescale").and_then(|n| n.parse().ok()).unwrap_or(list.timescale.max(1));
                         if !tag.self_closing { list.media = Arc::default(); }

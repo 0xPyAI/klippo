@@ -153,7 +153,12 @@ function mediaKey(url) {
     u.hash = "";
     const google = u.hostname.endsWith(".googlevideo.com");
     const params = rawParams(u.search);
-    const kept = params.filter(([name, value]) => !isRangeParam(name, value) && !(google && ["range", "rn", "rbuf"].includes(name)));
+    // Low-latency HLS delivery directives identify one requested update.
+    // Record from the full playlist, preserving every other byte of its query.
+    const directive = (name, value) => /^_hls_(?:msn|part)$/.test(name) && /^\d+$/.test(value) ||
+      name === "_hls_skip" && /^(?:yes|v2)$/i.test(value);
+    const kept = params.filter(([name, value]) => !isRangeParam(name, value) &&
+      !directive(name, value) && !(google && ["range", "rn", "rbuf"].includes(name)));
     if (kept.length !== params.length) u.search = kept.length ? "?" + kept.map((p) => p[2]).join("&") : "";
     return u.toString();
   } catch (e) {

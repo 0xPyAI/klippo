@@ -7,6 +7,8 @@
   const LIMIT = 512 * 1024;
   const eventName = "klippo-playlist-response";
   const sent = new Map();
+  const revisions = new Map();
+  let requestNumber = 0;
   let reading = 0;
   window.addEventListener?.("pagehide", clear);
 
@@ -25,18 +27,20 @@
   const sources = new Map();
   const JSON_LIMIT = 256 * 1024;
   const HEAD = 65536;
+  // Extend a sample only for a known ISO BMFF index or padding box.
+  const INDEX_LIMIT = 4 * 1024 * 1024;
   const origins = new WeakMap();
-  const responses = new WeakMap();
-  const binaryReads = new WeakMap();
+  const watched = new WeakSet();
   const objects = new Map();
   const playlists = new Map();
   // Do not let a long list evict its own variant links or opening segments.
   const openings = new Map();
+  const liveMaps = new Map();
   const buffers = new WeakMap();
   let scope = location.href;
 
   function clear() {
-    for (const cache of [sent, sources, objects, playlists, openings, definitions, templates, ranges]) cache.clear();
+    for (const cache of [sent, revisions, sources, objects, playlists, openings, liveMaps, definitions, templates, ranges]) cache.clear();
     scope = location.href;
   }
   function bounded(cache, key, value, max) {
@@ -51,6 +55,9 @@
     // through it without granting a bare "url" the status of a video.
     const wrappers = /^(?:data|props|pageProps|config|results?|payload|courses?|lessons?|modules?|chapters?|lectures?|episodes?|items?|edges?|nodes?|attributes|viewer)$/i;
     const groups = /^(?:player|playerConfig|media|videos?|sources?|playback|stream(?:s|ingData)?|formats|files|playlist|renditions|variants|hls|dash|progressive)$/i;
+    // GraphQL fields can name the operation (getLesson, videoById).
+    // A lesson wrapper still cannot nominate a bare URL as a video.
+    const operation = /^(?:get|fetch|find|load|query)?_?(video|player|playback|lesson|lecture|module|course|episode|recording|chapter|clip)s?(?:_?by_?(?:id|uuid|slug|key))?$/i;
     let remaining = 192;
     function add(value, type) {
       if (typeof value !== "string" || !value.trim() || value.length > 8192 || output.size >= 16) return;
@@ -82,8 +89,14 @@
         if (direct.test(key) && typeof value === "string" &&
             (video || !/^(?:src|file|url)$/i.test(key) || typeof type === "string" && /^(video|application)/i.test(type))) {
           add(value, type || (/^(?:hls|dash|mp4)(?:_?url)?$/i.test(key) ? key.replace(/_?url$/i, "") : ""));
-        } else if (groups.test(key) || wrappers.test(key)) {
-          visit(value, depth + 1, groups.test(key) || video && /^(?:edges?|nodes?|items?|attributes|data)$/i.test(key));
+        } else if (value && typeof value === "object") {
+          const op = key.length <= 64 && operation.exec(key);
+          const group = groups.test(key) || op && /^(?:video|player|playback|clip|recording)$/i.test(op[1]);
+          if (group || op || wrappers.test(key)) {
+            visit(value, depth + 1, group || video && /^(?:edges?|nodes?|items?|attributes|data)$/i.test(key));
+          }
+        } else if (groups.test(key)) {
+          visit(value, depth + 1, true);
         }
       }
     }
@@ -191,7 +204,11 @@
       const box = boxAt(view, i, size ? size - i : 0);
       if (!box) return "";
       const type = head.slice(i + 4, i + 8);
-      if (type === "moof" || type === "styp") return "";
+      if (type === "moof" || type === "styp" || type === "pssh") return "";
+      if (!payload && tail && ["moov", "free", "skip", "wide", "uuid"].includes(type) && i + box.length + 16 > bytes.length) {
+        const next = Math.min(size || Infinity, i + box.length + 16);
+        if (next <= INDEX_LIMIT && next > bytes.length) tail.more = next;
+      }
       if (type === "moov") movie = videoIndex(head.slice(i + box.header, i + box.length));
       if (type === "mdat" && box.length > box.header) {
         payload = true;
@@ -252,28 +269,37 @@
 
   // Some players consume an entire buffer or Blob. Follow the declared
   // media box length without scanning the payload or requesting it again.
-  async function inspectTail(request, url, value, range) {
+  async function inspectTail(request, url, value, range, extend = false) {
     const size = value?.byteLength || value?.size;
     if (!Number.isSafeInteger(size) || size <= HEAD || reading >= 4) return;
     reading++;
     try {
-      const read = async at => value instanceof Blob ?
-        new Uint8Array(await value.slice(at, at + HEAD).arrayBuffer()) :
-        new Uint8Array(value, at, Math.min(size - at, HEAD));
+      const read = async (at, count = HEAD) => value instanceof Blob ?
+        new Uint8Array(await value.slice(at, at + count).arrayBuffer()) : ArrayBuffer.isView(value) ?
+        new Uint8Array(value.buffer, value.byteOffset + at, Math.min(size - at, count)) :
+        new Uint8Array(value, at, Math.min(size - at, count));
       if (range?.start) {
         const offset = ranges.get(url)?.offset;
         const at = offset >= range.start && offset <= range.end ? offset - range.start : size - HEAD;
         if (at > 0 && at < size) joinRanges(request, url, { ...range, start: range.start + at }, await read(at));
         return;
       }
-      const tail = {};
+      let tail = {};
       const total = range?.size || size;
-      if (binarySignature(await read(0), total, tail) || !tail.offset || tail.offset + 8 > size) return;
+      if (binarySignature(await read(0), total, tail)) return;
+      // Fetch already extended its clone when needed. XHR supplies its
+      // own buffer, so follow only declared leading box boundaries here.
+      for (let n = 0; extend && n < 5 && tail.more && tail.more <= size; n++) {
+        const sample = await read(0, tail.more);
+        tail = {};
+        if (binarySignature(sample, total, tail)) return videoSignature(request, url, "video/mp4");
+      }
+      if (!tail.offset || tail.offset + 8 > size) return;
       if (tailHasVideo(await read(tail.offset), tail.offset, total)) videoSignature(request, url, "video/mp4");
     } finally { reading--; }
   }
 
-  function examine(request, url, mode, value, length, range) {
+  function examine(request, url, mode, value, length, range, revision) {
     const bytes = typeof value === "string" ? null : value instanceof Uint8Array ? value : new Uint8Array(value);
     if (mode === "tail") {
       if (bytes) joinRanges(request, url, range, bytes);
@@ -281,7 +307,7 @@
     }
     if (mode === "binary" && bytes) {
       const tail = {};
-      const mime = binarySignature(bytes.subarray(0, HEAD), Number(length), tail);
+      const mime = binarySignature(bytes.subarray(0, INDEX_LIMIT), Number(length), tail);
       if (range) joinRanges(request, url, range, bytes, tail.offset);
       if (mime) {
         videoSignature(request, url, mime);
@@ -292,7 +318,7 @@
       if (bytes && bytes.length > JSON_LIMIT) return;
       readConfig(bytes ? new TextDecoder().decode(bytes) : value, url);
     } else if (mode !== "binary" || !length || Number(length) <= LIMIT) {
-      publish(request, url, value);
+      publish(request, url, value, revision);
     }
   }
 
@@ -311,17 +337,32 @@
     return false;
   }
 
+  // A blocking reload and a normal reload can refer to one playlist.
+  function fullPlaylist(url) {
+    if (!/[?&]_HLS_(?:msn|part|skip)=/i.test(url)) return url;
+    const at = url.indexOf("?");
+    const directive = /^_HLS_(?:(?:msn|part)=\d+|skip=(?:yes|v2))$/i;
+    const query = url.slice(at + 1).split("&").filter(pair => !directive.test(pair)).join("&");
+    return url.slice(0, at) + (query ? "?" + query : "");
+  }
+
   // Only relay the fields Klippo reads. Omit keys, licenses, subtitles,
   // segment query strings, unrelated XML elements, comments and titles.
-  function compact(text) {
+  function compact(text, base) {
     const head = text.slice(0, 2048).trimStart();
     if (/^#EXTM3U(?:\s|$)/.test(head) && /^#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE|PART-INF|ENDLIST|I-FRAME-STREAM-INF)\b/m.test(text)) {
       const lines = ["#EXTM3U"];
-      let variant = false, previousMap = "", previousPublicMap = "";
+      const liveKey = fullPlaylist(base);
+      const prior = liveMaps.get(liveKey);
+      let variant = false, previousMap = "", previousPublicMap = "", usedMap = "", usedPublicMap = "";
       for (const raw of text.split(/\r?\n/)) {
         const line = raw.trim();
         if (!line) continue;
         if (!line.startsWith("#")) {
+          if (!variant) {
+            usedMap = previousMap;
+            usedPublicMap = previousPublicMap;
+          }
           lines.push(variant ? line : line.split(/[?#]/)[0]);
           variant = false;
         } else if (line.startsWith("#EXT-X-DEFINE:")) {
@@ -334,10 +375,21 @@
           if (method !== "NONE" && !(method === "AES-128" && !/KEYFORMAT=(?!"identity")/i.test(line))) {
             lines.push(line.split(":")[0] + ":METHOD=SAMPLE-AES");
           }
-        } else if (/^#EXT-X-MEDIA:/.test(line) && /[:,]TYPE=AUDIO(?:,|$)/.test(line)) lines.push(line);
+        } else if (/^#EXT-X-MEDIA:/.test(line) && /[:,]\s*TYPE=(?:AUDIO|VIDEO)(?:,|$)/.test(line)) lines.push(line);
+        else if (line.startsWith("#EXT-X-PART:")) {
+          const duration = /[:,]\s*DURATION=([\d.]+)(?:,|$)/.exec(line)?.[1];
+          if (!duration || !/[:,]\s*URI="[^"]+"/.test(line)) continue;
+          usedMap = previousMap;
+          usedPublicMap = previousPublicMap;
+          // Only the presence of a part matters to the extension.
+          lines.push("#EXT-X-PART:DURATION=" + duration);
+        } else if (line.startsWith("#EXT-X-SKIP:")) {
+          const skipped = /[:,]\s*SKIPPED-SEGMENTS=(\d+)/.exec(line)?.[1];
+          if (skipped) lines.push("#EXT-X-SKIP:SKIPPED-SEGMENTS=" + skipped);
+        }
         else if (/^#EXT-X-MAP:/.test(line)) {
           // Preserve a map change when only the private query differs.
-          const redacted = line.replace(/(URI="[^"?]*)\?[^"]*/i, "$1");
+          const redacted = line.replace(/(URI="[^"?#]*)[?#][^"]*/i, "$1");
           if (previousMap !== line && previousPublicMap === redacted) lines.push("#EXT-X-DISCONTINUITY");
           previousMap = line;
           previousPublicMap = redacted;
@@ -346,6 +398,13 @@
         else if (/^#EXTINF:/.test(line)) lines.push(line.split(",")[0] + ",");
         else if (/^#EXT-X-(?:ENDLIST|PLAYLIST-TYPE|TARGETDURATION|BYTERANGE|MEDIA-SEQUENCE|PART-INF)\b/.test(line)) lines.push(line);
         if (lines.length > 16000) return "";
+      }
+      // Keep private map queries in the page. Signal a changed header
+      // even when the older section slid out before this reload.
+      if (usedMap && usedMap.length <= 8192) {
+        if (prior && prior.raw !== usedMap && prior.visible === usedPublicMap) lines.push("#KLIPPO-MAP-CHANGED");
+        if (lines.includes("#EXT-X-ENDLIST")) liveMaps.delete(liveKey);
+        else bounded(liveMaps, liveKey, { raw: usedMap, visible: usedPublicMap }, 32);
       }
       // Keep only definitions needed by a visible rendition. Private key
       // URLs and unused definitions must stay inside the page.
@@ -420,6 +479,8 @@
 
   function linkSegments(text, base, request) {
     if (!text.startsWith("#EXTM3U")) return linkDash(text, base);
+    base = fullPlaylist(base);
+    request = fullPlaylist(request);
     const master = text.includes("#EXT-X-STREAM-INF:");
     let variant = false, budget = 2 * LIMIT, sequence = 0;
     const vars = new Map();
@@ -454,6 +515,12 @@
         } catch {}
       } else if (line.startsWith("#")) {
         if (line.startsWith("#EXT-X-STREAM-INF:")) variant = true;
+        if (line.startsWith("#EXT-X-PART:") || line.startsWith("#EXT-X-MEDIA:") && /[:,]\s*TYPE=VIDEO(?:,|$)/.test(line)) {
+          const uri = /[:,]\s*URI="([^"]+)"/.exec(line)?.[1];
+          if (uri && uri.length <= 8192) {
+            try { link(resolve(expand(uri), base), base, master || sequence++ < 12); } catch {}
+          }
+        }
       } else {
         if ((!master || variant) && line.length <= 8192) {
           try { link(resolve(expand(line), base), base, master || sequence++ < 12); } catch {}
@@ -591,21 +658,56 @@
       };
     }
   } catch {}
-  for (const method of ["blob", "arrayBuffer"]) {
+  // Observe only a player's own GET Response and derived objects. Never
+  // consume the stream, wrap the native promise, or patch a reader prototype.
+  function observe(target, name, after) {
+    const native = target?.[name];
+    if (typeof native !== "function") return;
     try {
-      const original = Response.prototype[method];
-      if (typeof original !== "function") continue;
-      Response.prototype[method] = function () {
-        const result = Reflect.apply(original, this, arguments);
-        const url = responses.get(this);
-        const request = binaryReads.get(this);
-        if (url) result.then(value => {
-          origins.set(value, url);
-          if (request) return inspectTail(request.url, request.address, value, request.range);
-        }).catch(() => {});
+      Object.defineProperty(target, name, { configurable: true, writable: true, value: function () {
+        const result = Reflect.apply(native, this, arguments);
+        try { if (this === target) after(result); } catch {}
         return result;
-      };
-    } catch {}
+      } });
+    } catch {} // Non-extensible response or reader.
+  }
+
+  function rememberBytes(value, source) {
+    if (!value || typeof value !== "object") return;
+    origins.set(value, source);
+    if (ArrayBuffer.isView(value)) origins.set(value.buffer, source);
+  }
+
+  function watchBody(body, source) {
+    if (!body || watched.has(body)) return;
+    watched.add(body);
+    function watchReader(reader, method) {
+      if (!reader || watched.has(reader)) return;
+      watched.add(reader);
+      observe(reader, method, promise => promise.then(({ done, value }) => {
+        if (!done) rememberBytes(value, source);
+      }).catch(() => {}));
+    }
+    observe(body, "getReader", reader => watchReader(reader, "read"));
+    observe(body, "tee", streams => { for (const stream of streams) watchBody(stream, source); });
+    for (const name of ["values", Symbol.asyncIterator]) observe(body, name, iterator => watchReader(iterator, "next"));
+  }
+
+  function watchResponse(response, source, binary) {
+    if (watched.has(response)) return;
+    watched.add(response);
+    watchBody(response.body, source);
+    observe(response, "clone", copy => {
+      // Cloning splits the original body and can replace the stream.
+      watchBody(response.body, source);
+      watchResponse(copy, source, binary);
+    });
+    for (const method of ["blob", "arrayBuffer", "bytes"]) {
+      observe(response, method, promise => promise.then(value => {
+        rememberBytes(value, source);
+        if (binary) return inspectTail(binary.url, binary.address, value, binary.range);
+      }).catch(() => {}));
+    }
   }
   try {
     const add = MediaSource.prototype.addSourceBuffer;
@@ -634,39 +736,50 @@
     };
   } catch {}
 
-  function publish(request, url, value) {
+  function publish(request, url, value, revision) {
     if (!request || !url || !value) return;
     const size = typeof value === "string" ? value.length : value.byteLength;
     if (!size || size > LIMIT) return;
     const body = typeof value === "string" ? value : new TextDecoder().decode(value);
-    const text = compact(body);
-    if (!text || text.length > LIMIT) return;
     if (scope !== location.href) clear();
+    // Two GETs can complete in reverse order after a player renews a link.
+    // An old master must never restore expired video or audio choices.
+    const key = fullPlaylist(request);
+    if (revision < revisions.get(key)) return;
+    const text = compact(body, url);
+    if (!text || text.length > LIMIT) return;
+    bounded(revisions, key, revision, 32);
     linkSegments(body.trimStart(), url, request);
     const now = Date.now();
     // Let a live playlist close or signal protection even during a burst.
     const final = text.includes("#EXT-X-ENDLIST") || text.includes("METHOD=SAMPLE-AES") ||
       text.includes("<ContentProtection") || text.startsWith("<MPD") && !/\btype\s*=\s*["']dynamic["']/i.test(text.slice(0, text.indexOf(">")));
-    if (!final && now - (sent.get(url) || 0) < 1500) return;
+    const changedPlaylist = /^#EXT-X-(?:STREAM-INF|MAP|PART|SKIP):/m.test(text) ||
+      /<(?:\w+:)?Period\b[\s\S]*<(?:\w+:)?Period\b/.test(text);
+    if (!final && !changedPlaylist && now - (sent.get(url) || 0) < 1500) return;
     sent.set(url, now);
     if (sent.size > 32) sent.delete(sent.keys().next().value);
     const detail = JSON.stringify({ request, url, text });
     window.dispatchEvent(new CustomEvent(eventName, { detail }));
   }
 
-  async function readCopy(request, response, post) {
+  async function readCopy(request, response, post, revision) {
     if (!request || ![200, 206].includes(response?.status) || !response.body) return;
     const url = address(response.url);
     if (!url) return;
-    if (!post) responses.set(response, observedSource(request, url));
     const header = name => response.headers.get(name);
     const range = response.status === 206 && rangeInfo(header("content-range"),
       header("etag") || header("last-modified"), header("content-length"));
     const length = range?.size || header("content-length");
     const mode = inspectMode(url, response.headers.get("content-type"), length, response.status, range);
-    if (reading >= 4 || !mode || post && mode !== "json" || /^attachment\b/i.test(response.headers.get("content-disposition") || "")) return;
-    if (mode === "binary" || mode === "tail") binaryReads.set(response, { url: request, range, address: url });
-    const reader = response.clone().body.getReader();
+    if (post && mode !== "json" || /^attachment\b/i.test(header("content-disposition") || "")) return;
+    const binaryRead = mode === "binary" || mode === "tail";
+    const reader = reading < 4 && mode ? response.clone().body.getReader() : null;
+    if (!post && (binaryRead || /^(?:video\/|application\/(?:octet-stream|mp4))/i.test(header("content-type") || "") ||
+        /\.(?:m4s|mp4|ts|webm|cmfv|mov)(?:$|\?)/i.test(url) || parentsOf(request) || templates.size && owners(request)?.size)) {
+      watchResponse(response, observedSource(request, url), reader && binaryRead && { url: request, range, address: url });
+    }
+    if (!reader) return;
     reading++;
     let stopped = false;
     const stop = () => {
@@ -677,41 +790,49 @@
     try {
       const max = mode === "json" ? JSON_LIMIT : mode === "tail" ? HEAD : LIMIT;
       let data = new Uint8Array(Math.min(HEAD, Number(length) || 4096));
-      let size = 0;
+      let size = 0, target = mode === "binary" ? HEAD : max, expansions = 0;
       let binary = false;
       while (!stopped) {
         const part = await reader.read();
+        if (stopped) return;
         if (part.done) {
-          if (!stopped) examine(request, url, mode, data.subarray(0, size), length, range);
+          examine(request, url, mode, data.subarray(0, size), length, range, revision);
           return;
         }
-        const end = size + part.value.length;
-        const take = Math.min(end, mode === "binary" && (binary || size < 16) ? HEAD : max);
-        if (take > data.length) {
-          const expanded = new Uint8Array(Math.min(max, Math.max(take, data.length * 2)));
-          expanded.set(data);
-          data = expanded;
+        let used = 0;
+        while (used < part.value.length) {
+          const take = Math.min(part.value.length - used, target - size);
+          if (size + take > data.length) {
+            const expanded = new Uint8Array(Math.min(target, Math.max(size + take, data.length * 2)));
+            expanded.set(data);
+            data = expanded;
+          }
+          data.set(part.value.subarray(used, used + take), size);
+          used += take;
+          if (size < 16 && size + take >= 16) {
+            const prefix = new TextDecoder().decode(data.subarray(0, 16)).trimStart();
+            binary = mode === "binary" && !/^(?:#EXTM3U|<)/.test(prefix);
+            if (binary && !(data[0] === 26 || (data[4] === 102 && data[5] === 116))) return;
+            if (mode === "playlist" && !/^(?:#EXTM3U|<)/.test(prefix)) return;
+            if (!binary) target = max;
+          }
+          size += take;
+          if (size < target) continue;
+          if (binary && expansions < 5) {
+            const info = {};
+            if (!binarySignature(data.subarray(0, size), Number(length), info) && info.more > target) {
+              target = info.more;
+              expansions++;
+              continue;
+            }
+          }
+          if (binary || mode === "tail") {
+            examine(request, url, mode, data.subarray(0, size), length, range, revision);
+            return;
+          }
+          if (used < part.value.length) return;
+          break;
         }
-        data.set(part.value.subarray(0, take - size), size);
-        if (size < 16 && take >= 16) {
-          const prefix = new TextDecoder().decode(data.subarray(0, 16)).trimStart();
-          binary = mode === "binary" && !/^(?:#EXTM3U|<)/.test(prefix);
-          if (binary && !(data[0] === 26 || (data[4] === 102 && data[5] === 116))) return;
-          if (mode === "playlist" && !/^(?:#EXTM3U|<)/.test(prefix)) return;
-        }
-        if ((binary || mode === "tail") && take === HEAD) {
-          examine(request, url, mode, data.subarray(0, HEAD), length, range);
-          return;
-        }
-        if (end > max) return;
-        // A large first chunk can turn out to be text after looking at the prefix.
-        if (end > take) {
-          const expanded = new Uint8Array(end);
-          expanded.set(data.subarray(0, size));
-          expanded.set(part.value, size);
-          data = expanded;
-        }
-        size = end;
       }
     } finally {
       clearTimeout(timer);
@@ -730,7 +851,8 @@
         const method = String(init?.method || input?.method || "GET").toUpperCase();
         if (method === "GET" || method === "POST") {
           const request = address(input?.url || input);
-          promise.then(resp => readCopy(request, resp, method === "POST")).catch(() => {});
+          const revision = ++requestNumber;
+          promise.then(resp => readCopy(request, resp, method === "POST", revision)).catch(() => {});
         }
       } catch {}
       return promise;
@@ -743,7 +865,7 @@
     const pending = new WeakMap();
     function loaded() {
       try {
-        const { request, post } = pending.get(this) || {};
+        const { request, post, revision } = pending.get(this) || {};
         if (!request || ![200, 206].includes(this.status) || !["", "text", "arraybuffer", "blob", "json"].includes(this.responseType)) return;
         const url = address(this.responseURL);
         if (!url) return;
@@ -756,7 +878,7 @@
         if (!post && ["blob", "arraybuffer"].includes(this.responseType) && this.response) origins.set(this.response, observedSource(request, url));
         if (!mode || /^attachment\b/i.test(this.getResponseHeader("content-disposition") || "")) return;
         if ((mode === "binary" || mode === "tail") && ["blob", "arraybuffer"].includes(this.responseType)) {
-          inspectTail(request, url, this.response, range).catch(() => {});
+          inspectTail(request, url, this.response, range, true).catch(() => {});
         }
         if (this.responseType === "json") {
           if (mode === "json") readConfig(this.response, url);
@@ -764,11 +886,14 @@
           const blob = this.response;
           if (blob && (blob.size <= LIMIT || mode === "binary" || mode === "tail") && reading < 4) {
             reading++;
-            const part = blob.size > LIMIT ? blob.slice(0, HEAD) : blob;
-            part.arrayBuffer().then(value => examine(request, url, mode, value, length || blob.size, range))
+            const part = mode === "binary" || mode === "tail" ? blob.slice(0, HEAD) : blob;
+            part.arrayBuffer().then(value => examine(request, url, mode, value, length || blob.size, range, revision))
               .catch(() => {}).finally(() => reading--);
           }
-        } else examine(request, url, mode, this.response, length, range);
+        } else if (this.responseType === "arraybuffer" && (mode === "binary" || mode === "tail")) {
+          const bytes = new Uint8Array(this.response);
+          examine(request, url, mode, bytes.subarray(0, HEAD), length || bytes.length, range, revision);
+        } else examine(request, url, mode, this.response, length, range, revision);
       } catch {}
     }
     proto.open = function openRequest(method, url) {
@@ -776,7 +901,7 @@
       try {
         if (!pending.has(this)) this.addEventListener("load", loaded, true);
         const verb = String(method).toUpperCase();
-        pending.set(this, verb === "GET" || verb === "POST" ? { request: address(url), post: verb === "POST" } : null);
+        pending.set(this, verb === "GET" || verb === "POST" ? { request: address(url), post: verb === "POST", revision: ++requestNumber } : null);
       } catch {}
       return result;
     };

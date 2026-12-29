@@ -23,6 +23,8 @@ use super::{mkvmux, mp4mux};
 #[cfg(test)]
 mod capture_tests;
 mod live;
+mod partial;
+pub(crate) use partial::playlist_url;
 mod periods;
 pub(crate) mod variables;
 use variables::Definitions;
@@ -81,6 +83,8 @@ pub struct MediaPlaylist {
     pub(crate) map_changes: BTreeMap<usize, HlsSegment>,
     /// A sliding window may start exactly where timestamps were reset.
     pub(crate) begins_section: bool,
+    /// Each index identifies a full segment, or the unfinished one at the edge.
+    pub(crate) partial: partial::LowLatency,
     pub segments: Vec<HlsSegment>,
     /// The playlist is still growing.
     pub live: bool,
@@ -92,10 +96,30 @@ pub struct MediaPlaylist {
     pub(crate) imports: Definitions,
     /// End part indices, including each period's own initialization section.
     pub(crate) period_ends: Vec<usize>,
-    pub(crate) dash: Option<dash::Window>,
+    pub(crate) dash: Option<Box<dash::Window>>,
 }
 
 impl MediaPlaylist {
+    fn apply_map(&mut self, pending: &mut Option<HlsSegment>, discontinuity: &mut bool) -> Result<(), BoxError> {
+        let index = self.segments.len();
+        let boundary = std::mem::take(discontinuity);
+        if boundary && pending.is_none() {
+            *pending = self.map_at(index).cloned();
+        }
+        if let Some(map) = pending.take() {
+            if index == 0 {
+                self.begins_section = boundary;
+                self.init = Some(map);
+            } else if boundary || self.map_at(index) != Some(&map) {
+                if self.map_changes.len() >= 4096 {
+                    return Err("This HLS playlist has too many initialization sections.".into());
+                }
+                self.map_changes.insert(index, map);
+            }
+        }
+        Ok(())
+    }
+
     fn parts(&self) -> impl Iterator<Item = &HlsSegment> {
         self.init.iter().chain(self.segments.iter().enumerate().flat_map(|(i, segment)| {
             self.map_changes.get(&i).into_iter().chain(std::iter::once(segment))
@@ -435,9 +459,10 @@ impl HLSGrabber {
         if mpd.multi_period() && height.is_some_and(|h| h != video.height) {
             return Err("This quality is not available throughout the DASH video.".into());
         }
-        let mut picture = mpd.playlist(video)?;
+        let playlist = |rep| if self.finish_tx.is_some() { mpd.recording_playlist(rep) } else { mpd.playlist(rep) };
+        let mut picture = playlist(video)?;
         picture.source = source.to_string();
-        let sound = selected.map(|a| mpd.playlist(a)).transpose()?;
+        let sound = selected.map(playlist).transpose()?;
         Ok((picture, sound, mpd.tracks_for(height, &langs)))
     }
 
@@ -485,6 +510,7 @@ impl HLSGrabber {
                     }
                 }
                 Playlist::Media(mut media) => {
+                    media.finish_parts()?;
                     // Let the original address issue a new redirect on reload.
                     media.source = url;
                     media.imports = parent;
@@ -546,7 +572,7 @@ async fn is_live_playlist(request: &RequestOptions, client: &Client, url: &str, 
 
 /// The text of `url` when it is an M3U8 playlist or a DASH manifest; None for media data.
 async fn fetch_if_playlist(request: &RequestOptions, client: &Client, url: &str) -> Result<Option<(String, Url)>, BoxError> {
-    let resp = request.get(client, url).send().await.map_err(|e| http::describe_error(&e))?;
+    let resp = request.get(client, &playlist_url(url)).send().await.map_err(|e| http::describe_error(&e))?;
     if !resp.status().is_success() {
         return Err(format!("Request failed: HTTP {}", resp.status().as_u16()).into());
     }
@@ -591,6 +617,9 @@ impl HLSGrabber {
             _ = &mut stopped => return Err(Box::new(DownloadStopped)),
             _ = wait_for_true(&mut cancel_rx) => return Err(Box::new(DownloadStopped)),
         };
+        if !video.live && video.partial.skipped {
+            return Err("This HLS update omits earlier segments. Open the full playlist to save it.".into());
+        }
         if video.segments.is_empty() && !video.live {
             return Err("No media segments found in M3U8 playlist.".into());
         }
@@ -630,6 +659,9 @@ impl HLSGrabber {
                 return Err("This broadcast is no longer live. Download it as a finished video instead.".into());
             }
             return self.record(&client, video, audio, finish.subscribe()).await;
+        }
+        if audio.as_ref().is_some_and(|a| a.partial.skipped) {
+            return Err("This HLS update omits earlier audio. Open the full playlist to save it.".into());
         }
         if video.live || audio.as_ref().is_some_and(|a| a.live) {
             return Err(LIVE_STREAM.into());
@@ -1071,9 +1103,9 @@ fn parse_playlist(text: &str, base: &Url) -> Result<Playlist, BoxError> {
 }
 
 /// One `#EXT-X-STREAM-INF` entry: (AAC or unknown audio, bandwidth), address, audio group, subtitle group.
-type Variant = ((bool, u64), String, Option<String>, Option<String>);
-/// A variant whose address is on the next line: (rank, audio group, subtitle group).
-type VariantInfo = ((bool, u64), Option<String>, Option<String>);
+type Variant = ((bool, u64), String, Option<String>, Option<String>, Option<String>);
+/// The VIDEO group links named camera angles to the same audio and captions.
+type VariantInfo = ((bool, u64), Option<String>, Option<String>, Option<String>);
 
 /// Parses a playlist. For a master playlist, `variant` names the variant to
 /// take (else the best one), and `audio_langs` the audio languages to choose first.
@@ -1091,6 +1123,7 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
 
     let mut variants: Vec<Variant> = Vec::new();
     let mut pending_variant: Option<VariantInfo> = None;
+    let mut angles: Vec<(String, String)> = Vec::new();
     // Renditions with their own playlist: (audio, group, track).
     let mut renditions: Vec<(bool, String, Track)> = Vec::new();
     let mut media = MediaPlaylist { source: base.to_string(), ..Default::default() };
@@ -1120,10 +1153,17 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
             // AAC audio joins into MP4 and TS alike; AC-3/E-AC-3 variants come second.
             let codecs = attr_value(attrs, "CODECS").unwrap_or_default().to_ascii_lowercase();
             let aac = !(codecs.contains("ac-3") || codecs.contains("ec-3")) || codecs.contains("mp4a");
-            pending_variant = Some(((aac, bandwidth), attr_value(attrs, "AUDIO"), attr_value(attrs, "SUBTITLES")));
+            pending_variant =
+                Some(((aac, bandwidth), attr_value(attrs, "AUDIO"), attr_value(attrs, "SUBTITLES"), attr_value(attrs, "VIDEO")));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
             let kind = attr_value(attrs, "TYPE").unwrap_or_default().to_ascii_uppercase();
-            if let (true, Some(uri)) = (kind == "AUDIO" || kind == "SUBTITLES", attr_value(attrs, "URI")) {
+            if kind == "VIDEO" {
+                if let (Some(group), Some(uri)) = (attr_value(attrs, "GROUP-ID"), attr_value(attrs, "URI")) {
+                    if !uri.is_empty() {
+                        angles.push((group, base.join(&uri)?.to_string()));
+                    }
+                }
+            } else if let (true, Some(uri)) = (kind == "AUDIO" || kind == "SUBTITLES", attr_value(attrs, "URI")) {
                 let yes = |key: &str| attr_value(attrs, key).is_some_and(|d| d.eq_ignore_ascii_case("YES"));
                 let track = Track {
                     name: attr_value(attrs, "NAME").unwrap_or_default(),
@@ -1138,6 +1178,25 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
         } else if let Some(n) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             sequence = n.trim().parse().map_err(|_| "Invalid HLS media sequence")?;
             media.sequence = Some(sequence);
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-SKIP:") {
+            if media.partial.skipped || !media.segments.is_empty() || !media.partial.groups.is_empty() {
+                return Err("Misplaced HLS delta update.".into());
+            }
+            let skipped: u64 = attr_value(attrs, "SKIPPED-SEGMENTS").and_then(|n| n.parse().ok()).ok_or("Invalid HLS delta update.")?;
+            sequence = sequence.checked_add(skipped).ok_or("Invalid HLS delta sequence.")?;
+            media.sequence = Some(sequence);
+            media.partial.skipped = true;
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-PART-INF:") {
+            media.partial.target_ms = partial::milliseconds(attrs, "PART-TARGET")?;
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-PART:") {
+            // AES-128 applies to the complete parent. Wait for that resource
+            // rather than treating a partial ciphertext as a whole segment.
+            if key.is_some() {
+                continue;
+            }
+            media.apply_map(&mut pending_map, &mut discontinuity)?;
+            media.partial.add(media.segments.len(), attrs, base)?;
+            media.sequence.get_or_insert(0);
         } else if let Some(n) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
             media.target_seconds = n.trim().parse().unwrap_or(0);
         } else if let Some(n) = line.strip_prefix("#EXTINF:") {
@@ -1172,30 +1231,15 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
             pending_range = Some(spec.to_string());
         } else if line.starts_with('#') {
             continue;
-        } else if let Some((rank, audio_group, subtitle_group)) = pending_variant.take() {
-            variants.push((rank, base.join(line)?.to_string(), audio_group, subtitle_group));
+        } else if let Some((rank, audio_group, subtitle_group, video_group)) = pending_variant.take() {
+            variants.push((rank, base.join(line)?.to_string(), audio_group, subtitle_group, video_group));
         } else {
             let url = base.join(line)?.to_string();
             let byte_range = pending_range.take().map(|r| parse_byte_range(&r, next_offset).ok_or("Invalid segment range")).transpose()?;
             if let Some((offset, len)) = byte_range {
                 next_offset = offset.checked_add(len).ok_or("Invalid segment range")?;
             }
-            let index = media.segments.len();
-            if discontinuity && pending_map.is_none() {
-                pending_map = media.map_at(index).cloned();
-            }
-            if let Some(map) = pending_map.take() {
-                if index == 0 {
-                    media.begins_section = discontinuity;
-                    media.init = Some(map);
-                } else if discontinuity || media.map_at(index) != Some(&map) {
-                    if media.map_changes.len() >= 4096 {
-                        return Err("This HLS playlist has too many initialization sections.".into());
-                    }
-                    media.map_changes.insert(index, map);
-                }
-            }
-            discontinuity = false;
+            media.apply_map(&mut pending_map, &mut discontinuity)?;
             media.segments.push(HlsSegment { url, byte_range, key: key_for(&key, sequence) });
             media.durations_ms.push(std::mem::take(&mut segment_ms));
             sequence = sequence.checked_add(1).ok_or("Invalid segment sequence")?;
@@ -1208,8 +1252,19 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
     }
     // The variant asked for (the same address, or the same without the query), else the best.
     let plain = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_string();
+    let angle = variant.and_then(|want| {
+        let (group, url) = angles.iter().find(|(_, url)| url == want)?;
+        let owner = variants.iter().find(|v| v.4.as_ref() == Some(group))?;
+        Some((owner, url))
+    });
     let chosen = variant
-        .and_then(|want| variants.iter().find(|v| v.1 == want).or_else(|| variants.iter().find(|v| plain(&v.1) == plain(want))))
+        .and_then(|want| {
+            variants
+                .iter()
+                .find(|v| v.1 == want)
+                .or_else(|| angle.map(|a| a.0))
+                .or_else(|| variants.iter().find(|v| plain(&v.1) == plain(want)))
+        })
         .or_else(|| variants.iter().fold(None, |best: Option<&Variant>, v| if best.is_none_or(|b| v.0 > b.0) { Some(v) } else { best }))
         .ok_or("The master playlist has no variant")?;
     let in_group = |audio: bool, group: &Option<String>| -> Vec<Track> {
@@ -1224,7 +1279,8 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
     };
     let tracks = StreamTracks { audio: in_group(true, &chosen.2), subtitles: in_group(false, &chosen.3), ..Default::default() };
     let audio = tracks::choose_audio(&tracks.audio, audio_langs).map(|t| t.url.clone());
-    Ok(Playlist::Master { video: chosen.1.clone(), audio, tracks })
+    let video = angle.map(|(_, url)| url).unwrap_or(&chosen.1).clone();
+    Ok(Playlist::Master { video, audio, tracks })
 }
 
 #[cfg(test)]

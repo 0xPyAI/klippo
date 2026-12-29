@@ -371,20 +371,38 @@ starts a new recording near the current broadcast position. YouTube live
 recording through the bundled player integration requires an accessible
 HLS playlist. Live SABR and DRM-protected broadcasts are unsupported.
 
-Live DASH requires one continuous period and a usable segment window.
-Klippo can follow a segment timeline, a timed segment list or numbered
-segments with a duration and an availability start time. Video and audio
-share a single manifest update. A finished manifest ends the recording.
-Changes of period, format or track can end it early.
+With desktop build `2026122904`, **low-latency HLS** can record completed
+parts before a full segment arrives. Klippo skips preload hints. If parts
+are missing, it can use the full segment when published. **Stop & save**
+keeps completed parts. AES-128 streams wait for complete segments.
+For a copied HLS link, Klippo drops the specific update number and skip
+instructions so it can request the full playlist on each refresh.
+
+**Live DASH** needs a segment timeline, a timed list or numbered segments
+with a duration and an availability start time. Klippo reads one manifest
+update for both video and audio. Build `2026122904` can follow consecutive
+periods even when the segment numbers, timestamps or track IDs restart.
+The periods need clear boundaries, compatible codecs and resolution, and
+a consistent audio language and role. **FFmpeg** joins the local sections.
+A finished manifest ends the recording. A gap or incompatible change can
+end it early with a warning.
 
 ### Record one player
 
-In extension build `2026122903`, play a video you have permission to save.
+In extension build `2026122904`, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
 The surrounding page, other players and browser notifications stay out
-of the WebM. Recording happens in real time.
+of the WebM. Recording happens in real time. This also works with a
+worker-backed video player when your browser exposes its capture tracks.
+
+**Canvas playback** has a separate control. Choose **Klippo Integration >
+Select a canvas** and point to it within 30 seconds, or hold **Shift** and
+move the pointer over it. Select **Record this canvas > Start recording**.
+Canvas recordings are video only, up to 30 frames per second. For sound,
+use [Record a tab](#record-a-browser-tab). Browser restrictions can prevent
+capture. Klippo excludes protected playback and device or call streams.
 
 Keep the page open. Playback pauses also pause the recording. **Pause**
 lets you skip a portion manually. Select **Stop and save** to finish.
@@ -507,12 +525,19 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122903`. The **1.9.4 installer and release ZIPs** include
+uses build `2026122904`. The **1.9.4 installer and release ZIPs** include
 an older extension. Reload the updated extension and refresh existing
 video tabs. The new browser controls work with the 1.9.4 desktop app.
-**HLS variable imports, HLS with changing initialization files, multi-period
-DASH and live DASH need the corresponding updated desktop build.**
+**HLS variable imports, changing initialization files and advanced DASH
+features need an updated desktop app.** Build `2026122904` adds low-latency
+HLS parts, named HLS cameras in the desktop picker and recording across
+multiple live DASH periods.
 
+- When an HLS master offers multiple camera angles, choose the camera by
+  name and quality. Klippo keeps the associated audio group. If the player
+  renews a signed master or media link, the extension updates matching
+  choices and rejects obsolete ones. Play the video again if the site
+  has not issued a replacement.
 - HLS playlists can define names and values, read query parameters and
   import values into child playlists. Signed addresses use the final
   playlist location after redirects. When the initialization file changes
@@ -537,7 +562,8 @@ DASH and live DASH need the corresponding updated desktop build.**
 - **Before playback**, open **Klippo Integration** and enable **Show media**.
   Klippo can find video links in page and iframe metadata, JSON player
   settings and eligible GET or POST player responses, including nested
-  lesson and GraphQL results. Klippo reads the response without replaying
+  lesson and GraphQL results such as `getLesson`, `getVideo` and
+  `lessonById`. Klippo reads the response without replaying
   a form or sending its body to the desktop app. Choose **Check** beside
   **From page** or **Embedded player**, review the result and choose
   **Download**. Checks omit cookies and refuse redirects. A check
@@ -549,14 +575,16 @@ DASH and live DASH need the corresponding updated desktop build.**
   link again. The chosen media still needs a working download address.
 - On pages with several videos, hover over the one you want. The bar
   matches observed segments to HLS variables and DASH templates or lists.
+  It can follow cloned Fetch responses and streamed chunks into the player.
   A shared intro or advertisement cannot decide which playlist to save.
   If several players could own a stream, review the choice or play a
   little longer. **Show media** lists the whole tab.
 - The extension checks MP4 and WebM headers in player responses, including
   unnamed addresses and `.php`, `.bin` or `.dat` endpoints. It can recognize
-  large MP4 boxes and combine separate header and index observations for
-  the same file. Audio matching checks the frame, name, duration, container
-  and any conflicting lesson or asset IDs.
+  large leading MP4 indexes and padding up to a 4 MiB inspection limit,
+  and combine separate header and index observations for the same file.
+  Audio matching checks the frame, name, duration, container and any
+  conflicting lesson, recording, course, file or asset IDs.
 - Choose **Save local video** for a complete, unprotected MP4 or WebM held
   in a page's `blob:` URL or embedded as a Base64 `data:` URL (up to 64 MiB
   decoded for inline files). Streaming buffers still require a matching
@@ -1158,12 +1186,14 @@ instead of doing them.
   ranges, interrupted transfers and disguised HTML sign-in pages.
 - [Extension tests](extension/README.md#tests) exercise browser transfers,
   retry and resume, popup controls, presets, player matching, local files,
-  nested player responses, split MP4 ranges, player and tab recording,
+  nested player responses, signed link renewal, split MP4 ranges,
+  worker, canvas and tab recording,
   canceled saves and disk writes beyond the memory limit.
 - The Rust media tests serve local HLS and DASH fixtures. With FFmpeg
   and FFprobe available, they verify audio and video across separate DASH
   periods, across HLS initialization changes and after the final live
-  manifest update.
+  manifest update. Tests compare the saved bytes when HLS parts repeat,
+  expire or get replaced by a complete segment.
 - `tests/manager_bridge.rs`: the window's download supervisor without a
   window: live speed, pause, resume, delete, restart of the same item, probe,
   HLS, live recording and chapter export. The media tests use local synthetic
@@ -1202,7 +1232,8 @@ src/
     rate_limiter.rs       token bucket (per file and shared)
     hls.rs                M3U8 grabber
     hls/live.rs           live HLS and DASH recording
-    hls/periods.rs        local assembly of finished DASH periods
+    hls/partial.rs        low-latency HLS parts and byte ranges
+    hls/periods.rs        local assembly of DASH periods and HLS sections
     hls/variables.rs      HLS definitions and imports
     video/                link inspection, format selection, stream revisions and local media processing
     video/chapters.rs     chapter selection and clip export with FFmpeg

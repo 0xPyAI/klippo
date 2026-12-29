@@ -475,3 +475,16 @@ test("same-folder players pair only their identified audio, even with equal dura
     assert.equal((await download(v2.url)).audio_url, a2.url);
   }
 });
+
+test("recording, course and file identities cannot be overridden by equal track durations", async () => {
+  for (const id of ["recordingId", "course_id", "file-id", "moduleId", "resourceId", "objectId", "entry_id", "id", "v"]) {
+    const { media, row, download } = session();
+    const v = root + "video.mp4?" + id + "=A&sig=one", a = root + "audio.m4a?" + id + "=B&sig=two";
+    media.push({ key: v, url: v, kind: "file", mime: "video/mp4", hasAudio: false, duration: 12, size: 800000, frames: [0] },
+      { key: a, url: a, kind: "file", mime: "audio/mp4", hasAudio: true, duration: 12, size: 100000, frames: [0] });
+    assert.equal(row(v).size, 800000, id);
+    assert.equal((await download(v)).audio_url, "", id);
+    media[1].url = a.replace("=B", "=A");
+    assert.equal(row(v).size, 900000, id);
+  }
+});

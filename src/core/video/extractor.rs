@@ -45,6 +45,7 @@ fn format(f: &Value, base: &Url, duration_ms: u64) -> Option<(Variant, bool)> {
         Variant {
             url: address.into(),
             language: field(f, "language").to_owned(),
+            angle: String::new(),
             ext: ext.into(),
             height: f["height"].as_u64().unwrap_or(0).min(32768) as u32,
             bandwidth,

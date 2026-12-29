@@ -152,8 +152,8 @@ async function panel({ players = [], videos = [], resources = [], items = [], co
     main: buttons.children[0], close: buttons.children[1], record: buttons.children[2], rows: () => menu.children.slice(1),
     visible: () => bar.style.display === "block",
     update(next) { receive({ type: "klippo-media", items: next }); tick(); },
-    hover(x = 100, hit = document) {
-      const point = { clientX: x, clientY: 100, composedPath: () => [hit, document] };
+    hover(x = 100, hit = document, extra = {}) {
+      const point = { clientX: x, clientY: 100, composedPath: () => [hit, document], ...extra };
       document.fire("pointerover", hit, point);
       document.fire("pointermove", hit, point);
       tick();

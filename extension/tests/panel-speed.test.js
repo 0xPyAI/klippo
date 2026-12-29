@@ -3,44 +3,65 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { EXTENSION, loadBackground, sleep } = require("./harness");
+const { EXTENSION, loadBackground } = require("./harness");
 
 const file = (url, size = 5 * 1024 * 1024) => ({ key: url, url, kind: "file", mime: "video/mp4", size, referer: "", name: "", time: Date.now() });
 
+// Run only the background page's timers on a local clock. OS scheduling
+// otherwise turns twenty 20 ms sleeps into a much longer stream burst.
+function timedBackground() {
+  const bg = loadBackground(), timers = new Set();
+  let now = Date.now();
+  bg.context.Date = class extends Date { static now() { return now; } };
+  bg.context.setTimeout = (callback, ms = 0) => {
+    const task = { callback, at: now + ms };
+    timers.add(task);
+    return task;
+  };
+  bg.context.clearTimeout = timer => timers.delete(timer);
+  bg.advance = ms => {
+    const end = now + ms;
+    for (;;) {
+      const next = [...timers].sort((a, b) => a.at - b.at)[0];
+      if (!next || next.at > end) break;
+      now = next.at;
+      timers.delete(next);
+      next.callback();
+    }
+    now = end;
+  };
+  return bg;
+}
+
 test("the first stream goes to the page at once", async () => {
-  const bg = loadBackground();
-  const start = Date.now();
+  const bg = timedBackground();
   await bg.context.addMedia(7, file("https://cdn.example.com/a.mp4"));
-  await sleep(40);
-  assert.equal(bg.sent(7).length, 1);
-  assert.ok(bg.sent(7)[0].time - start < 40, "no wait before the first list");
+  bg.advance(0);
+  assert.equal(bg.sent(7).length, 1, "no wait before the first list");
 });
 
 test("a burst of new streams does not hold the list back", async () => {
-  const bg = loadBackground();
+  const bg = timedBackground();
   await bg.context.addMedia(7, file("https://cdn.example.com/first.mp4"));
-  await sleep(10);
-  // One new stream each 20 ms for 400 ms. A timer that restarts at each
-  // change sent nothing until the burst ended.
+  bg.advance(10);
+  // Check both edges of the 200 ms throttle, including its final update.
   for (let i = 0; i < 20; i++) {
     await bg.context.addMedia(7, file(`https://cdn.example.com/${i}.mp4`));
-    await sleep(20);
+    bg.advance(20);
+    assert.equal(bg.sent(7).length, 1 + Math.floor((10 + (i + 1) * 20) / 200));
   }
-  const during = bg.sent(7).length;
-  assert.ok(during >= 2, `lists sent during the burst: ${during}`);
-  assert.ok(during <= 4, `at most one list in 200 ms: ${during}`);
-  await sleep(250);
-  const last = bg.sent(7).at(-1).args[1].items;
-  assert.equal(last.length, 21, "the last list has every stream");
+  assert.deepEqual(bg.sent(7).map(m => m.args[1].items.length), [1, 11, 21]);
+  bg.advance(250);
+  assert.equal(bg.sent(7).length, 3, "no extra list after the burst");
 });
 
 test("the same file again sends no new list", async () => {
-  const bg = loadBackground();
+  const bg = timedBackground();
   for (let i = 0; i < 10; i++) {
     await bg.context.addMedia(7, file("https://cdn.example.com/a.mp4"));
-    await sleep(25);
+    bg.advance(25);
   }
-  await sleep(250);
+  bg.advance(250);
   assert.equal(bg.sent(7).length, 1);
 });
 

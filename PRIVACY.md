@@ -27,7 +27,9 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   references to media sources created by web workers to match a player
   to its stream. Automatic detection never starts tab sharing or recording.
   The extension can match a Blob or media buffer to a player request using
-  local object references and the player's selected source. It can check a
+  local object references and the player's selected source. This includes
+  cloned Fetch responses and chunks returned by a stream reader. The
+  matching step uses weak references to these objects. It can check a
   local Blob or inline Base64 video's header and index to see whether
   the browser can save it as a complete file. Base64 video is decoded
   locally in the frame. These bytes do not go through page events or
@@ -45,10 +47,15 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   event that other scripts on that page can observe. Klippo excludes key
   URLs and license data from this event. It stores the resulting media
   entries in browser session storage when available. It does not save
-  raw playlist bodies.
+  raw playlist bodies. For low-latency HLS the page event reports part
+  durations without the part addresses. Private initialization queries
+  stay in the page. For up to 32 playlists, the page reader can compare
+  consecutive initialization declarations to detect a header change.
 - samples from eligible binary GET responses, including unnamed addresses
   and endpoints such as `.php`, `.bin` and `.dat`. The page reader inspects
-  up to 64 KiB at the start and at a trailing MP4 index. It can match
+  up to 64 KiB at the start and at a trailing MP4 index. When a leading
+  MP4 index or padding box declares a larger size, the reader can extend
+  its initial sample up to 4 MiB. It can match
   separate ranges by address, size and an available ETag or modification
   time. Up to eight pending entries per frame can hold an offset or
   64 KiB of a suffix in memory. Entries expire on the next range check
@@ -80,7 +87,14 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 **Start recording** to capture the chosen player's video and optional
 audio. This does not share the tab. The player recorder excludes
 protected playback, cameras and calls supplied as live media streams.
-It stops when the selected source changes.
+This includes supported video players backed by a web worker. A change
+of player source ends the clip.
+
+**Optional canvas recording.** Choose **Select a canvas** in the extension
+and point to a canvas within 30 seconds, or hold Shift while pointing to it.
+Only **Record this canvas** followed by **Start recording** starts capture.
+The recording contains pixels from that canvas without sound. Klippo never
+requests microphone or camera access. The browser can block canvas capture.
 
 **Optional tab recording.** Choosing **Record a tab** opens a separate
 extension page. You select a browser tab in the browser's sharing picker.
@@ -90,7 +104,7 @@ rejects window and screen shares and never requests your microphone or
 camera. A shared page can itself display sensitive information or play
 a call. Check the preview before recording.
 
-Both recorders keep unsaved chunks in memory by default and stop at about
+All recording modes keep unsaved chunks in memory by default and stop at about
 512 MiB. If you choose **Write to disk while recording**, Klippo can
 write to a file you select at Start. When the browser has no supported
 file picker, the tab recorder can use temporary storage private to the

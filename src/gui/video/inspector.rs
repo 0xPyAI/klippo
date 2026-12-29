@@ -332,7 +332,8 @@ fn label(v: &Variant) -> String {
         "Original".into()
     };
     let bitrate = if v.bandwidth > 0 { format!(" · {} kb/s", v.bandwidth / 1000) } else { String::new() };
-    format!("{quality} · {}{bitrate}", v.ext.to_ascii_uppercase())
+    let angle = if v.angle.is_empty() { String::new() } else { format!("{} · ", v.angle) };
+    format!("{angle}{quality} · {}{bitrate}", v.ext.to_ascii_uppercase())
 }
 
 fn row_ui(ui: &mut Ui, row: &mut Row, app: &KlippoApp, private: bool, style: video::PlaylistNames) {

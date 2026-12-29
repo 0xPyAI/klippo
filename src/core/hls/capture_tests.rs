@@ -58,6 +58,29 @@ async fn dash_rotating_links_record_once_then_finish_on_static_snapshot() {
 }
 
 #[tokio::test]
+async fn live_dash_gaps_or_incompatible_periods_preserve_the_completed_prefix() {
+    let first = window("dynamic", 0, "a");
+    let next = String::from_utf8(window("static", 0, "b")).unwrap();
+    let next = next.replace("id=\"lesson\"", "id=\"next\" start=\"PT2S\"");
+    for changed in [next.replace("PT2S", "PT8S"), next.replace("720", "480"), next.replace("next", "lesson")] {
+        let (root, server) = serve(HashMap::from([
+            ("/live.mpd", vec![first.clone(), changed.into_bytes()]),
+            ("/0.m4s?v=a", vec![b"one".to_vec()]),
+            ("/10.m4s?v=a", vec![b"two".to_vec()]),
+        ]))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = HLSGrabber::new(&format!("{root}/live.mpd"), dir.path().join("show.ts"), 2);
+        job.set_ts_to_mp4(false);
+        job.set_record_live(true);
+        let saved = timeout(Duration::from_secs(6), job.run()).await.unwrap().unwrap();
+        server.abort();
+        assert_eq!(fs::read(saved).unwrap(), b"onetwo");
+        assert!(job.take_notes().iter().any(|s| s.contains("Recording ended early") && s.contains("DASH")));
+    }
+}
+
+#[tokio::test]
 async fn live_dash_needs_explicit_recording_and_stop_keeps_complete_parts() {
     let (root, server) = serve(HashMap::from([
         ("/live.mpd", vec![window("dynamic", 20, "a")]),
@@ -213,17 +236,51 @@ async fn live_dash_records_video_and_audio_from_one_snapshot_and_finishes_playab
         <AdaptationSet mimeType="video/mp4"><Representation id="v" height="108"/></AdaptationSet>
         <AdaptationSet mimeType="audio/mp4"><Representation id="a" lang="en"/></AdaptationSet></Period></MPD>"#;
     files.insert("/live.mpd", vec![xml.as_bytes().to_vec(), xml.replace("dynamic", "static").into_bytes(), vec![]]);
+    // Two independent clocks reset to the same tick, using the same URLs.
+    // The first period drops out before the final static refresh.
+    let period = xml.split_once("<Period>").unwrap().1.split_once("</Period>").unwrap().0;
+    let one = format!(r#"<Period id="first" start="PT0S" duration="PT1S">{period}</Period>"#);
+    let two = format!(r#"<Period id="second" start="PT1S" duration="PT1S">{period}</Period>"#);
+    let live = |body: &str| format!(r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S">{body}</MPD>"#).into_bytes();
+    let both = live(&format!("{one}{two}"));
+    let end = format!("<MPD>{two}</MPD>").into_bytes();
+    files.insert("/overlap.mpd", vec![live(&one), both.clone(), end.clone()]);
+    files.insert("/combined.mpd", vec![both, end.clone()]);
+    files.insert("/slide.mpd", vec![live(&one), end]);
     let (root, server) = serve(files).await;
     let mut job = HLSGrabber::new(&format!("{root}/live.mpd"), dir.path().join("concert.ts"), 2);
     job.set_record_live(true);
     let output = timeout(Duration::from_secs(8), job.run()).await.unwrap().unwrap();
-    server.abort();
     assert_eq!(output, dir.path().join("concert.mp4"));
     assert_eq!(job.progress.bytes.load(Ordering::Relaxed), bytes);
     assert!(job.take_notes().is_empty());
     let mut check = tools::command("", "ffmpeg").unwrap();
     check.args(["-v", "error", "-nostdin", "-xerror", "-i"]).arg(output).args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"]);
     tools::capture(&mut check, 512, 15, "check both tracks").await.unwrap();
+
+    for kind in ["overlap", "combined", "slide"] {
+        let mut job = HLSGrabber::new(&format!("{root}/{kind}.mpd"), dir.path().join(format!("{kind}.mp4")), 2);
+        job.set_record_live(true);
+        let output = timeout(Duration::from_secs(10), job.run()).await.unwrap().unwrap();
+        assert_eq!(job.take_notes(), Vec::<String>::new(), "{kind}");
+        assert_eq!(job.progress.bytes.load(Ordering::Relaxed), bytes * 2, "{kind}");
+        assert_eq!(job.progress.recorded_ms.load(Ordering::Relaxed), 2000, "{kind}");
+        if tools::locate("", "ffprobe").is_some() {
+            let mut cmd = tools::command("", "ffprobe").unwrap();
+            cmd.args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_type,duration,nb_read_frames", "-of", "json"])
+                .arg(output);
+            let data = tools::capture(&mut cmd, 4096, 10, "FFprobe").await.unwrap();
+            let metadata: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            for track in ["video", "audio"] {
+                let entry = metadata["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == track).unwrap();
+                assert!((entry["duration"].as_str().unwrap().parse::<f64>().unwrap() - 2.).abs() < 0.1, "{kind} {entry}");
+                if track == "video" {
+                    assert_eq!(entry["nb_read_frames"], "32");
+                }
+            }
+        }
+    }
+    server.abort();
 }
 
 #[test]
@@ -291,6 +348,8 @@ async fn hls_changed_headers_join_finished_and_live_video_with_one_continuous_au
     let first = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:40\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"one.init\"\n#EXTINF:1,\none.m4s\n";
     let last = format!("{first}#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"two.init\"\n#EXTINF:1,\ntwo.m4s\n#EXT-X-ENDLIST");
     files.insert("/show.m3u8", vec![last.as_bytes().to_vec()]);
+    let parts = first.replace("#EXTINF:1,\none.m4s", "#EXT-X-PART:DURATION=1,URI=\"one.m4s\"");
+    files.insert("/parts.m3u8", vec![parts.into_bytes(), last.as_bytes().to_vec()]);
     files.insert("/live.m3u8", vec![first.as_bytes().to_vec(), last.into_bytes()]);
     // A window can slide past the first section while the header bytes
     // stay identical. The discontinuity still resets the timestamps.
@@ -298,7 +357,7 @@ async fn hls_changed_headers_join_finished_and_live_video_with_one_continuous_au
     files.insert("/sliding.m3u8", vec![first.as_bytes().to_vec(), slid.as_bytes().to_vec()]);
     files.insert("/a.m3u8", vec![b"#EXTM3U\n#EXT-X-MAP:URI=\"a.init\"\n#EXTINF:2,\na.m4s\n#EXT-X-ENDLIST".to_vec()]);
     let (root, server) = serve(files).await;
-    for kind in ["show", "live", "sliding"] {
+    for kind in ["show", "live", "sliding", "parts"] {
         let mut job = HLSGrabber::new(&format!("{root}/{kind}.m3u8"), dir.path().join(format!("{kind}.mp4")), 2);
         job.set_audio_url(Some(format!("{root}/a.m3u8")));
         job.set_record_live(kind != "show");
@@ -317,4 +376,205 @@ async fn hls_changed_headers_join_finished_and_live_video_with_one_continuous_au
         }
     }
     server.abort();
+}
+
+#[test]
+fn camera_angle_uses_its_own_quality_group_and_matching_audio() {
+    let url = Url::parse("https://cdn.example/class/main.m3u8").unwrap();
+    let master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="low",NAME="Slides",URI="slides.m3u8?token=two"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Teacher",URI="teacher.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="b",NAME="Room",URI="room.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=40000,AUDIO="b",VIDEO="high"
+main-HD.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=10000,AUDIO="a",VIDEO="low"
+main-SD.m3u8"#;
+    let target = "https://cdn.example/class/slides.m3u8?token=two";
+    let Playlist::Master { video, audio, .. } = parse_playlist_with(master, &url, &[], Some(target)).unwrap() else { panic!() };
+    assert_eq!(video, target);
+    assert_eq!(audio.unwrap(), "https://cdn.example/class/teacher.m3u8");
+    let Playlist::Master { video, .. } = parse_playlist(master, &url).unwrap() else { panic!() };
+    assert!(video.ends_with("main-HD.m3u8"));
+}
+
+#[test]
+fn low_latency_ranges_are_bounded_and_distinct_from_regular_segment_ranges() {
+    let base = Url::parse("https://cdn.example/v.m3u8").unwrap();
+    let body = r#"#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-SKIP:SKIPPED-SEGMENTS=12
+#EXT-X-PART-INF:PART-TARGET=0.24
+#EXT-X-MAP:URI="init"
+#EXT-X-PART:DURATION=0.24,URI="part",BYTERANGE="100@300"
+#EXT-X-PART:DURATION=0.24,URI="part",BYTERANGE="150"
+#EXTINF:0.48,
+#EXT-X-BYTERANGE:250@300
+part
+#EXT-X-PART:DURATION=0.24,URI="new",GAP=YES
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI="not-yet"
+"#;
+    let p = media_playlist(body, &base).unwrap();
+    assert_eq!(p.sequence, Some(22));
+    assert_eq!(p.partial.target_ms, 240);
+    assert_eq!(p.durations_ms, [480]);
+    assert_eq!(p.segments[0].byte_range, Some((300, 250)));
+    assert_eq!(p.partial.groups[&0][1].segment.byte_range, Some((400, 150)));
+    assert_eq!(p.partial.groups[&1].len(), 1);
+    assert!(p.partial.groups[&1][0].gap);
+    for invalid in [
+        body.replace("100@300", "0@300"),
+        body.replace("100@300", "100"),
+        body.replace("DURATION=0.24", "DURATION=NaN"),
+        body.replace("SKIPPED-SEGMENTS=12", "SKIPPED-SEGMENTS=18446744073709551615"),
+        body.replace("URI=\"new\"", "URI=\"file:///test\""),
+    ] {
+        assert!(media_playlist(&invalid, &base).is_err());
+    }
+}
+
+const LL: &str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:30\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=0.1\n";
+
+#[tokio::test]
+async fn low_latency_stages_parts_once_across_repeats_delta_updates_and_complete_parents() {
+    let a = "#EXT-X-PART:DURATION=0.1,URI=\"a\",INDEPENDENT=YES\n";
+    let b = "#EXT-X-PART:DURATION=0.1,URI=\"b\"\n";
+    let c = "#EXT-X-PART:DURATION=0.1,URI=\"c\"\n";
+    let first = format!("{LL}{a}#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"future\"\n");
+    let second = format!("{LL}{a}{b}#EXTINF:0.2,\nfull1\n{c}").replace("URI=\"a\"", "URI=\"a?expired\"");
+    let end = format!("{LL}#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXTINF:0.2,\nfull2\n#EXTINF:0.2,\nfull3\n#EXT-X-ENDLIST");
+    let (root, server) = serve(HashMap::from([
+        ("/show.m3u8", vec![first.as_bytes().to_vec(), first.into_bytes(), second.into_bytes(), end.into_bytes()]),
+        ("/a", vec![b"first".to_vec()]),
+        ("/b", vec![b"second".to_vec()]),
+        ("/c", vec![b"partial".to_vec()]),
+        ("/full2", vec![b"third".to_vec()]),
+        ("/full3", vec![b"fourth".to_vec()]),
+    ]))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&format!("{root}/show.m3u8"), dir.path().join("show.ts"), 1);
+    job.set_ts_to_mp4(false);
+    job.set_record_live(true);
+    let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+    server.abort();
+    let bytes = fs::read(saved).unwrap();
+    assert_eq!(bytes, b"firstsecondthirdfourth", "{:?}", job.take_notes());
+    assert_eq!(job.progress.bytes.load(Ordering::Relaxed), bytes.len() as u64);
+    assert_eq!(job.progress.recorded_ms.load(Ordering::Relaxed), 600);
+    assert!(job.take_notes().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_before_full_segment_keeps_only_complete_parts_and_cancel_discards_all() {
+    for cancel in [false, true] {
+        let body = format!("{LL}#EXT-X-PART:DURATION=0.1,URI=\"a\"\n#EXT-X-PART:DURATION=0.1,URI=\"gap\",GAP=YES\n");
+        let (root, server) = serve(HashMap::from([("/live.m3u8", vec![body.into_bytes()]), ("/a", vec![b"complete".to_vec()])])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = HLSGrabber::new(&format!("{root}/live.m3u8"), dir.path().join("clip.ts"), 1);
+        job.set_ts_to_mp4(false);
+        job.set_record_live(true);
+        let control = job.control();
+        let progress = job.progress();
+        let record = tokio::spawn(async move { job.run().await });
+        timeout(Duration::from_secs(5), async {
+            while progress.done_parts.load(Ordering::Relaxed) == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if cancel {
+            control.cancel()
+        } else {
+            control.stop()
+        }
+        let result = timeout(Duration::from_secs(3), record).await.unwrap().unwrap();
+        server.abort();
+        if cancel {
+            assert!(result.unwrap_err().is::<DownloadStopped>());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        } else {
+            assert_eq!(fs::read(result.unwrap()).unwrap(), b"complete");
+            assert_eq!(progress.recorded_ms.load(Ordering::Relaxed), 100);
+        }
+    }
+}
+
+#[tokio::test]
+async fn completed_low_latency_tail_keeps_only_parts_without_a_parent() {
+    let full = "#EXT-X-PART:DURATION=0.1,URI=\"first\"\n#EXTINF:0.1,\nparent\n";
+    let tail = "#EXT-X-PART:DURATION=0.1,URI=\"second\"\n#EXT-X-PART:DURATION=0.1,URI=\"third\"\n";
+    let files = HashMap::from([
+        ("/complete.m3u8", vec![format!("{LL}{full}{tail}#EXT-X-ENDLIST").into_bytes()]),
+        ("/parts.m3u8", vec![format!("{LL}{tail}#EXT-X-ENDLIST").into_bytes()]),
+        ("/parent", vec![b"one".to_vec()]),
+        ("/second", vec![b"two".to_vec()]),
+        ("/third", vec![b"three".to_vec()]),
+    ]);
+    let (root, server) = serve(files).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, expected) in [("complete", "onetwothree"), ("parts", "twothree")] {
+        let mut job = HLSGrabber::new(&format!("{root}/{name}.m3u8"), dir.path().join(format!("{name}.ts")), 2);
+        job.set_ts_to_mp4(false);
+        let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+        assert_eq!(fs::read(saved).unwrap(), expected.as_bytes());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn expired_parts_wait_for_the_parent_and_delta_updates_keep_the_header() {
+    let init = "#EXT-X-MAP:URI=\"header\"\n";
+    let old = "#EXT-X-PART:DURATION=0.1,URI=\"expired\"\n";
+    let first = "#EXT-X-PART:DURATION=0.1,URI=\"a\"\n";
+    let end = format!("{LL}#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXTINF:0.2,\nfinal\n#EXT-X-ENDLIST");
+    let (root, server) = serve(HashMap::from([
+        (
+            "/live.m3u8",
+            vec![
+                format!("{LL}{init}{old}").into_bytes(),
+                format!("{LL}{init}{first}").into_bytes(),
+                format!("{LL}{init}{first}{old}#EXTINF:0.2,\nparent\n").into_bytes(),
+                end.into_bytes(),
+            ],
+        ),
+        ("/a", vec![b"unfinished".to_vec()]),
+        ("/header", vec![b"header-".to_vec()]),
+        ("/parent", vec![b"one".to_vec()]),
+        ("/final", vec![b"two".to_vec()]),
+    ]))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&format!("{root}/live.m3u8"), dir.path().join("test.ts"), 1);
+    job.set_ts_to_mp4(false);
+    job.set_record_live(true);
+    let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(fs::read(saved).unwrap(), b"header-onetwo");
+    assert_eq!(job.progress.recorded_ms.load(Ordering::Relaxed), 400);
+    assert!(job.take_notes().is_empty());
+}
+
+#[tokio::test]
+async fn copied_blocking_reload_requests_full_windows_without_rewriting_the_signature() {
+    let first = format!("{LL}#EXT-X-PART:DURATION=0.1,URI=\"one\"\n");
+    let end = format!("{LL}#EXTINF:0.1,\nparent\n#EXTINF:0.1,\ntwo\n#EXT-X-ENDLIST");
+    let (root, server) = serve(HashMap::from([
+        ("/show.m3u8?sig=a%2Bb+z&lang=ta", vec![first.into_bytes(), end.into_bytes()]),
+        ("/one", vec![b"one".to_vec()]),
+        ("/two", vec![b"two".to_vec()]),
+    ]))
+    .await;
+    let link = format!("{root}/show.m3u8?_HLS_msn=30&sig=a%2Bb+z&_HLS_part=1&lang=ta&_HLS_skip=v2");
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = HLSGrabber::new(&link, dir.path().join("live.ts"), 1);
+    job.set_ts_to_mp4(false);
+    job.set_record_live(true);
+    let saved = timeout(Duration::from_secs(5), job.run()).await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(fs::read(saved).unwrap(), b"onetwo");
+    assert!(job.take_notes().is_empty());
+    assert_eq!(playlist_url("https://cdn.test/list?_HLS_skip=YES#x"), "https://cdn.test/list#x");
+    let unrelated = "https://cdn.test/media?id=1&_HLS_part=custom&sig=a%2Bb+z";
+    assert_eq!(playlist_url(unrelated), unrelated);
 }

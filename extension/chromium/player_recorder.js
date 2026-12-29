@@ -1,21 +1,26 @@
 // Runs only in the extension's isolated world. A real click in the closed
 // panel opens these controls. A second real click starts the selected player.
-function createPlayerRecorder({ el, style, permitted, onChange }) {
+function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) {
   const output = globalThis.KlippoRecording;
-  let current, supported;
+  let current, supported, silent;
 
   function available(video) {
-    if (!video?.isConnected || video.tagName !== "VIDEO" || video.readyState < 1 ||
-        !video.currentSrc || video.srcObject || video.mediaKeys ||
-        !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc) ||
-        typeof (video.captureStream || video.mozCaptureStream) !== "function") return false;
+    if (!video?.isConnected || typeof (video.captureStream || video.mozCaptureStream) !== "function") return false;
+    if (video.tagName === "CANVAS") {
+      silent ??= !!output.mime(false);
+      return silent && video.width > 0 && video.height > 0 && permitted(video);
+    }
+    if (video.tagName !== "VIDEO" || video.readyState < 1 || video.mediaKeys ||
+        (video.srcObject ? !workerPlayer(video) : !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc))) return false;
     supported ??= !!output.mime(true);
     return supported && permitted(video);
   }
 
   function open(video, event) {
     if (!event?.isTrusted || current || !available(video)) return;
-    const source = video.currentSrc;
+    const canvas = video.tagName === "CANVAS";
+    const source = video.srcObject || video.currentSrc;
+    const readyTitle = canvas ? "Record this canvas" : "Record this player";
     const host = el("klippo-player-recorder");
     const panel = host.attachShadow({ mode: "closed" });
     style(panel);
@@ -25,7 +30,7 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
     const box = el("div", "wrap capture");
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-label", "Klippo player recording");
-    const title = el("strong", "", "Record this player");
+    const title = el("strong", "", readyTitle);
     const time = el("span", "clock");
     const header = el("div", "capture-head");
     header.append(title, time);
@@ -42,7 +47,9 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
       opts.append(row);
       return input;
     }
-    const sound = option("Include player audio", true);
+    // A canvas has no associated audio. Never mix in another player or
+    // request device audio in an attempt to supply a soundtrack.
+    const sound = !canvas && option("Include player audio", true);
     const disk = output.destination() === "direct" && option("Write to disk while recording", false);
     const primary = el("button", "primary");
     const pause = el("button", "");
@@ -53,14 +60,14 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
 
     let state, session;
     const running = () => state === "recording" || state === "paused";
-    const selected = () => video.currentSrc === source && available(video);
+    const selected = () => (video.srcObject || video.currentSrc) === source && available(video);
     const live = () => current === host;
     const valid = s => live() && session === s;
     function render(next, text) {
       state = next;
       box.setAttribute("data-state", state);
       const setup = state === "ready", saved = state === "saved", retry = state === "retry";
-      title.textContent = setup ? "Record this player" : state === "recording" ? "Recording player" :
+      title.textContent = setup ? readyTitle : state === "recording" ? (canvas ? "Recording canvas" : "Recording player") :
         state === "paused" ? "Recording paused" : state === "opening" ? "Choose a file" :
         retry ? "Your WebM is ready" : saved ? "Recording saved" : state === "error" ? "Recording stopped" : "Finishing…";
       message.textContent = text;
@@ -74,7 +81,8 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
     }
 
     function help() {
-      return "Only this video is recorded. " + (disk?.checked ?
+      const intro = canvas ? "Canvas video only. For sound, use Record a tab. " : "Only this video is recorded. ";
+      return intro + (disk?.checked ?
         "Pick a WebM file at Start and stop before leaving this page." :
         "Memory mode stops at about 512 MiB." + (disk ? "" : " For longer sessions, use Record a tab with disk mode."));
     }
@@ -211,7 +219,7 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
 
     function check(s) {
       if (!valid(s) || !running()) return;
-      if (video.mediaKeys) return protectedVideo();
+      if (video.mediaKeys || !permitted(video)) return protectedVideo();
       if (!selected() || !host.isConnected || video.ended) return changed();
       if (s.stream.getTracks().some(t => t.readyState !== "live" || !video.paused && t.muted)) {
         return stop("A required track is no longer available.");
@@ -221,8 +229,10 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
 
     async function start() {
       if (state !== "ready" || !selected()) return close();
-      if (video.paused || video.ended || video.readyState < 2) return render("ready", "Play the video first, then choose Start recording.");
-      const s = session = { parts: [], elapsed: 0, bytes: 0, name: output.name(), sound: sound.checked };
+      if (!canvas && (video.paused || video.ended || video.readyState < 2)) {
+        return render("ready", "Play the video first, then choose Start recording.");
+      }
+      const s = session = { parts: [], elapsed: 0, bytes: 0, name: output.name(), sound: !canvas && sound.checked };
       render("opening", "Preparing your recording…");
       let problem = "This browser cannot capture this player. Try Record a tab.";
       try {
@@ -233,8 +243,10 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
           s.disk = sink;
         }
         if (!selected() || video.paused || video.ended) return close();
-        problem = "This player does not allow video capture. Try Record a tab.";
-        s.stream = (video.captureStream || video.mozCaptureStream).call(video);
+        problem = canvas ? "This canvas does not allow capture. Check that its content can be recorded." :
+          "This player does not allow video capture. Try Record a tab.";
+        const capture = video.captureStream || video.mozCaptureStream;
+        s.stream = canvas ? capture.call(video, 30) : capture.call(video);
         const usable = t => t.readyState === "live" && !t.muted;
         if (!s.stream.getVideoTracks().some(usable)) throw Error();
         if (s.sound) {
@@ -284,6 +296,7 @@ function createPlayerRecorder({ el, style, permitted, onChange }) {
       } catch (error) {
         if (!valid(s)) return;
         cleanup();
+        if (error?.name === "SecurityError" && canvas) problem = "Browser privacy restrictions prevent recording this canvas.";
         render("ready", error?.name === "AbortError" ? "No file was chosen. Recording has not started." : problem);
       }
     }

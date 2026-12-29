@@ -158,12 +158,14 @@ DRM-protected video remains unsupported.
 
 ### Embedded video detection
 
-Build `2026122903` adds safer player and audio matching, inline video
-saving, [player recording](#record-one-player) and [disk recording](#recording-storage).
+Build `2026122904` improves audio matching, signed link renewal, HLS camera
+selection and video detection. It extends [player recording](#record-one-player)
+to worker-backed videos and [selected canvases](#record-a-canvas).
 Update the entire extension folder, including `recording.js` and
 `player_recorder.js`. The 1.9.4 desktop app can receive ordinary downloads.
-For HLS variable imports, HLS with changing initialization files, live DASH
-or DASH split across periods, use a desktop app built from the matching source.
+HLS variable imports, changing initialization files and live or multi-period
+DASH require an updated desktop app. Use desktop build `2026122904` or later
+for low-latency HLS parts and multiple live DASH periods.
 In Brave, visit `brave://extensions/`, reload **Klippo Integration**
 and refresh any video tabs you had open.
 
@@ -177,7 +179,8 @@ and refresh any video tabs you had open.
   and responding embedded players. It checks Open Graph, Twitter stream
   tags, JSON-LD `VideoObject.contentUrl`, JSON player settings and recent
   player API responses. This includes nested course and lesson fields,
-  GraphQL edges and nodes, and eligible JSON responses to GET and POST.
+  GraphQL edges, nodes and operations such as `getLesson`, `getVideo` and
+  `lessonById`, and eligible JSON responses to GET and POST.
   Only known media fields produce suggestions. Klippo never resubmits
   the POST request. Select **Check** next to **From page** or
   **Embedded player**. Klippo rechecks the source frame and tests the
@@ -189,10 +192,18 @@ and refresh any video tabs you had open.
   It can associate a player's Blob or media buffer with observed requests,
   read an existing player's source and compare duration and resolution
   across groups of qualities. It can follow HLS variable references,
-  DASH segment lists and common numbered or timed templates. A shared
+  DASH segment lists and common numbered or timed templates. Cloned
+  Fetch responses, byte arrays, stream readers, split streams and async
+  iterators can retain the association. If the player copies or transforms
+  the data, Klippo can lose that link and ask you to confirm. A shared
   intro or ad is ambiguous. Play into the main video for a unique match
   or check the choices before sending one. For the whole tab, turn on
   **Show media** in the toolbar popup.
+- **Renewed links.** When the player refreshes a master playlist, Klippo
+  replaces expired qualities, audio links and camera choices. A new signed
+  URL for the same media in the same frame can supersede an old one.
+  Klippo preserves the new signature as supplied by the site. If a selection
+  changes before you click, choose the current stream again.
 - **Temporary addresses.** If the browser offers a video context menu,
   right-click the actual video and select **Download with Klippo**.
   For a `blob:` video the command asks that player for the detected stream.
@@ -215,8 +226,9 @@ A resource observer watches for playlists that arrive after playback
 starts, including preloaded links. For a player that has no declared
 source, Klippo looks for one unambiguous playlist in the same frame.
 A video can use a `MediaSourceHandle` from a dedicated worker. That handle
-identifies a player but carries no download URL. Klippo still needs a
-matching HLS or DASH stream.
+identifies a player but carries no download URL. Downloading needs a
+matching HLS or DASH stream. If the browser supports player capture,
+[record the player](#record-one-player) directly even without a manifest.
 
 For eligible GET responses from Fetch or XMLHttpRequest, the extension
 can identify playlist contents even on an unnamed endpoint. It checks for
@@ -225,9 +237,11 @@ qualities, audio choices and timing from the player's original response.
 After redirects it resolves relative links from the final playlist address.
 
 For generic binary GET responses, Klippo checks unnamed addresses and
-common endpoints such as `.php`, `.bin` and `.dat`. It looks at up to
-64 KiB of the header and can also read a trailing MP4 index from a
-player-owned buffer, Blob or matching byte range. Extended 64-bit MP4
+common endpoints such as `.php`, `.bin` and `.dat`. It starts with up to
+64 KiB of the header. For a declared leading MP4 index or padding box,
+it can inspect up to 4 MiB in at most five extensions of that sample.
+It can also read a trailing MP4 index from a player-owned buffer,
+Blob or matching byte range. Extended 64-bit MP4
 box sizes are supported. Separate observations must match the signed
 address, file size and available validator in the same document. An
 initial browser response is required. No extra download is made.
@@ -239,7 +253,8 @@ a Fetch copy after 2.5 seconds. If the page reader cannot see a response,
 such as a native player or a request made inside a worker, Klippo can
 inspect a known playlist separately. That fallback stops at 8 MiB or 15
 seconds. A site can still refuse a second request. Reusing a playlist
-for detection does not renew expired links or save media segments.
+for detection cannot renew an expired link on its own. Refresh the
+player to get a replacement from the site.
 A stream can still appear without individual qualities.
 
 A `MediaSource` buffer, a camera and a WebRTC feed are not complete
@@ -254,7 +269,7 @@ and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/A
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122903`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
+`2026122904`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
 
@@ -427,6 +442,24 @@ content you can try [recording the tab](#record-a-tab). The player recorder
 excludes device and call streams, encrypted playback and sites excluded in
 the panel settings. It never starts tab sharing.
 
+### Record a canvas
+
+For permitted video rendered on an HTML canvas, open **Klippo Integration >
+Select a canvas**. Point to the canvas within 30 seconds. You can also
+hold **Shift** while moving the pointer over the canvas. Press **Esc** to
+cancel selection. No recording starts when you move the pointer.
+
+1. Select **Record this canvas**, then **Start recording**. For longer
+   clips, choose [disk mode](#recording-storage) before starting.
+2. Use **Pause**, **Resume** and **Stop and save** as for a video player.
+   The WebM contains only the selected canvas at up to 30 frames per
+   second. It has no audio. To include sound, use [Record a tab](#record-a-tab).
+
+The canvas must be visible and WebM must be enabled in **Web players**.
+Protected playback and camera or call streams in the same frame prevent
+selection. Browsers can block capture of cross-origin content. Replacing
+the canvas ends the clip.
+
 ### Record a tab
 
 For video you have permission to record, open **Klippo Integration >
@@ -497,12 +530,21 @@ saving the stream as MP4 can change the final size.
   become M4A. Other MPEG-TS codecs stay in `.ts`. Updated builds expand
   `#EXT-X-DEFINE` names, values and query parameters, including parent
   variables explicitly imported by a quality or audio playlist.
+  For `TYPE=VIDEO` groups, choose a named camera angle in the extension
+  or the updated desktop picker. Each camera keeps its associated audio.
   Starting with desktop build `2026122903`, a new `#EXT-X-MAP` or an
   initialization section following a discontinuity can start a new
   section. Each used header contributes to the byte-range estimate.
   **FFmpeg** joins compatible sections on disk. A recording that cannot
   be joined can leave separate files. Update the desktop app when the
   extension marks a stream unavailable.
+- With desktop build `2026122904`, low-latency HLS recording follows
+  completed `#EXT-X-PART` entries and byte ranges. Klippo ignores preload
+  hints, waits for full segments for AES-128 streams and uses the full
+  parent when parts are missing. **Stop & save** retains complete parts.
+  A playlist that ends with completed parts can include them in the saved
+  video. Klippo requests a full playlist without the changing `_HLS_msn`,
+  `_HLS_part` and `_HLS_skip` delivery parameters.
 - DASH manifests (`.mpd`) can offer both MP4 and WebM for a given height.
   Klippo pairs MP4 with compatible MP4 audio and WebM with WebM audio.
   A WebM preset falls back to MP4 if switching would lose the soundtrack.
@@ -515,7 +557,8 @@ saving the stream as MP4 can change the final size.
 - [Instagram Reels](#instagram-reels) can pair video and sound from different
   folders or servers when the tracks share a matching identifier.
 - For other split files, Klippo checks compatible containers, frame,
-  folder, track names, duration and lesson or asset identifiers.
+  folder, track names, duration and lesson, recording, file, course or
+  asset identifiers.
   Rotating signatures are ignored when comparing IDs. For example, `lesson-video.mp4`
   and `lesson-audio.m4a` can match. Conflicting names, a duration
   difference over a second or several ambiguous tracks prevent an
@@ -556,10 +599,13 @@ other players seek and play the sound correctly).
 
 ## Stream limits
 
-- Live recording needs an accessible HLS playlist or a single continuous
-  DASH period with a timed segment list, timeline or duration-based
-  template and availability start time. The bundled YouTube integration
-  uses HLS for live streams. Live SABR is unsupported.
+- Live recording needs an accessible HLS playlist or DASH with a timed
+  segment list, timeline or duration-based template and availability start
+  time. Consecutive live DASH periods require clear time boundaries and
+  compatible codecs, resolution, language and audio role. **FFmpeg** joins
+  their local files. If the stream skips a period or changes format,
+  Klippo keeps what it has recorded and warns you. The bundled YouTube
+  integration uses HLS for live streams. Live SABR is unsupported.
 - Klippo supports AES-128 HLS. It cannot save DRM-protected HLS
   (SAMPLE-AES, FairPlay), DRM-protected DASH or encrypted MP4 or WebM files.
 - Klippo prefers AAC audio. It can also join AC-3 and E-AC-3 audio in
@@ -584,10 +630,10 @@ quality and separate audio, including when the player or tab changes.
 The [capture tests](tests/capture-methods.test.js) exercise closed
 components, worker playback, late resources, playlist reuse and page
 suggestions without contacting a real video host. The [additional tests](tests/additional-capture.test.js)
-cover binary endpoints, byte ranges, nested JSON, inline files and
-shared intros. The [player recorder tests](tests/player-recording.test.js)
-and [tab recorder tests](tests/recorder.test.js) simulate player tracks,
-file pickers, disk writes and interrupted saves without sharing real tabs.
+cover binary endpoints, larger MP4 indexes, byte ranges, nested JSON,
+inline files, cloned responses, streaming readers and shared intros. The [player recorder tests](tests/player-recording.test.js)
+and [tab recorder tests](tests/recorder.test.js) simulate canvas selection,
+worker-backed players, player tracks, file pickers, disk writes and interrupted saves without sharing real tabs.
 
 The default is Chromium. To exercise the Firefox background script, set
 `KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running

@@ -75,6 +75,7 @@ function render(items) {
   latestItems = items;
   const protectedVideo = items.some(item => item.encrypted);
   byId("record").disabled = protectedVideo;
+  byId("canvas").hidden = byId("canvasHint").hidden = protectedVideo || tabId === null;
   byId("recordLabel").textContent = protectedVideo ? "Recording unavailable for protected video" : "Record a tab";
   const first = items[0];
   const seen = new Set(items.flatMap(i => [i.url, i.masterUrl, i.requestUrl]));
@@ -179,6 +180,17 @@ async function editPreset(reset) {
   byId("presets").open = false;
   render(response.items || []);
 }
+
+byId("canvas").addEventListener("click", async e => {
+  if (!e.isTrusted || byId("canvas").hidden || tabId === null) return;
+  try {
+    const result = await api.tabs.sendMessage(tabId, { type: "klippo-select-canvas" });
+    if (result?.ok) window.close();
+    else showError("Canvas recording is unavailable here. Check site exclusions, WebM and protected playback.");
+  } catch {
+    showError("Cannot select a canvas on this page. Reload the page and try again.");
+  }
+});
 
 byId("record").addEventListener("click", async () => {
   if (byId("record").disabled) return;

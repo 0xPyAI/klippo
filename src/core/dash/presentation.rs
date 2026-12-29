@@ -11,11 +11,30 @@ pub(super) struct Period {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Window {
+    /// A period can use different segment numbers, timestamps and track IDs
+    /// from its predecessor. Reset those cursors only at a proven boundary.
+    pub period: String,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub format: String,
     pub identity: String,
+    pub following: Vec<MediaPlaylist>,
     /// Timeline ticks are stable even if the server re-signs its URLs and
     /// resets startNumber on every update.
     pub starts: Vec<u64>,
     pub end: Option<u64>,
+}
+
+impl Window {
+    pub(crate) fn same_period(&self, next: &Self) -> bool {
+        self.period == next.period && self.start_ms == next.start_ms
+    }
+
+    pub(crate) fn immediately_precedes(&self, next: &Self) -> bool {
+        (self.period.is_empty() || self.period != next.period)
+            && self.start_ms < next.start_ms
+            && self.end_ms.is_some_and(|end| end.abs_diff(next.start_ms) <= 1)
+    }
 }
 
 const LIMIT: usize = 200_000;
@@ -29,19 +48,25 @@ impl Mpd {
             self.period_duration = self.duration;
             return Ok(self);
         }
-        if self.live && periods.len() > 1 {
-            return Err("Live DASH recording requires a single continuous period.".into());
-        }
+        let mut ids = std::collections::HashSet::new();
         let mut cursor = 0.;
         let mut complete = true;
         for i in 0..periods.len() {
             let start = periods[i].start.unwrap_or(cursor);
+            if self.live {
+                if !periods[i].id.is_empty() && !ids.insert(periods[i].id.clone()) {
+                    return Err("A live DASH period has a duplicate ID.".into());
+                }
+                if i > 0 && (periods[i - 1].duration.is_none() || (start - cursor).abs() > 0.001) {
+                    return Err("The live DASH periods have a missing or overlapping boundary.".into());
+                }
+            }
             let next = periods
                 .get(i + 1)
                 .and_then(|p| p.start)
                 .or_else(|| (i + 1 == periods.len() && self.duration > 0.).then_some(self.duration));
             let duration = periods[i].duration.or_else(|| next.map(|n| n - start));
-            if !start.is_finite() || duration.is_some_and(|s| !s.is_finite() || s < 0.) {
+            if !start.is_finite() || start < 0. || duration.is_some_and(|s| !s.is_finite() || s < 0. || (self.live && s == 0.)) {
                 return Err(INVALID.into());
             }
             periods[i].start = Some(start);
@@ -52,17 +77,35 @@ impl Mpd {
         if self.duration == 0. && complete {
             self.duration = cursor;
         }
+        // A future period can already be listed with its own template. Do
+        // not request its media until the presentation clock reaches it.
+        if let Some(now) = self.available_seconds.filter(|_| self.live) {
+            if let Some(i) = (1..periods.len()).find(|&i| periods[i].start.is_some_and(|start| start > now)) {
+                self.representations.truncate(periods[i].first);
+                periods.truncate(i);
+            }
+        }
         // Split from the end so the indexes into the parsed array stay valid.
         for (i, period) in periods.into_iter().enumerate().rev() {
             let duration = period.duration.unwrap_or(0.);
+            let start = period.start.unwrap_or(0.);
+            let available = self.available_seconds.map(|secs| (secs - start).max(0.));
+            let closed = !self.following.is_empty() || (duration > 0. && available.is_some_and(|v| v >= duration));
             if i == 0 {
                 self.period_duration = duration;
                 self.period_id = period.id;
-                self.available_seconds = self.available_seconds.map(|secs| (secs - period.start.unwrap_or(0.)).max(0.));
+                self.period_start = start;
+                self.period_closed = closed;
+                self.available_seconds = available;
             } else {
                 let representations = self.representations.split_off(period.first);
                 self.following.push(Self {
                     period_id: period.id,
+                    period_start: start,
+                    period_closed: closed,
+                    live: self.live,
+                    update_secs: self.update_secs,
+                    available_seconds: available,
                     duration,
                     period_duration: duration,
                     representations,
@@ -95,7 +138,35 @@ impl Mpd {
             .ok_or_else(|| INCOMPATIBLE.into())
     }
 
+    /// Retain one window per period, including on the final static update.
+    /// Flattening would make the next period's init look like another segment.
+    pub(crate) fn recording_playlist(&self, rep: &Representation) -> Result<MediaPlaylist, BoxError> {
+        let timed = |r: &Representation| r.template.is_some() || r.list.is_some();
+        if !timed(rep) {
+            return Err(NO_WINDOW.into());
+        }
+        let mut media = self.one_period(rep)?;
+        let mut count = media.segments.len();
+        let window = media.dash.as_mut().ok_or(NO_WINDOW)?;
+        for period in &self.following {
+            let selected = period.continuation(rep)?;
+            if !timed(selected) {
+                return Err(NO_WINDOW.into());
+            }
+            let next = period.one_period(selected)?;
+            count += next.segments.len();
+            if count > LIMIT || next.durations_ms.contains(&0) {
+                return Err(INVALID.into());
+            }
+            window.following.push(next);
+        }
+        Ok(media)
+    }
+
     pub(super) fn presentation_playlist(&self, rep: &Representation) -> Result<MediaPlaylist, BoxError> {
+        if self.live {
+            return self.recording_playlist(rep);
+        }
         let mut media = self.one_period(rep)?;
         if self.following.is_empty() {
             return Ok(media);
@@ -136,8 +207,16 @@ impl Mpd {
             return Err(INVALID.into());
         }
         let ms = |ticks| (ticks as f64 * 1000. / scale as f64).round() as u64;
+        let start_ms = (self.period_start * 1000.).round() as u64;
+        let offset = rep.template.as_ref().map(|t| t.offset).or_else(|| rep.list.as_ref().map(|l| l.offset)).unwrap_or(0);
+        let codec = rep.codecs.split('.').next().unwrap_or_default().to_ascii_lowercase();
         let mut window = Window {
-            identity: format!("{:?}", (&self.period_id, &rep.id, &rep.mime, &rep.codecs, &rep.lang, rep.height, scale)),
+            period: self.period_id.clone(),
+            start_ms,
+            end_ms: (self.period_duration > 0.).then(|| ((self.period_start + self.period_duration) * 1000.).round() as u64),
+            format: format!("{:?}", (rep.is_webm(), codec, &rep.lang, &rep.role, rep.width, rep.height)),
+            identity: format!("{:?}", (&rep.id, &rep.mime, &rep.codecs, scale, offset)),
+            following: Vec::new(),
             starts: Vec::new(),
             end: None,
         };
@@ -194,7 +273,10 @@ impl Mpd {
         } else {
             media.segments.push(segment("", None)?);
         }
-        media.dash = Some(window);
+        if window.end_ms.is_none() {
+            window.end_ms = window.end.and_then(|tick| tick.checked_sub(offset)).and_then(|t| start_ms.checked_add(ms(t)));
+        }
+        media.dash = Some(Box::new(window));
         Ok(media)
     }
 
@@ -207,7 +289,7 @@ impl Mpd {
         let scale = t.timescale as f64;
         if t.timeline.is_empty() {
             let d = t.duration.filter(|&d| d != 0).ok_or(INVALID)?;
-            let count = if self.live {
+            let count = if self.live && !self.period_closed {
                 (self.available_seconds.ok_or(NO_WINDOW)? * scale / d as f64).floor() as u64
             } else {
                 if self.period_duration <= 0. {
@@ -242,7 +324,7 @@ impl Mpd {
                 return Err(INVALID.into());
             } else if let Some(length) = list_len {
                 (length as u64).checked_sub(number - t.start_number).ok_or(INVALID)?
-            } else if self.live {
+            } else if self.live && !self.period_closed {
                 let now = (self.available_seconds.ok_or(NO_WINDOW)? * scale) as u64;
                 now.saturating_add(t.offset).saturating_sub(time) / d
             } else {
@@ -380,6 +462,41 @@ mod tests {
         assert_eq!(list.segments.len(), 32);
         assert_eq!(list.sequence, Some(469));
         assert!(list.segments.last().unwrap().url.ends_with("s-500.m4s"));
+    }
+
+    #[test]
+    fn live_periods_keep_separate_clocks_and_bound_completed_templates() {
+        let body = r#"<MPD type="dynamic"><Period id="a" start="PT100S">
+            <AdaptationSet mimeType="video/mp4"><SegmentTemplate media="a-$Number$.m4s" duration="2"/>
+            <Representation id="a" codecs="avc1.4d" height="720"/></AdaptationSet></Period>
+            <Period id="b" start="PT106S"><AdaptationSet mimeType="video/mp4">
+            <SegmentTemplate media="b-$Time$.m4s" timescale="10" presentationTimeOffset="30">
+            <SegmentTimeline><S t="30" d="10" r="1"/></SegmentTimeline></SegmentTemplate>
+            <Representation id="b" codecs="avc1.42" height="720"/></AdaptationSet></Period></MPD>"#;
+        let mut mpd = read(body);
+        let media = mpd.playlist(mpd.choose(None, &[]).unwrap().0).unwrap();
+        assert!(media.live);
+        assert!(media.period_ends.is_empty());
+        assert_eq!(media.segments.len(), 3);
+        let first = media.dash.unwrap();
+        let second = first.following[0].dash.as_deref().unwrap();
+        assert!(first.immediately_precedes(second));
+        assert_eq!(first.format, second.format);
+        assert_eq!(second.end_ms, Some(108_000));
+        assert_eq!(second.starts, [30, 40]);
+        assert!(first.following[0].live);
+        assert!(read(&body.replace("avc1.42", "hev1")).choose(None, &[]).is_err());
+        let base = Url::parse("https://media.example/live.mpd").unwrap();
+        for invalid in [
+            body.replace("PT106S", "PT99S"),
+            body.replace("start=\"PT106S\"", ""),
+            body.replace("id=\"b\"", "id=\"a\""),
+            body.replace("PT100S\"", "PT100S\" duration=\"PT7S\""),
+        ] {
+            assert!(inspect(&invalid, &base).is_err());
+        }
+        mpd.following[0].representations[0].template = None;
+        assert!(mpd.playlist(&mpd.representations[0]).is_err());
     }
 
     #[test]

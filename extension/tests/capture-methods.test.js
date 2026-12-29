@@ -617,3 +617,200 @@ test("DASH changes from live to finished or protected replace every stale qualit
     assert.deepEqual(downloads, []);
   }
 });
+
+test("a renewed master replaces signed video and audio, and stale rows cannot be handed off", async () => {
+  const { bg, handle, rows, downloads } = setup();
+  const body = sig => '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="lang",URI="audio.m3u8?sig=' + sig + '"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="lang"\nvideo.m3u8?sig=' + sig;
+  const submit = text => handle({ type: "player-playlist", url: master, request: master, text, observed: true });
+  await submit(body("one"));
+  const old = rows()[0];
+  await submit(body("two%2Babc+def"));
+  assert.equal(rows().length, 1);
+  assert.equal(rows()[0].url, new URL("video.m3u8?sig=two%2Babc+def", master).href);
+  assert.equal((await bg.context.downloadMedia(tab.id, old.key)).ok, false);
+  assert.equal((await bg.context.downloadMedia(tab.id, rows()[0].key)).ok, true);
+  assert.equal(downloads[0].url, rows()[0].url);
+  assert.equal(downloads[0].audio_url, new URL("audio.m3u8?sig=two%2Babc+def", master).href);
+  await submit(body("two%2Babc+def").split("\n").filter(l => !l.includes("TYPE=AUDIO")).join("\n"));
+  assert.doesNotMatch(rows()[0].text, /with audio/);
+});
+
+test("a fresh signed response retires only its previous file in the same frame", async () => {
+  const { bg, headers, rows, downloads } = setup();
+  const send = (sig, id, frameId = 0) => headers(file + "?asset=" + id + "&sig=" + sig, "video/mp4", { frameId });
+  send("before", 1);
+  send("before", 2);
+  send("elsewhere", 1, 9);
+  await settled();
+  send("after", 1);
+  await settled();
+  const old = file + "?asset=1&sig=before";
+  assert.equal(rows().length, 3);
+  assert.ok(rows().every(row => row.url !== old));
+  assert.equal((await bg.context.downloadMedia(tab.id, old)).ok, false);
+  assert.equal(downloads.length, 0);
+  send("before", 1);
+  await settled();
+  assert.equal(rows().length, 3);
+  assert.ok(rows().every(row => row.url !== old));
+  send("before", 1, 12);
+  await settled();
+  assert.deepEqual(plain(rows().find(row => row.url === old).frames), [12], "another frame can still own that URL");
+  bg.context.clearTab(tab.id);
+  assert.equal(bg.get("replaced.size"), 0);
+});
+
+test("updated live headers, sliding windows and partial-only playlists check the connected build", async () => {
+  const h = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9\n#EXT-X-MAP:URI="first.mp4"\n#EXTINF:4,\none.m4s';
+  for (const build of [2026122902, 2026122903, 2026122904]) {
+    for (const mode of ["split", "slide", "partial"]) {
+      const { bg, handle, rows } = setup({ api: {
+        "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: build }),
+      } });
+      const submit = text => handle({ type: "player-playlist", url: master, request: master, text, observed: true });
+      await submit(h);
+      const next = mode === "split" ? h + '\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="new.mp4"\n#EXTINF:4,\ntwo.m4s' :
+        mode === "slide" ? h.replace(":9", ":10").replace("first.mp4", "new.mp4") :
+        h.split("#EXTINF")[0] + '#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-PART:DURATION=0.5,URI="part.m4s"';
+      await submit(next);
+      const allowed = build >= (mode === "partial" ? 2026122904 : 2026122903);
+      assert.equal(rows()[0].disabled, !allowed, mode + build);
+      assert.equal((await bg.context.downloadMedia(tab.id, rows()[0].key)).ok, allowed);
+      if (mode === "slide") {
+        await submit(h);
+        assert.equal(bg.get("media").get(tab.id)[0].hlsSequence, 10);
+      }
+    }
+  }
+});
+
+test("multi-angle video keeps labels, inherited audio, variable addresses and the exact camera choice", async () => {
+  const body = '#EXTM3U\n#EXT-X-DEFINE:NAME="dir",VALUE="class"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",URI="sound.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="view",NAME="Speaker",DEFAULT=YES,AUTOSELECT=YES\n' +
+    '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="view",NAME="Slides",URI="{$dir}/slides.m3u8?sig=b%2Bt"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,VIDEO="view",AUDIO="sound",RESOLUTION=1280x720\nspeaker.m3u8';
+  const { bg, handle, rows, downloads } = setup();
+  const ui = await panel({ videos: [new Video({})], handle, resources: [loaded(master)] });
+  const { xhr } = pageWorld(undefined, connect(ui));
+  xhr.open("GET", master);
+  xhr.finish(body);
+  await settled();
+  assert.equal(rows().length, 2);
+  assert.match(rows()[0].text, /Speaker.*720p/);
+  const slides = rows().find(row => row.text.includes("Slides"));
+  assert.match(slides.text, /720p.*with audio/);
+  assert.equal((await bg.context.downloadMedia(tab.id, slides.key)).ok, true);
+  assert.equal(downloads[0].url, new URL("class/slides.m3u8?sig=b%2Bt", master).href);
+  assert.equal(downloads[0].audio_url, new URL("sound.m3u8", master).href);
+  assert.equal(downloads[0].master_url, master);
+});
+
+test("partial live requests share a playlist and keep private part and header queries out of messages", async () => {
+  const { bg, handle, rows } = setup({ api: {
+    "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: 2026122904 }),
+  } });
+  const first = master + "&_HLS_msn=9&_HLS_part=1&_HLS_skip=YES", next = master.replace("?", "?_HLS_msn=10&");
+  assert.equal(bg.context.mediaKey(master + "&_HLS_part=custom"), master + "&_HLS_part=custom");
+  const ui = await panel({ videos: [new Video({})], handle, resources: [loaded(first), loaded(next)] });
+  const { xhr, events } = pageWorld(undefined, connect(ui));
+  for (const [i, uri] of [first, next].entries()) {
+    xhr.open("GET", uri);
+    xhr.finish('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init?private=' + i + '"\n' +
+      '#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-PART:DURATION=0.5,URI="p.m4s?private=' + i + '"');
+    await settled();
+  }
+  assert.equal(events.length, 2);
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+  assert.equal(rows().length, 1);
+  assert.equal(rows()[0].url, master);
+  assert.equal(bg.get("media").get(tab.id)[0].hlsSections, true);
+  assert.equal(rows()[0].disabled, false);
+});
+
+test("multi-period live DASH needs a new enough desktop and timed compatible tracks", async () => {
+  const period = h => '<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><SegmentTemplate media="$Number$.m4s">' +
+    '<SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline></SegmentTemplate>' +
+    '<Representation height="' + h + '" bandwidth="500000"/></AdaptationSet></Period>';
+  const xml = '<MPD type="dynamic">' + period(720) + period(720) + '</MPD>';
+  const ok = await desktopDash(2026122904, xml);
+  assert.equal(ok.items[0].disabled, false);
+  assert.equal((await ok.download(ok.items[0].key)).sent.media.live, true);
+  for (const [version, body] of [[2026122903, xml], [2026122904, xml.replace('height="720"', 'height="480"')],
+    [2026122904, xml.replace(/<SegmentTemplate[^>]*>/, "")], [2026122904, xml.replace(' duration="PT2S"', "")]]) {
+    const result = await desktopDash(version, body);
+    assert.equal(result.items[0].disabled, true);
+    assert.equal((await result.download(result.items[0].key)).sent, undefined);
+  }
+});
+
+test("a complete HLS resource or final static DASH refresh clears a previous live capability warning", async () => {
+  const { handle, rows } = setup({ api: {
+    "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: 2026122903 }),
+  } });
+  const submit = (url, text) => handle({ type: "player-playlist", text, url, request: url, observed: true });
+  const header = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n";
+  await submit(master, header + '#EXT-X-PART:DURATION=1,URI="partial.m4s"');
+  assert.equal(rows()[0].disabled, true);
+  await submit(master, header + '#EXTINF:2,\ncomplete.m4s\n#EXT-X-ENDLIST');
+  assert.equal(rows()[0].disabled, false);
+  const url = "https://media.example.org/live.mpd";
+  const period = '<Period duration="PT2S"><AdaptationSet mimeType="video/mp4">' +
+    '<SegmentTemplate media="$Time$.m4s"><SegmentTimeline><S t="0" d="1"/></SegmentTimeline></SegmentTemplate>' +
+    '<Representation height="720"/></AdaptationSet></Period>';
+  const body = '<MPD type="dynamic">' + period + period + '</MPD>';
+  await submit(url, body);
+  assert.ok(rows().some(i => i.url === url && i.disabled));
+  await submit(url, body.replace("dynamic", "static"));
+  assert.ok(rows().some(i => i.kind === "dash" && !i.disabled && !i.text.includes("LIVE")));
+});
+
+test("a late Fetch or XHR response cannot undo a newer master or re-add its old audio", async () => {
+  for (const older of ["fetch", "xhr"]) {
+    const { bg, handle, rows, downloads } = setup();
+    const ui = await panel({ videos: [new Video({})], handle, resources: [loaded(master)] });
+    let resolve;
+    const main = pageWorld(() => new Promise(done => { resolve = done; }), connect(ui));
+    const body = token => '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="voice.m3u8?token=' + token + '"\n' +
+      '#EXT-X-STREAM-INF:BANDWIDTH=1500000,AUDIO="a"\ncam.m3u8?token=' + token;
+    const fetch = () => main.window.fetch(master).then(res => res.text());
+    const xhr = main.xhr;
+    let result;
+    if (older === "fetch") result = fetch();
+    xhr.open("GET", master);
+    if (older === "xhr") result = fetch();
+    if (older === "xhr") resolve(response(master, body("latest")));
+    else xhr.finish(body("latest"));
+    await settled();
+    if (older === "xhr") xhr.finish(body("old"));
+    else resolve(response(master, body("old")));
+    assert.equal(await result, body(older === "xhr" ? "latest" : "old"));
+    await settled();
+    assert.equal(rows().length, 1);
+    assert.equal(main.events.length, 1);
+    assert.equal((await bg.context.downloadMedia(tab.id, rows()[0].key)).ok, true);
+    assert.match(downloads[0].url, /cam\.m3u8\?token=latest$/);
+    assert.match(downloads[0].audio_url, /voice\.m3u8\?token=latest$/);
+    xhr.open("GET", master);
+    xhr.finish(body("renewed"));
+    await settled();
+    const url = downloads[0].audio_url;
+    const text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST";
+    assert.equal((await handle({ type: "player-playlist", text, url, request: url, observed: true })).ok, false);
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0].url, /token=renewed$/);
+  }
+});
+
+test("a finished low-latency tail counts only completed parts without a parent", async () => {
+  const { handle, rows } = setup({ api: {
+    "runtime.sendNativeMessage": async () => ({ status: "ok", extension_build: 2026122904 }),
+  } });
+  const text = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=1,URI="one.m4s"\n' +
+    '#EXTINF:2,\n#EXT-X-BYTERANGE:4096@0\nfull.m4s\n#EXT-X-PART:DURATION=1,URI="end.m4s"\n#EXT-X-ENDLIST';
+  await handle({ type: "player-playlist", url: master, request: master, text, observed: true });
+  assert.equal(rows()[0].duration, 3);
+  assert.notEqual(rows()[0].size, 4096);
+  assert.equal(rows()[0].disabled, false);
+});

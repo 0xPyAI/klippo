@@ -3,8 +3,93 @@
 const pendingPlaylists = new Map();
 const originalReads = new WeakSet();
 const runningReads = new WeakMap();
+const refreshing = new WeakMap();
+const liveHeaders = new WeakMap();
+const replaced = new Map();
+
+function retireLink(tabId, key, frames) {
+  finishWaiting(tabId, key);
+  inspected.get(tabId)?.delete(key);
+  if (!replaced.has(tabId)) replaced.set(tabId, new Map());
+  const old = replaced.get(tabId);
+  old.set(key, { at: Date.now(), frames });
+  if (old.size > MAX_ITEMS * 2) old.delete(old.keys().next().value);
+}
+
+function staleLink(tabId, key, frameId) {
+  const old = replaced.get(tabId);
+  const record = old?.get(key);
+  if (!record) return false;
+  if (Date.now() - record.at >= 120000) {
+    old.delete(key);
+    if (!old.size) replaced.delete(tabId);
+    return false;
+  }
+  return !record.frames?.length || !Number.isInteger(frameId) || record.frames.includes(frameId);
+}
+
+// Compare only the stable fields. Never reconstruct a URL to send to
+// the host. A generic endpoint with an opaque token alone is ambiguous.
+function signedIdentity(address) {
+  if (!address?.includes("?")) return "";
+  const url = webAddress(address);
+  if (!url || url.hash) return "";
+  let signed = false;
+  const stable = [];
+  for (const [name, value] of url.searchParams) {
+    if (/^(?:sig(?:nature)?|expires?|expiry|exp|token|policy|key-pair-id|hdnea|hdnts|auth[_-]?key|x-(?:amz|goog)-(?:signature|credential|security-token|date|expires))$/i.test(name)) {
+      signed = true;
+    } else stable.push([name, value]);
+  }
+  if (!signed || !stable.length && !/\.(?:mp4|mov|webm|m4a|m4v|m3u8|mpd)$/i.test(url.pathname)) return "";
+  return JSON.stringify([url.origin, url.pathname, stable]);
+}
+
+function replaceSignedLink(tabId, list, item) {
+  if (item.parent || item.instagram || item.element || item.frames?.length !== 1) return;
+  const signature = signedIdentity(item.url);
+  if (!signature) return;
+  for (const old of list.slice()) {
+    if (old.kind !== item.kind || old.parent || old.instagram || old.encrypted || old.key === item.key ||
+        old.frames?.length !== 1 || old.frames[0] !== item.frames[0] || signedIdentity(old.url) !== signature) continue;
+    if (old.size && item.size && old.size !== item.size) continue;
+    runningReads.get(old)?.abort();
+    retireRenditions(tabId, old.key);
+    retireLink(tabId, old.key, old.frames);
+    const i = list.indexOf(old);
+    if (i >= 0) list.splice(i, 1);
+  }
+}
+
+// Retire only alternatives owned by this master. Keep unrelated players,
+// including another frame that happens to have the same quality names.
+function retireRenditions(tabId, master, keep = new Set()) {
+  const list = media.get(tabId);
+  if (!list) return;
+  const frames = list.find(item => item.key === master)?.frames;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i];
+    if (item.parent !== master || keep.has(item.key)) continue;
+    runningReads.get(item)?.abort();
+    retireLink(tabId, item.key, frames || item.frames);
+    list.splice(i, 1);
+  }
+  for (const [key, detail] of audioDetails.get(tabId) || []) {
+    if (detail.parent === master && !keep.has(key)) {
+      // The old sound can arrive for the first time after its replacement.
+      retireLink(tabId, key, frames);
+      audioDetails.get(tabId).delete(key);
+      audioPlaylists.get(tabId)?.delete(key);
+    }
+  }
+}
+
+function playlistBusy(tabId, item) {
+  return refreshing.has(item) || item.parent && media.get(tabId)?.some(m => m.key === item.parent && refreshing.has(m));
+}
 
 function forgetPlaylists(tabId) {
+  replaced.delete(tabId);
   binaryResponses.delete(tabId);
   const waiting = pendingPlaylists.get(tabId);
   if (waiting) for (const record of waiting.values()) clearTimeout(record.timer);
@@ -40,7 +125,7 @@ function awaitPlayerPlaylist(details, item) {
       !["hls", "dash"].includes(item.kind) || !Number.isInteger(details.frameId) || details.frameId < 0) return;
   const { tabId, frameId, requestId, documentId } = details;
   const { key } = item;
-  if (inspected.get(tabId)?.has(key) || pendingPlaylists.get(tabId)?.has(key)) return;
+  if (pendingPlaylists.get(tabId)?.has(key)) return;
   if (!pendingPlaylists.has(tabId)) pendingPlaylists.set(tabId, new Map());
   const waiting = pendingPlaylists.get(tabId);
   if (waiting.size >= MAX_ITEMS) return;
@@ -76,10 +161,12 @@ async function playerPlaylist(msg, sender) {
   if (!kind) return { ok: false };
   await restored;
   const record = pendingPlaylists.get(tabId)?.get(key);
+  if (staleLink(tabId, key, frameId)) return { ok: false };
   if (record && (record.frameId !== frameId || (record.documentId && sender.documentId && record.documentId !== sender.documentId))) return { ok: false };
   if (!record && msg.observed !== true) return { ok: false };
   const entry = media.get(tabId)?.find(m => m.key === key);
-  if (entry && (entry.kind !== kind || entry.encrypted || entry.unsupported)) return { ok: false };
+  if (entry && (entry.kind !== kind || entry.encrypted ||
+      !record && entry.frames?.length && !entry.frames.includes(frameId))) return { ok: false };
   const request = msg.observed && typeof msg.request === "string" && msg.request.length <= 8192 && playerAddress(msg.request);
   if (request && request !== url && !record) return { ok: false };
   // A live URL can finish or start signalling protection. Invalidate
@@ -90,13 +177,26 @@ async function playerPlaylist(msg, sender) {
     const finished = entry.live && (kind === "hls" ? msg.text.includes("#EXT-X-ENDLIST") :
       mpd && xmlAttr(mpd[1], "type").toLowerCase() !== "dynamic");
     const split = kind === "dash" && entry.live && /<(?:\w+:)?Period\b[\s\S]*<(?:\w+:)?Period\b/.test(msg.text);
-    if (!protection && !finished && !split) return { ok: true };
+    if (kind === "hls") {
+      // A new response at the same URL can replace signed qualities or
+      // introduce a new map after playback has begun.
+      const seq = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(msg.text);
+      if (!protection && seq && +seq[1] < entry.hlsSequence) {
+        finishWaiting(tabId, key);
+        return { ok: true };
+      }
+      delete entry.unsupported;
+    } else if (!protection && !finished && !split && !entry.multiLive && !entry.unsupported) {
+      finishWaiting(tabId, key);
+      return { ok: true };
+    }
     if (kind === "dash") {
-      const list = media.get(tabId) || [];
-      media.set(tabId, list.filter(item => item.parent !== key));
+      retireRenditions(tabId, key);
       entry.hidden = false;
       entry.encrypted = protection;
       entry.live = false;
+      delete entry.unsupported;
+      delete entry.multiLive;
       delete entry.requiresDash;
       delete entry.dashAudio;
       delete entry.duration;
@@ -115,14 +215,20 @@ async function usePlaylist(tabId, item, text, base) {
   const key = item.key;
   await addMedia(tabId, item, true);
   const entry = media.get(tabId)?.find(m => m.key === key);
-  if (!entry || originalReads.has(entry)) return;
+  if (!entry || originalReads.has(entry) && entry.kind !== "hls") return;
   originalReads.add(entry);
   runningReads.get(entry)?.abort();
   tabSet(inspected, tabId).add(key);
-  const current = () => media.get(tabId)?.includes(entry);
-  const source = { entry, text, base, current };
-  if (entry.kind === "hls") await inspectPlaylist(tabId, key, source);
-  if (entry.kind === "dash") await inspectManifest(tabId, key, source);
+  const revision = {};
+  refreshing.set(entry, revision);
+  const current = () => refreshing.get(entry) === revision && media.get(tabId)?.includes(entry);
+  try {
+    const source = { entry, text, base, current };
+    if (entry.kind === "hls") await inspectPlaylist(tabId, key, source);
+    if (entry.kind === "dash") await inspectManifest(tabId, key, source);
+  } finally {
+    if (refreshing.get(entry) === revision) refreshing.delete(entry);
+  }
 }
 
 // A short request from the popup discovers embedded pages even after an
@@ -323,14 +429,17 @@ function dashPeriods(text, attrs) {
   const total = isoSeconds(xmlAttr(attrs, "mediaPresentationDuration"));
   if (!starts.length) return [{ text, seconds: total }];
   let cursor = 0;
+  let ended = false;
   return starts.map((m, i) => {
     const next = starts[i + 1];
     const at = xmlAttr(m[1], "start");
     const start = at ? isoSeconds(at) : cursor;
     const end = next ? isoSeconds(xmlAttr(next[1], "start")) : total;
     const seconds = isoSeconds(xmlAttr(m[1], "duration")) || Math.max(0, end - start);
+    const invalidBoundary = i > 0 && (!ended || Math.abs(start - cursor) > 0.001);
+    ended = seconds > 0;
     cursor = start + seconds;
-    return { text: text.slice(m.index, next?.index), seconds };
+    return { text: text.slice(m.index, next?.index), seconds, invalidBoundary };
   });
 }
 

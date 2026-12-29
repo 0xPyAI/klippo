@@ -348,7 +348,7 @@ test("POST forms, manifests and unrelated JSON endpoints never become a video re
   assert.equal(ui.messages.some(m => ["video-signature", "player-playlist"].includes(m.type)), false);
 });
 
-async function twoPlayers({ first = master, second = other, parts, manifest, reverse = false, dash = false }) {
+async function twoPlayers({ first = master, second = other, parts, manifest, reverse = false, dash = false, consume }) {
   const a = new Video({}), b = new Video({}, 750);
   const items = [first, second].map(src => dash ? { ...item(src), type: "mpd", kind: "dash" } : item(src));
   const ui = await panel({ videos: [a, b], items, globals });
@@ -360,7 +360,11 @@ async function twoPlayers({ first = master, second = other, parts, manifest, rev
   b.window = ui.window;
   b.currentSrc = api.object(stream);
   const buffer = stream.addSourceBuffer("video/mp4");
-  for (const part of parts) buffer.appendBuffer(new Uint8Array(await (await api.fetch(part)).arrayBuffer()));
+  for (const part of parts) {
+    const response = await api.fetch(part);
+    const bytes = consume ? await consume(response) : new Uint8Array(await response.arrayBuffer());
+    buffer.appendBuffer(bytes);
+  }
   ui.document.fire("playing", b, { composedPath: () => [b] });
   ui.hover(800, b);
   ui.main.fire("click");
@@ -566,4 +570,69 @@ test("a large MP4 index requested first keeps its header even when the end is on
   assert.equal(player.items().length, 0);
   await player.read(url, body.subarray(0, 4096), "bytes 0-4095/" + body.length);
   assert.equal(player.items()[0]?.size, body.length);
+});
+
+test("separate players retain the correct playlist through Fetch clones and streamed chunks", async () => {
+  const own = new URL("own.ts", other).href;
+  const manifest = () => "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nown.ts\n#EXT-X-ENDLIST";
+  const modes = [
+    async r => new Uint8Array(await r.clone().clone().arrayBuffer()),
+    async r => (await r.body.getReader().read()).value,
+    async r => (await r.clone().body.getReader().read()).value,
+    async r => (await r.body.tee()[1].getReader().read()).value,
+    async r => (await r.body[Symbol.asyncIterator]().next()).value,
+    async r => { r.clone(); return (await r.body.getReader().read()).value.buffer; },
+  ];
+  if (Response.prototype.bytes) modes.push(r => r.bytes());
+  for (const consume of modes) {
+    const ui = await twoPlayers({ parts: [own], manifest, consume });
+    assert.deepEqual(ui.downloads(), [other], String(consume));
+  }
+  const copy = await twoPlayers({ parts: [own], manifest, consume: async r => (await r.body.getReader().read()).value.slice() });
+  assert.deepEqual(copy.downloads(), [], "independent data without identity must still ask");
+});
+
+test("large leading MP4 indexes and padding are bounded and verified before reporting video", async () => {
+  const leading = m.box("free", Buffer.alloc(160000));
+  const payload = m.box("mdat", Buffer.alloc(700000));
+  const movie = m.box("moov", m.videoTrack(), leading);
+  for (const [parts, valid] of [
+    [[leading, m.box("moov", m.videoTrack()), payload], true],
+    [[movie, payload], true],
+    [[movie, m.box("free"), payload], true],
+    [[m.box("moov", m.videoTrack(), leading, m.box("pssh")), payload], false],
+    [[m.box("moov", m.audioTrack(), leading), payload], false],
+    [[movie, m.box("moof"), payload], false],
+    [[movie, m.box("free", Buffer.alloc(700000))], false],
+    [[m.box("free", Buffer.alloc(4 * 1024 * 1024)), movie, payload], false],
+  ]) {
+    const p = await binaryPlayer();
+    const body = Buffer.concat([m.ftyp(), ...parts]);
+    await p.read(url + ".bin", body);
+    assert.equal(p.items()[0]?.size, valid ? body.length : undefined);
+  }
+  for (const type of ["blob", "arraybuffer"]) {
+    const ui = await panel({ globals });
+    const api = attach(ui, () => { throw Error("no extra GET"); });
+    api.xhr.open("GET", url);
+    api.xhr.responseType = type;
+    const body = Buffer.concat([m.ftyp(), movie, payload]);
+    api.xhr.finish(type === "blob" ? new Blob([body]) : Uint8Array.from(body).buffer, octet);
+    await sleep(25);
+    assert.equal(ui.messages.filter(m => m.type === "video-signature").length, 1);
+  }
+});
+
+test("known GraphQL operation wrappers expose sources without broadening unrelated links", async () => {
+  const data = { getLesson: { url: "/not-a-video.mp4", player: { sources: [{ src: master }] } },
+    getVideo: { playbackUrl: other }, lessonById: { playback: { sources: [{ file: url + ".mp4" }] } },
+    getProfile: { video: { url: "/private.mp4" } }, getVideoBySlug: { drm: true, url: "/protected.mp4" } };
+  for (const method of ["GET", "POST"]) {
+    const ui = await panel({ globals });
+    const api = attach(ui, () => ({ body: JSON.stringify({ data }), type: "application/graphql-response+json" }));
+    await (await api.fetch("https://api.example.org/graphql", { method })).json();
+    await sleep(20);
+    assert.deepEqual(hints(ui).map(v => v.url).sort(), [master, other, url + ".mp4"].sort());
+    assert.deepEqual(ui.downloads(), []);
+  }
 });

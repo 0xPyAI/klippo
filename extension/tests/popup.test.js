@@ -43,6 +43,7 @@ async function popup({ url, incognito = false, site, visible = false, items = []
   const opened = [];
   const browser = {
     tabs: { query: async () => [{ id: 42, url, incognito }],
+      sendMessage: async (id, message) => send({ ...message, id }),
       create: async options => opened.push(options), update: async (id, options) => opened.push({ id, ...options }) },
     storage: { local: { get: async () => ({ showMedia: visible }), set: save } },
     runtime: {
@@ -295,4 +296,22 @@ test("recording opens a visible local page without the source URL or reuses the 
   assert.deepEqual(protectedTab.opened, []);
   protectedTab.update([]);
   assert.equal(protectedTab.el("record").disabled, false);
+});
+
+test("the canvas picker targets the current tab only after a trusted click and hides for protected video", async () => {
+  const sent = [];
+  const { el, window, update } = await popup({ url: movie.url, send(msg) { sent.push(msg); return { ok: true }; } });
+  const canvas = el("canvas");
+  assert.equal(canvas.hidden, false);
+  await canvas.click({ isTrusted: false });
+  assert.equal(sent.length, 0);
+  update([{ ...movie, encrypted: true }]);
+  assert.equal(canvas.hidden, true);
+  assert.equal(el("canvasHint").hidden, true);
+  await canvas.click({ isTrusted: true });
+  assert.equal(sent.length, 0);
+  update([movie]);
+  await canvas.click({ isTrusted: true });
+  assert.deepEqual(sent, [{ type: "klippo-select-canvas", id: 42 }]);
+  assert.equal(window.closed, true);
 });
