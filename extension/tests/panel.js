@@ -22,9 +22,12 @@ class Element {
     this.listeners = {};
     this.isConnected = true;
     this.classList = { toggle() {} };
+    const props = {};
     this.style = {
-      setProperty(k, v) { this[k] = v; },
-      getPropertyValue(k) { return this[k]; },
+      setProperty(k, v, priority) { props[k] = { value: String(v ?? ""), priority: priority || "" }; this[k] = String(v ?? ""); },
+      getPropertyValue(k) { return props[k]?.value || ""; },
+      getPropertyPriority(k) { return props[k]?.priority || ""; },
+      removeProperty(k) { delete props[k]; delete this[k]; },
     };
   }
   append(...children) { this.children.push(...children); }

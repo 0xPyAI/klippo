@@ -19,6 +19,7 @@
   let menuOpen = false;
   let statusUntil = 0;
   let frame = 0;
+  let drmAssist = false; // temporary capture assist while a tab is recorded
   const dismissed = new WeakMap(); // video -> playlist, which can change between lessons
   const reported = new WeakMap();
   const videos = document.getElementsByTagName("video");
@@ -351,6 +352,20 @@
       (encrypted.has(video) && encrypted.get(video) === video.currentSrc);
   }
 
+  function protectedVideo(video) {
+    return !!video && video.tagName === "VIDEO" &&
+      (!!video.mediaKeys || (encrypted.has(video) && encrypted.get(video) === video.currentSrc));
+  }
+
+  // Put protected videos on the normal compositing path while a recording
+  // runs. The assist affects only playback that EME already protects.
+  function applyDrmAssist() {
+    if (!drmAssist || !globalThis.KlippoDrmCapture) return;
+    for (const video of new Set([...discover(), ...playerVideos()])) {
+      if (protectedVideo(video)) globalThis.KlippoDrmCapture.attach(video);
+    }
+  }
+
   function usableEntry(entry) {
     if (!entry || !["fetch", "xmlhttprequest", "video", "audio", "link"].includes(entry.initiatorType)) return false;
     // Cross-origin entries can omit status. Reject explicit errors and login pages.
@@ -663,11 +678,17 @@
 
   const playerRecorder = createPlayerRecorder({
     el, style, workerPlayer,
+    isProtected: protectedVideo,
+    assist: {
+      start(video) { globalThis.KlippoDrmCapture?.attach(video); },
+      stop(video) { globalThis.KlippoDrmCapture?.detach(video); },
+    },
     permitted(video) {
       if (video.tagName === "CANVAS") return canvasAllowed();
-      if (!configReady || !alive() || blocked(video) || siteMatches(panelCfg?.exceptions)) return false;
-      const source = sources.get(video)?.source;
-      return !items.some(i => i.encrypted && inFrame(i) && (!source?.key || matchesPlayer(i, source.key)));
+      if (!configReady || !alive() || siteMatches(panelCfg?.exceptions)) return false;
+      // Device and call streams cannot be recorded. Protected playback is
+      // recorded from the tab with the DRM capture assist.
+      return !(video.srcObject && !workerPlayer(video));
     },
     onChange() { closeMenu(); render(); schedule(); },
   });
@@ -675,7 +696,8 @@
   function recordable(list) {
     // Do not unhide a player explicitly filtered by the user's settings.
     const isolated = target && (target.tagName === "CANVAS" || workerPlayer(target));
-    return (list.length || (isolated || !items.some(inFrame)) && allowed({ type: "webm" })) && playerRecorder.available(target);
+    const independent = isolated || (target?.tagName === "VIDEO" && protectedVideo(target)) || !items.some(inFrame);
+    return (list.length || (independent && allowed({ type: "webm" }))) && playerRecorder.available(target);
   }
 
   function wanted(now) {
@@ -1023,6 +1045,7 @@
     if (e.type === "encrypted") {
       localFiles.delete(media);
       encrypted.set(media, media.currentSrc);
+      if (drmAssist) globalThis.KlippoDrmCapture?.attach(media);
       render();
       schedule();
       return;
@@ -1273,6 +1296,12 @@
       downloadClickedVideo();
       sendResponse({ ok: true });
     }
+    if (msg?.type === "klippo-drm-assist") {
+      drmAssist = msg.on === true && alive();
+      if (drmAssist) applyDrmAssist();
+      else globalThis.KlippoDrmCapture?.release();
+      sendResponse({ ok: true, applied: globalThis.KlippoDrmCapture?.count?.() || 0 });
+    }
     if (msg && msg.type === "klippo-collect-links" && window === window.top) {
       // "Download all links": the selected links, or every link of the page.
       const sel = window.getSelection && window.getSelection();
@@ -1323,6 +1352,10 @@
     },
     true
   );
+  window.addEventListener("pagehide", () => {
+    drmAssist = false;
+    globalThis.KlippoDrmCapture?.release();
+  });
   // A page restored from the back-forward cache doesn't rerun this script.
   function scanReadyMedia() {
     watchInsertions(document);

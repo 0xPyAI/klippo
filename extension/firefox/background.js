@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2027010202;
+const EXTENSION_BUILD = 2027010203;
 const AUDIO_PICKER_BUILD = 2027010201;
 const DASH_ENCODING_BUILD = 2026122907;
 const CAPTURE_FORMATS_BUILD = 2026122906;
@@ -2715,6 +2715,20 @@ async function handleMessage(msg, sender) {
       if (!msg.enabled) await releaseTransfers();
       sendToHost({ action: "ping" }).catch(() => {});
       await refreshAllBadges();
+      return { ok: true };
+    case "klippo-drm-assist": {
+      // The visible recorder tab asks the content script of the tab it shares
+      // to switch the temporary DRM capture assist on or off.
+      const fromExtension = !sender.tab || /^(?:chrome|moz)-extension:/i.test(sender.tab.url || sender.url || "");
+      if (!fromExtension || !Number.isInteger(msg.tabId) || msg.tabId <= 0 || typeof msg.on !== "boolean") return { ok: false };
+      try {
+        await api.tabs.sendMessage(msg.tabId, { type: "klippo-drm-assist", on: msg.on });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false };
+      }
+    }
+    case "klippo-recorder-target":
       return { ok: true };
     default:
       return { ok: false, error: "unknown message" };

@@ -7,6 +7,24 @@
   const preview = $("preview");
   const recording = globalThis.KlippoRecording;
   const destination = recording.destination();
+  const tabParam = Number(new URLSearchParams(location.search || "").get("tab"));
+  // The tab the popup was opened on. Capture assist is applied only while
+  // this tab is shared, and only to protected videos in that tab.
+  let assistTab = Number.isSafeInteger(tabParam) && tabParam > 0 ? tabParam : null;
+  let assistOn = false;
+  function assist(on) {
+    on = !!on;
+    if (assistTab === null || assistOn === on) return;
+    assistOn = on;
+    try {
+      Promise.resolve(api.runtime.sendMessage({ type: "klippo-drm-assist", tabId: assistTab, on })).catch(() => {});
+    } catch {}
+  }
+  api.runtime.onMessage?.addListener?.(msg => {
+    if (msg?.type === "klippo-recorder-target" && Number.isSafeInteger(msg.tabId) && msg.tabId > 0 && !active) {
+      assistTab = msg.tabId;
+    }
+  });
 
   function diskHint() {
     $("diskHint").textContent = !destination ? "Memory recording stops at about 512 MiB. Disk mode is unavailable here." :
@@ -80,6 +98,7 @@
     clearInterval(s.timer);
     if (s.url) URL.revokeObjectURL(s.url);
     s.url = null;
+    assist(false);
   }
 
   function discard(message, error = false) {
@@ -216,6 +235,7 @@
       }
       preview.muted = true;
       preview.srcObject = stream;
+      assist(true);
       $("sound").textContent = s.audio ? "Tab audio on" : "Video only";
       show("ready", "Check the preview, then start recording. Everything visible in the shared tab will be recorded.");
     } catch (err) {

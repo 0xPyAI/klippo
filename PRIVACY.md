@@ -161,10 +161,14 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 
 **Optional player recording.** Select **Record this player**, then
 **Start recording** to capture the chosen player's video and optional
-audio. This does not share the tab. The player recorder excludes
-protected playback, cameras and calls supplied as live media streams.
-This includes supported video players backed by a web worker. A change
-of player source ends the clip.
+audio. For normal players this does not share the tab. The player recorder
+excludes cameras and calls supplied as live media streams. This includes
+supported video players backed by a web worker. A change of player source
+ends the clip. For protected playback, only after **Start recording**
+does Klippo ask to share the current tab, crop the capture to the player
+and use the tab's audio. While that recording runs, Klippo temporarily
+adds an invisible style to the protected video and removes it when
+recording stops. Nothing is sent anywhere.
 
 **Optional canvas recording.** Choose **Select a canvas** in the extension
 and point to a canvas within 30 seconds, or hold Shift while pointing to it.
@@ -178,7 +182,13 @@ The preview shows everything visible in that tab. If enabled, tab audio
 is included. Only **Start recording** starts the WebM encoder. Klippo
 rejects window and screen shares and never requests your microphone or
 camera. A shared page can itself display sensitive information or play
-a call. Check the preview before recording.
+a call. Check the preview before recording. To record protected playback,
+the recorder tells the extension's background script which tab the popup
+was opened on. While that tab is shared, its content script temporarily
+adds an invisible style to protected video elements so the browser
+compositing includes them in the share, and restores their earlier style
+when recording ends. The style stays in that tab only and is removed when
+the page unloads.
 
 All recording modes keep unsaved chunks in memory by default and stop at about
 512 MiB. If you choose **Write to disk while recording**, Klippo can

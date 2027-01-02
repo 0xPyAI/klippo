@@ -286,17 +286,22 @@ test("recording opens a visible local page without the source URL or reuses the 
   const ui = await popup({ url: "https://example.org/watch?secret=private" });
   assert.deepEqual(ui.opened, []);
   await ui.el("record").click();
-  assert.deepEqual(ui.opened.map(x => ({ ...x })), [{ url }]);
+  assert.deepEqual(ui.opened.map(x => ({ ...x })), [{ url: url + "?tab=42" }]);
   assert.equal(ui.window.closed, true);
-  const existing = await popup({ url });
+  const targets = [];
+  const existing = await popup({ url, send(msg) {
+    if (msg.type === "klippo-recorder-target") targets.push({ ...msg });
+    return { ok: true };
+  } });
   await existing.el("record").click();
   assert.deepEqual(existing.opened, [{ id: 42, active: true }]);
+  assert.deepEqual(targets, [{ type: "klippo-recorder-target", tabId: 42 }]);
+  // Protected playback can be recorded with capture assist.
   const protectedTab = await popup({ items: [{ ...movie, disabled: true, encrypted: true }] });
-  assert.equal(protectedTab.el("record").disabled, true);
-  await protectedTab.el("record").click();
-  assert.deepEqual(protectedTab.opened, []);
-  protectedTab.update([]);
   assert.equal(protectedTab.el("record").disabled, false);
+  await protectedTab.el("record").click();
+  assert.deepEqual(protectedTab.opened.map(x => ({ ...x })), [{ url: url + "?tab=42" }]);
+  assert.match(protectedTab.el("emptyHelp").textContent, /DRM capture assist/);
 });
 
 test("the canvas picker targets the current tab only after a trusted click and hides for protected video", async () => {
@@ -358,7 +363,7 @@ test("diagnostics distinguish protection, unsupported pages, streams and site ex
     const { el } = await popup({ visible: true, diagnostics });
     assert.match(el("emptyHelp").textContent, text);
     if (diagnostics.protected) {
-      assert.equal(el("record").disabled, true);
+      assert.equal(el("record").disabled, false);
       assert.equal(el("canvas").hidden, true);
     }
   }

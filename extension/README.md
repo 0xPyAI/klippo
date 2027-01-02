@@ -153,14 +153,17 @@ bar to choose a quality for the new lesson.
 The site must make the playlist accessible. Refresh the lesson to renew
 an expired address. The extension skips sign-in pages and JSON errors
 returned in place of a playlist. It also supports closed components when the browser exposes them to the extension.
-DRM-protected video remains unsupported.
+Downloads of DRM-protected video remain unsupported; recording protected
+playback in the browser uses [DRM capture assist](#drm-protected-playback).
 
 ### Finding a video and choosing a soundtrack
 
-The 1.9.5 downloads include extension build `2027010202`. After an MSI
-upgrade, reload **Klippo Integration** and refresh the video tab. If you
-loaded the extension from a separate folder, extract the new ZIP into
-that folder before reloading.
+The 1.9.5 downloads include extension build `2027010202`. The current
+source is build `2027010203`, which adds
+[DRM capture assist](#drm-protected-playback). After an MSI upgrade, reload
+**Klippo Integration** and refresh the video tab. If you loaded the
+extension from a separate folder, extract the new ZIP into that folder
+before reloading.
 
 1. Turn on **Show media** in the toolbar. The list starts with eight rows.
    Use **Show more** for the next group. Klippo can show up to 32 page
@@ -181,7 +184,8 @@ that folder before reloading.
    and suggestion counts, site exclusions, protected playback, unavailable
    frames or a player waiting for playback. Start playing the video and
    try changing quality if the player has only loaded stream fragments.
-   Klippo cannot download or record DRM-protected playback.
+   Klippo cannot download DRM-protected playback. **Record a tab** can
+   capture it with [DRM capture assist](#drm-protected-playback).
 4. For a **From page** or **Embedded player** suggestion, click **Check**
    and review the result before choosing **Download**. The check rejects
    login pages and error text labeled as video. HTTP 206 is accepted
@@ -220,8 +224,8 @@ your language. It also distinguishes cameras, frame rates and color ranges
 at the same resolution.
 It includes [player recording](#record-one-player) for worker-backed
 videos and [selected canvases](#record-a-canvas).
-Update the entire extension folder, including `recording.js` and
-`player_recorder.js`. Update the desktop app to 1.9.5 as well to use
+Update the entire extension folder, including `recording.js`,
+`drm_capture.js` and `player_recorder.js`. Update the desktop app to 1.9.5 as well to use
 low-latency HLS parts, changing initialization files, imported variables,
 backup servers, camera angles, multi-period DASH and Smooth Streaming.
 The desktop app can also read video feeds in **Find videos** and applies
@@ -590,8 +594,10 @@ player** can appear directly on the bar.
 The browser must allow capture from that player. Cross-origin restrictions,
 some embedded players and browser settings can prevent it. For permitted
 content you can try [recording the tab](#record-a-tab). The player recorder
-excludes device and call streams, encrypted playback and sites excluded in
-the panel settings. It never starts tab sharing.
+excludes device and call streams and sites excluded in the panel settings.
+For protected playback, build `2027010203` asks to share the current tab and
+crops it to the player; see [DRM-protected playback](#drm-protected-playback).
+It never starts tab sharing without your click.
 
 ### Record a canvas
 
@@ -633,7 +639,40 @@ Some Firefox versions or system configurations only offer windows or
 screens. Klippo rejects these and never requests microphone input. The
 sound option requires a live tab audio track. A muted player can still
 produce silence. Sharing ends if a required track stops. Protected
-playback is unsupported.
+playback is captured with [DRM capture assist](#drm-protected-playback).
+
+### DRM-protected playback
+
+Extension build `2027010203` adds **DRM capture assist** to **Record a tab**
+and **Record this player**. It lets you record protected playback that you
+have permission to save. It does not download, decrypt or remove DRM.
+
+- **Record a tab.** Open the popup on the tab that plays the video and
+  choose **Record a tab**. Share that same tab in the browser picker. While
+  the tab is shared, Klippo applies inert styles to protected video elements
+  in that tab (`filter: blur(0px)`, `backdrop-filter: blur(0px)` and
+  `transform: translateZ(0)`) and restores their earlier style when sharing
+  or recording ends. The popup tells the recorder which tab it was opened
+  on, and only that tab receives the assist. With these styles, Chromium
+  composites software-protected Widevine (L3) video on the normal page
+  surface, so tab capture includes the picture instead of black.
+- **Record this player.** On a protected player, **Start recording** asks
+  for the current tab with **preferCurrentTab**, crops the tab capture to
+  the player with Region Capture (`CropTarget`) and records tab audio.
+  Chromium desktop is required for this crop. If the browser lacks Region
+  Capture, the page is in a restricted embedded frame, or you choose another
+  tab, Klippo keeps the panel in Preview and asks you to share this tab or
+  use **Record a tab**. **Include tab audio** controls the sound; clear it
+  for a silent recording.
+- **Limits.** Hardware-protected playback (for example PlayReady SL3000 or
+  Widevine L1) stays black in captures; the assist cannot help there. The
+  assist relies on Chromium compositing behavior that browser updates can
+  change. Recording is real-time WebM, so it re-encodes the picture and
+  can lose quality compared with the source. Firefox's content scripts do
+  not provide Region Capture, so protected **Record this player** is
+  Chromium-only. Canvas recording still rejects protected frames. Downloads
+  of DRM-protected streams (SAMPLE-AES, FairPlay, Widevine) and live
+  HLS/DASH recording of DRM-protected broadcasts remain unsupported.
 
 ### Recording storage
 
@@ -790,6 +829,8 @@ other players seek and play the sound correctly).
   integration uses HLS for live streams. Live SABR is unsupported.
 - Klippo supports AES-128 HLS. It cannot save DRM-protected HLS
   (SAMPLE-AES, FairPlay), DRM-protected DASH or encrypted MP4 or WebM files.
+  Recording protected playback in the browser is separate and uses
+  [DRM capture assist](#drm-protected-playback).
 - Klippo prefers AAC audio. It can also join AC-3 and E-AC-3 audio in
   MPEG-TS or packed audio streams.
 
@@ -819,6 +860,11 @@ fragmented MP4, WMV, M2TS, buffer transfers, cloned responses, Blob and
 stream readers, DASH quality changes, previews, mirrors and shared intros. The [player recorder tests](tests/player-recording.test.js)
 and [tab recorder tests](tests/recorder.test.js) simulate canvas selection,
 worker-backed players, player tracks, file pickers, disk writes and interrupted saves without sharing real tabs.
+The [DRM capture tests](tests/drm-capture.test.js) and recorder tests check
+the assist lifecycle, tab targeting, Region Capture errors, tab audio and
+style restoration. As with recording itself, these tests simulate browser
+capture APIs and cannot prove that a particular browser will capture
+protected playback.
 
 The default is Chromium. To exercise the Firefox background script, set
 `KLIPPO_BACKGROUND` to `extension/firefox/background.js` before running

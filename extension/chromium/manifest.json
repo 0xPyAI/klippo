@@ -30,6 +30,7 @@
         "media_head.js",
         "player_capture.js",
         "recording.js",
+        "drm_capture.js",
         "player_recorder.js",
         "content.js"
       ],
