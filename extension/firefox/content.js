@@ -687,8 +687,10 @@
       if (video.tagName === "CANVAS") return canvasAllowed();
       if (!configReady || !alive() || siteMatches(panelCfg?.exceptions)) return false;
       // Device and call streams cannot be recorded. Protected playback is
-      // recorded from the tab with the DRM capture assist.
-      return !(video.srcObject && !workerPlayer(video));
+      // recorded from the tab with the DRM capture assist. A MediaSource in
+      // srcObject is a player source, not a camera or a call.
+      if (!video.srcObject || workerPlayer(video)) return true;
+      return typeof MediaSource !== "undefined" && video.srcObject instanceof MediaSource;
     },
     onChange() { closeMenu(); render(); schedule(); },
   });

@@ -7,6 +7,14 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange, is
   let current, supported, silent;
   const protects = video => !!(isProtected && isProtected(video));
 
+  // A player can attach its MediaSource directly to srcObject. Device and call
+  // streams are still excluded; only worker handles and MediaSource qualify.
+  function sourceObject(video) {
+    if (!video?.srcObject) return false;
+    if (workerPlayer(video)) return true;
+    return typeof MediaSource !== "undefined" && video.srcObject instanceof MediaSource;
+  }
+
   function available(video) {
     if (!video?.isConnected || typeof (video.captureStream || video.mozCaptureStream) !== "function") return false;
     if (video.tagName === "CANVAS") {
@@ -14,7 +22,7 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange, is
       return silent && video.width > 0 && video.height > 0 && permitted(video);
     }
     if (video.tagName !== "VIDEO" || video.readyState < 1 ||
-        (video.srcObject ? !workerPlayer(video) : !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc))) return false;
+        (video.srcObject ? !sourceObject(video) : !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc))) return false;
     supported ??= !!output.mime(true);
     return supported && permitted(video);
   }

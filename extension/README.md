@@ -662,8 +662,9 @@ have permission to save. It does not download, decrypt or remove DRM.
   Chromium desktop is required for this crop. If the browser lacks Region
   Capture, the page is in a restricted embedded frame, or you choose another
   tab, Klippo keeps the panel in Preview and asks you to share this tab or
-  use **Record a tab**. **Include tab audio** controls the sound; clear it
-  for a silent recording.
+  use **Record a tab**. Players that attach a `MediaSource` or
+  `MediaSourceHandle` through `srcObject` are supported. **Include tab
+  audio** controls the sound; clear it for a silent recording.
 - **Limits.** Hardware-protected playback (for example PlayReady SL3000 or
   Widevine L1) stays black in captures; the assist cannot help there. The
   assist relies on Chromium compositing behavior that browser updates can

@@ -218,6 +218,30 @@ test("protected playback records the player through tab capture and releases DRM
   URL.revokeObjectURL(f.downloads[0]);
 });
 
+test("protected playback with a MediaSource in srcObject records through the tab while device streams stay blocked", async () => {
+  class MediaSource {}
+  class MediaStream {}
+  const source = new MediaSource();
+  const f = await fixture({ props: { mediaKeys: {}, srcObject: source, currentSrc: "" }, display: {}, globals: { MediaSource, MediaStream } });
+  assert.equal(f.ui.visible(), true);
+  f.open();
+  assert.equal(f.state(), "ready");
+  assert.match(f.note(), /Protected playback.*tab/i);
+  f.primary();
+  await settle();
+  assert.equal(f.state(), "recording");
+  assert.equal(f.displayCalls.length, 1);
+  assert.equal(f.player.style.getPropertyValue("filter"), "blur(0px)");
+  f.dismiss();
+  await settle();
+  assert.equal(f.state(), null);
+  assert.ok(f.displayTracks.every(t => t.readyState === "ended"));
+  const call = await fixture({ props: { srcObject: new MediaStream() }, globals: { MediaSource, MediaStream } });
+  call.open();
+  assert.equal(call.state(), null);
+  assert.deepEqual(call.streams, []);
+});
+
 test("protected player recording handles browser limits, canceled shares, wrong surfaces and missing audio", async () => {
   const unsupported = await fixture({ props: { mediaKeys: {} } });
   unsupported.open();
