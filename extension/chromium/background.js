@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2027010201;
+const EXTENSION_BUILD = 2027010202;
 const AUDIO_PICKER_BUILD = 2027010201;
 const DASH_ENCODING_BUILD = 2026122907;
 const CAPTURE_FORMATS_BUILD = 2026122906;

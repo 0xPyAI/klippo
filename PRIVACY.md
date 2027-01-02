@@ -14,7 +14,7 @@ To hand a download or a video from the browser to Klippo, the extension reads:
 - the cookies of the site that serves the file, the browser's user agent and
   its proxy setting, so that Klippo can fetch the file like the browser;
 - the method, origin and path of form navigations, browser-managed
-  attachments and redirects. In the updated extension, up to 64 recent
+  attachments and redirects. In version 1.9.5, up to 64 recent
   routes can match for two minutes in memory. These matches exclude
   query strings, fragments and form fields. The extension checks response
   headers for private caching and cookie or authorization dependencies.
@@ -242,7 +242,7 @@ Use the same Windows account to read them. Earlier Klippo versions cannot
 read the protected format. Separate copies you made before upgrading and
 explicit EF2 exports can still contain unprotected logins and cookies.
 
-In Klippo 1.9.4, **Backup and restore** saves settings,
+In Klippo 1.9.5, **Backup and restore** saves settings,
 saved logins, download links and non-private history in a file protected
 for your Windows account. It excludes the downloaded media and temporary
 file data. Restoring creates a protected recovery copy in the Klippo

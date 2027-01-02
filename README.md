@@ -14,32 +14,43 @@ torrents together, with queues, scheduling and speed limits.
 
 Klippo is an independent, free project.
 
-**[Install or update Klippo 1.9.4 for Windows x64 (MSI)](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.msi)** · [MSI checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.msi.sha256)
+**[Install or update Klippo 1.9.5 for Windows x64 (MSI)](https://github.com/0xPyAI/klippo/releases/download/v1.9.5/Klippo-1.9.5-windows-x64.msi)** · [MSI checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.5/Klippo-1.9.5-windows-x64.msi.sha256)
 
-[Standalone EXE](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe) · [EXE checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.4/Klippo-1.9.4-windows-x64.exe.sha256) · [Browser extensions](extension/README.md) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4)
+[Standalone EXE](https://github.com/0xPyAI/klippo/releases/download/v1.9.5/Klippo-1.9.5-windows-x64.exe) · [EXE checksum](https://github.com/0xPyAI/klippo/releases/download/v1.9.5/Klippo-1.9.5-windows-x64.exe.sha256) · [Browser extensions](extension/README.md) · [Release notes](https://github.com/0xPyAI/klippo/releases/tag/v1.9.5)
 
 [Install on Windows](#install-on-windows) · [Connect your browser](#browser-integration) · [Find videos](#find-a-video-or-playlist) · [File sizes](#how-klippo-reports-file-sizes) · [Save chapters](#save-individual-chapters) · [Record live](#record-a-live-stream) · [Record a player](#record-one-player) · [Record a tab](#record-a-browser-tab)
 
-## What's new in Klippo 1.9.4
+## What's new in Klippo 1.9.5
 
-Update the desktop app and [reload the matching extension](#browser-integration).
-If Brave or another browser uses an unpacked copy in a separate folder,
-replace those files with the new ZIP contents and refresh any open video tabs.
+Install the **1.9.5 MSI** over your existing version, then
+[reload Klippo Integration](#browser-integration) and refresh your video
+tabs. If you unpacked the extension in a separate folder, replace its
+contents with the matching [browser ZIP](extension/README.md) first.
+The EXE, MSI and extension ZIPs all include build `2027010202`.
 
-- **[Instagram Reels](extension/README.md#instagram-reels)** can now match
-  short audio tracks served from another folder or server. Play the Reel
-  with sound and choose the video marked **with audio**.
-- **Browser downloads** shows received bytes, speed and pause state while
-  Klippo is open. A known total adds percentage and time remaining. The
-  browser owns these transfers until it finishes saving the file.
-- **Capture activity** in the browser popup explains capture decisions.
-  **Resume in browser** continues a supported interrupted download.
-  **Retry import** tries the completed file again without fetching it twice.
-- **Refresh link** helps recover an expired desktop download. Klippo also
-  detects many HTML error pages disguised as archives or videos. It asks
-  before starting over if the replacement cannot reuse the saved parts.
-- **Site preset** remembers quality, preferred format and audio languages
-  for a website. **Check videos** tests playback after saving a video.
+- **Find a lesson.** Open **Show media** for titles, previews and
+  resolutions. Use **Show more** to browse up to 32 page suggestions.
+  The list refreshes while open and drops results from previous lessons.
+  **Video detection** explains what to try if the video is missing.
+- **Choose a soundtrack.** Use **Audio track** in the floating bar
+  or toolbar for HLS and DASH. The estimate follows the selected mix.
+  For example, set `ta` to prefer Tamil or `en:description` for English
+  audio description. For inline playlists, choose the track before **Check**.
+- **Check a link before downloading.** Klippo recognizes complete HTTP
+  206 responses and rejects common error pages disguised as videos.
+  It explains when to sign in, reload a link or wait before retrying.
+- **Capture more players.** Klippo recognizes more embedded players and
+  [video feeds](#video-capture-and-browser-downloads-in-195). With permission,
+  you can also [record one player or canvas](#record-one-player) or
+  [record a browser tab](#record-a-browser-tab) in real time.
+- **Save streams.** Choose a camera or encoding, [record live HLS or
+  DASH](#record-a-live-stream) and save supported Smooth Streaming video.
+  Some combinations need FFmpeg. DRM-protected playback is unsupported.
+- **Keep one-use downloads working.** The browser can finish temporary
+  links and [Flaticon icons](#flaticon-icons-and-http-403) before Klippo
+  imports the completed file.
+
+## Download management
 
 ### Keep downloads moving
 
@@ -202,7 +213,7 @@ a fresh download. To run this manually, right-click a finished video
 and choose **Check and repair video**. Choose **Stop repair** from the
 progress window or right-click menu to discard an unfinished repair.
 
-## Video tools in Klippo 1.9.4
+## Video tools in Klippo 1.9.5
 
 The installer includes the desktop app and both [browser extensions](extension/README.md).
 The standalone EXE can save the same extension ZIPs from **Browser integration**.
@@ -260,9 +271,9 @@ full source. The finished size counts only the clips you kept.
 ### Supported sources, previews and conversion
 
 - Klippo can read direct media links, video sources embedded in HTML,
-  M3U lists, live and finished HLS streams and static DASH manifests.
-  The [source changes after 1.9.4](#download-fixes-after-194) add HLS
-  variables, multi-period DASH and supported live DASH recordings.
+  M3U lists, live and finished HLS and DASH streams, and selected
+  [Smooth Streaming manifests](#video-capture-and-browser-downloads-in-195).
+  It supports HLS variables and DASH videos spanning multiple periods.
   Dynamic or signed-in pages may require the browser extension. Klippo
   skips DRM-protected media.
 - Optional **yt-dlp** can inspect additional video pages and playlists.
@@ -352,21 +363,20 @@ conversion requires downloading the source again.
 ### Record a live stream
 
 Choose **LIVE · Record** in the browser or open a live HLS playlist
-(`.m3u8`) in Klippo. A desktop app built from the current source can
-also record a live DASH manifest (`.mpd`). Select one broadcast and click **Record live**
+(`.m3u8`) or DASH manifest (`.mpd`) in Klippo. Select one broadcast
+and click **Record live**
 in **Download File Info**. Recording starts near the current broadcast
 position. Progress shows elapsed media time and bytes received. Click
 **Stop & save** to finish early, or let the broadcast end automatically.
 For a direct playlist, **Tasks > Grab video stream** also has a **Record live**
 button. If Klippo is still checking a playlist you know is live, you can
-select **Record live stream** in **Download File Info**. The
-1.9.4 installer calls this option **Record as live HLS**.
+select **Record live stream** in **Download File Info**.
 
-With desktop build `2026122905` or later, a live HLS recording can follow
+A live HLS recording can follow
 a renewed video or audio link. Open the master playlist or select a quality
 from it in the browser. If a track expires, Klippo can ask that master for
 a unique replacement with the same address path and track identifiers.
-Desktop build `2026122906` can also follow a changed path or host when
+Klippo can also follow a changed path or host when
 the master declares a matching `STABLE-VARIANT-ID` or
 `STABLE-RENDITION-ID`. A previously confirmed backup can help if the
 master stops responding. Without an unambiguous match, Klippo keeps
@@ -384,7 +394,7 @@ starts a new recording near the current broadcast position. YouTube live
 recording through the bundled player integration requires an accessible
 HLS playlist. Live SABR and DRM-protected broadcasts are unsupported.
 
-With desktop build `2026122904`, **low-latency HLS** can record completed
+With **low-latency HLS**, Klippo can record completed
 parts before a full segment arrives. Klippo skips preload hints. If parts
 are missing, it can use the full segment when published. **Stop & save**
 keeps completed parts. AES-128 streams wait for complete segments.
@@ -393,7 +403,7 @@ instructions so it can request the full playlist on each refresh.
 
 **Live DASH** needs a segment timeline, a timed list or numbered segments
 with a duration and an availability start time. Klippo reads one manifest
-update for both video and audio. Build `2026122904` can follow consecutive
+update for both video and audio. Klippo can follow consecutive
 periods even when the segment numbers, timestamps or track IDs restart.
 The periods need clear boundaries, compatible codecs and resolution, and
 a consistent audio language and role. **FFmpeg** joins the local sections.
@@ -402,7 +412,7 @@ end it early with a warning.
 
 ### Record one player
 
-In extension build `2027010201`, play a video you have permission to save.
+With Klippo Integration 1.9.5, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
@@ -456,7 +466,7 @@ remain on disk.
 
 ## Install on Windows
 
-Choose a [Windows x64 download](https://github.com/0xPyAI/klippo/releases/tag/v1.9.4).
+Choose a [Windows x64 download](https://github.com/0xPyAI/klippo/releases/tag/v1.9.5).
 
 - **MSI installer** installs Klippo for your Windows account, adds a Start
   menu shortcut and supports upgrades in place. If you already installed
@@ -471,8 +481,8 @@ with the matching `.sha256` file on the release page. Run the corresponding
 command in PowerShell from your download folder.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.4-windows-x64.msi
-Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.4-windows-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.5-windows-x64.msi
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Klippo-1.9.5-windows-x64.exe
 ```
 
 ### Update an existing installation
@@ -494,7 +504,7 @@ browser integration.
    takes over. Leave **Launch Klippo** selected and choose **Finish** to
    reopen the app.
 
-**Updating from 1.9.2 or earlier** requires the 1.9.4 MSI once. You can
+**Updating from 1.9.2 or earlier** requires the 1.9.5 MSI once. You can
 upgrade in place without uninstalling. Finish or pause active downloads.
 Choose **Tasks > Exit** or right-click the tray icon and choose **Exit**.
 Closing the window can leave Klippo running. Run the MSI over your existing
@@ -535,31 +545,18 @@ the browser's Downloads page. **Retry import** uses the existing file.
 If you still use the 1.9.3 desktop app, check Klippo before trying again.
 That version can accept the file but cannot confirm the completed move.
 
-### Download fixes after 1.9.4
+### Video capture and browser downloads in 1.9.5
 
-The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2027010201`. The **1.9.4 installer and release ZIPs** include
-build `2026122502`. Reload the updated extension and refresh existing
-video tabs. The new browser controls work with the 1.9.4 desktop app.
-**HLS variable imports, changing initialization files and advanced DASH
-features need an updated desktop app.** Build `2026122904` adds low-latency
-HLS parts, named HLS cameras in the desktop picker and recording across
-multiple live DASH periods.
-Build `2026122905` adds live HLS link renewal, declared gap handling,
-DASH camera selection, mirror fallback and numbered segment limits.
-Build `2026122906` adds Smooth Streaming, HLS backup servers and mixed
-MP4/WebM tracks. Build `2026122907` adds more video detection methods
-and distinguishes DASH encodings at the same resolution.
-Build `2026122908` adds video feeds, more embedded players and checks for
-streamed MP4 files. When several DASH soundtracks match the requested
-language, Klippo prefers the main mix over higher-bitrate commentary
-or audio description. An explicit choice such as `en:commentary` still wins.
-The desktop changes are available in source. Reloading the extension
-alone leaves the installed desktop app unchanged. A disabled choice with
-**Update Klippo** needs a newer desktop build.
+Use the [matching extension](extension/README.md#browser-transfers-and-recovery)
+and desktop app for the features below. If a choice says **Update Klippo**,
+update the desktop app as well as the extension. For example, the desktop
+app handles imported HLS variables, new initialization files and live or
+multi-period DASH. Both parts prefer the main soundtrack over commentary
+or audio description in the same language. A specific choice such as
+`en:commentary` still wins.
 
 - **Find a particular lesson.** Open **Klippo Integration > Show media**.
-  Build `2027010201` lists eight rows at a time. Use **Show more** to
+  The list shows eight rows at a time. Use **Show more** to
   browse up to 32 page suggestions alongside detected streams. Look for
   titles, resolutions and previews from video frames or images already
   loaded by the page. The player may block a preview. The list refreshes
@@ -578,7 +575,7 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   when its byte range covers the whole resource. Klippo rejects partial
   ranges and text presented as a video. Messages distinguish expired
   links, sign-in pages, rate limits and temporary server failures.
-  The desktop source also checks for common error messages if the link
+  The desktop app also checks for common error messages if the link
   stops working after verification. See the
   [extension instructions](extension/README.md#finding-a-video-and-choosing-a-soundtrack)
   for browser and version limits.
@@ -586,8 +583,7 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   the same address. Klippo refreshes the menu and removes old qualities.
   If a selection expires, choose again. HLS and DASH rows show the frame
   rate and SDR or HDR range when supplied. Two 1080p encodes can have
-  different codecs, frame rates or color ranges. Desktop build
-  `2026122907` keeps those DASH choices distinct through download and
+  different codecs, frame rates or color ranges. The desktop app keeps those DASH choices distinct through download and
   can identify video by codec when a manifest omits its type and height.
   An older desktop may offer only the highest bitrate at that height.
 - **HLS quality and sound.** Seek previews and image playlists are hidden.
@@ -611,7 +607,7 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   Protected streams, unsupported codecs and inconsistent timelines are
   unavailable. The desktop reads the manifest again to assemble the file.
 - **Video feeds and playlists.** Paste an RSS, Media RSS, Atom, ASX,
-  SMIL or XSPF link into **Find videos** in the updated desktop source.
+  SMIL or XSPF link into **Find videos** in the desktop app.
   Klippo lists video enclosures and groups alternate qualities from
   the same entry or SMIL switch. XSPF can supply titles and durations.
   Artwork, podcast audio and links to article pages are skipped.
@@ -735,8 +731,7 @@ alone leaves the installed desktop app unchanged. A disabled choice with
   and clears retry actions. Turning it back on applies to new downloads.
   A file already handed to the desktop app can still finish importing.
 
-**Desktop source changes** will require a newer desktop build. The Add URL
-dialog avoids preview requests for recognized temporary links, browser
+The **Add URL** dialog avoids preview requests for recognized temporary links, browser
 captures, forms and files already downloading. The size may stay unknown
 until the transfer starts. Explicit **Find videos** still checks the link.
 
@@ -764,15 +759,12 @@ Use **Download** on the original Flaticon icon page. A copied
 `/download/icon/<number>` address can return **403 Forbidden** or an
 error page when Klippo requests it again.
 
-- **Using the extension shipped with 1.9.4** — On Flaticon, enable
-  **Always finish in browser** in the Klippo popup. Start the download
-  again on the site and leave **Capture downloads** on.
-- **Using the [updated extension](extension/README.md#flaticon-icons)**
-  (build `2026122601` or later) — This works automatically for numbered
-  Flaticon icon downloads with the 1.9.4 desktop app. The browser saves
-  the file and Klippo imports it once. The old failed entry stays separate.
+With [Klippo Integration 1.9.5](extension/README.md#flaticon-icons), leave
+**Capture downloads** on. The browser automatically finishes numbered
+icon downloads and Klippo imports the file once. If you still use the
+1.9.4 extension, enable **Always finish in browser** on Flaticon first.
 
-The updated desktop source also recognizes pasted Flaticon icon links.
+The desktop app also recognizes pasted Flaticon icon links.
 For a public icon page, choose **Open in browser**. For an earlier failed
 download, choose **Refresh download address** and **Open source page**
 when Klippo knows the matching page. In private mode, copy the page
@@ -781,7 +773,7 @@ return to the icon on Flaticon.
 
 ### TorUpload downloads
 
-Use the [1.9.4 browser extension](extension/README.md#torupload-downloads)
+Use the [1.9.5 browser extension](extension/README.md#torupload-downloads)
 with **Capture downloads** on. Open the file page in your browser, complete
 the site's checks and start the download there. Watch progress in the
 browser or in **Browser downloads** with Klippo open. Klippo imports the
@@ -840,10 +832,12 @@ older version, upgrade first to use this option.
   codecs, durations and [download sizes](#how-klippo-reports-file-sizes).
   It also handles magnet links and uses the private window's cookies for
   private downloads.
-- **[Klippo 1.9.4](#whats-new-in-klippo-194)** adds Instagram audio matching,
+- **[Klippo 1.9.5](#whats-new-in-klippo-195)** adds player and tab recording,
+  audio selection, more embedded video detection and live DASH support.
+- **Klippo 1.9.4** added Instagram audio matching,
   browser transfer recovery, queue priorities, scheduled downloads,
   playback checks, repair and protected backups.
-- **Klippo 1.9.3** adds [chapter export](#save-individual-chapters) and
+- **Klippo 1.9.3** added [chapter export](#save-individual-chapters) and
   [live recording](#record-a-live-stream).
 - **Engine**: no write stall in large files, progress records that a power
   failure cannot spoil, a pause that works for streams and FTP, FTP with
@@ -902,10 +896,10 @@ older version, upgrade first to use this option.
   every second and on stop (`<file>.klippo.state`). Workers are awaited
   before the file closes, so the saved state always matches the bytes on disk.
 - **Automatic retries** with back-off for timeouts, cut connections, HTTP 5xx,
-  408 and 429, including a busy server at the first request. The updated
-  source skips automatic retries for form submissions and explicit
+  408 and 429, including a busy server at the first request. Klippo
+  skips automatic retries for form submissions and explicit
   one-time tickets. Failed browser-only requests need user action.
-- The updated source validates response offsets, lengths and totals.
+- Klippo validates response offsets, lengths and totals.
   A server that supplies a smaller valid range can continue from the
   next byte without using a retry. An interrupted, non-resumable file
   keeps only the written prefix. Resumable files retain their parts.
@@ -1192,7 +1186,7 @@ older version, upgrade first to use this option.
   page and click **Download N links with Klippo** to review them together.
 - The toolbar popup shows connection status and the capture switch. Enable
   **Show media** to see the tab's video and audio choices. It is off by default.
-- **Instagram Reels with audio** work with the 1.9.4 extension. Play the
+- **Instagram Reels with audio** work with the 1.9.5 extension. Play the
   Reel with sound, then choose the video marked **with audio**. If you
   see **video only · audio not matched**, [check the Instagram steps](extension/README.md#instagram-reels).
 - **Separate audio**: HLS qualities with their own audio playlist,
@@ -1272,10 +1266,10 @@ klippo.exe --cli -d "https://example.com/stream/master.m3u8" -f video.ts --hls -
 # Record live HLS. Press Ctrl+C to save the complete segments.
 klippo.exe --cli --record-live -d "https://example.com/live/master.m3u8" -f broadcast.ts
 
-# Smooth Streaming requires desktop build 2026122906 or later.
+# Save a supported 720p Smooth Streaming video.
 klippo.exe --cli -d "https://media.example.org/lesson.ism/Manifest#height=720" -f lesson.mp4 --hls
 
-# Live DASH requires the updated desktop source.
+# Record a live DASH broadcast at 720p.
 klippo.exe --cli --record-live -d "https://example.com/live/stream.mpd#height=720" -f broadcast.mp4
 
 # A magnet link or a .torrent file (the torrent names the file or folder; Ctrl+C stops, run again to resume)
