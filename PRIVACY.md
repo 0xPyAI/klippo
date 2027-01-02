@@ -149,6 +149,16 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   to Klippo. During a download the app can try alternate DASH or HLS
   locations listed by the manifest. It may reread an HLS master playlist
   to confirm the selected live track or recover a failed segment.
+- for DRM-protected media, the manifest's DRM fields (ContentProtection
+  system IDs, PSSH data, Laurl and protection scheme, and HLS key method,
+  key format, PSSH data URI and scheme), the page's EME key system and PSSH
+  from `generateRequest`, and the URL and headers of a raw Widevine license
+  request (`SignedMessage` POST or PUT). These hints stay in memory for the
+  tab for up to 30 minutes and are sent to Klippo only when you start a
+  download. They are not saved in the download history. A small main-world
+  hook can prefer software Widevine over PlayReady/FairPlay when Widevine
+  is available and replaces hardware robustness requests with
+  `SW_SECURE_CRYPTO`; it also reports the key system and PSSH above.
 - link clicks with the special keys that you set in Klippo (to force or
   prevent a Klippo download);
 - clicks on magnet links, when you let Klippo take them (Options >
@@ -244,6 +254,17 @@ and has no analytics or advertising.
 Klippo uses these details to inspect the media you selected, download it
 and resume it when possible. Klippo keeps its download list and settings
 on your computer (`%APPDATA%\Klippo`).
+
+For DRM-protected streams, Klippo reads the content keys you enter in
+settings or `drm-keys.txt`, or a Widevine device file you choose or place
+at `%APPDATA%\Klippo\widevine\device.wvd`. The keys are saved in Klippo's
+protected settings or in the file you write. To obtain keys from the
+site's license server, Klippo sends its own Widevine license request to the
+license URL supplied by the page, with the page cookies, referer and the
+license request headers captured by the extension. The license response
+and keys stay in memory for the current download; DRM metadata is not
+saved in the download history. Klippo never sends your keys or device file
+to the extension or the developer. Decryption runs locally with FFmpeg.
 
 Starting with 1.9.3 on Windows, Klippo protects its settings, download
 history and rotating backups with the current user's Windows Data

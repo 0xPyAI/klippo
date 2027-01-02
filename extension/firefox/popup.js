@@ -154,7 +154,7 @@ function render(items) {
   latestItems = items;
   const protectedVideo = !!scan.protected || items.some(item => item.encrypted);
   byId("record").disabled = false;
-  byId("canvas").hidden = byId("canvasHint").hidden = protectedVideo || tabId === null;
+  byId("canvas").hidden = byId("canvasHint").hidden = tabId === null;
   byId("recordLabel").textContent = "Record a tab";
   const first = items[0];
   const matched = new Map(suggestions.map(i => [i.url, i]));

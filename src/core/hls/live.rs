@@ -605,6 +605,7 @@ impl HLSGrabber {
         video: MediaPlaylist,
         audio: Option<MediaPlaylist>,
         mut finish: watch::Receiver<bool>,
+        drm_keys: Option<crate::core::drm::DrmKeys>,
     ) -> Result<PathBuf, BoxError> {
         let parent = self.temp_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
@@ -652,6 +653,12 @@ impl HLSGrabber {
         let video_ms = std::mem::take(&mut picture.section_ms);
         let audio_ms = sound.as_mut().map(|track| std::mem::take(&mut track.section_ms)).unwrap_or_default();
         drop((picture, sound));
+        if let Some(keys) = &drm_keys {
+            self.decrypt_sections(work.path(), Stream::Video, video_ms.len(), keys).await?;
+            if has_audio {
+                self.decrypt_sections(work.path(), Stream::Audio, audio_ms.len(), keys).await?;
+            }
+        }
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         let mixed = !hls && has_audio &&
             mkvmux::looks_like_webm(&work.path().join("video.bin")) != mkvmux::looks_like_webm(&work.path().join("audio.bin"));

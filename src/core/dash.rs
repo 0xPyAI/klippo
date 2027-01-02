@@ -235,6 +235,8 @@ pub struct Mpd {
     pub duration: f64,
     pub representations: Vec<Representation>,
     pub live: bool,
+    /// ContentProtection, PSSH and license metadata of the manifest.
+    pub drm: Option<super::drm::DrmInfo>,
     // Each period has a distinct set of alternatives and its own clock.
     period_duration: f64,
     period_id: String,
@@ -337,10 +339,8 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
     if !toks.iter().any(|t| matches!(t, Token::Open(tag) if tag.name == "MPD")) {
         return Err("The address is not a DASH manifest".into());
     }
-    if toks.iter().any(|t| matches!(t, Token::Open(tag) if tag.name == "ContentProtection")) {
-        return Err("This DASH stream is protected (DRM) and cannot be downloaded".into());
-    }
-
+    // DRM metadata stays with the manifest; content keys are resolved before download.
+    let drm = super::drm::drm_from_dash(xml);
     let mut mpd = Mpd::default();
     let mut periods = Vec::new();
     // Context stack: (element name, base URL, template, list, adaptation-set attributes).
@@ -600,6 +600,10 @@ pub(crate) fn inspect(xml: &str, base: &Url) -> Result<Mpd, BoxError> {
         }
     }
     mpd = mpd.split_periods(periods)?;
+    mpd.drm = drm;
+    for period in &mut mpd.following {
+        period.drm = mpd.drm.clone();
+    }
     // The fragment describes a local selection. It never changes the HTTP request.
     if base.fragment().is_some_and(|s| s.split('&').any(|pair| pair == "format=webm")) {
         mpd.select_webm();
@@ -949,9 +953,20 @@ mod tests {
     }
 
     #[test]
-    fn drm_is_refused_and_webm_pairs_with_webm_audio() {
+    fn drm_metadata_is_kept_and_webm_pairs_with_webm_audio() {
         let base = Url::parse("https://x/a.mpd").unwrap();
-        assert!(parse(r#"<MPD><Period><AdaptationSet><ContentProtection schemeIdUri="urn:x"/></AdaptationSet></Period></MPD>"#, &base).is_err());
+        let protected = parse(
+            r#"<MPD mediaPresentationDuration="PT10S"><Period><AdaptationSet mimeType="video/mp4"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/><ContentProtection schemeIdUri="urn:uuid:EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED"><cenc:pssh>AAAA</cenc:pssh></ContentProtection><ContentProtection schemeIdUri="urn:test"><dashif:Laurl>https://lic.example/wv</dashif:Laurl></ContentProtection><Representation id="v" height="720" bandwidth="1"/></AdaptationSet></Period></MPD>"#,
+            &base,
+        )
+        .unwrap();
+        let drm = protected.drm.as_ref().unwrap();
+        assert_eq!(drm.system, "widevine");
+        assert_eq!(drm.scheme, "cenc");
+        assert_eq!(drm.pssh, vec!["AAAA"]);
+        assert_eq!(drm.license_url, "https://lic.example/wv");
+        assert!(protected.playlist(&protected.representations[0]).unwrap().drm.is_some());
+        assert!(parse(r#"<MPD><Period><AdaptationSet><ContentProtection schemeIdUri="urn:x"/></AdaptationSet></Period></MPD>"#, &base).is_ok());
         let webm = parse(
             r#"<MPD><Period><AdaptationSet mimeType="video/webm"><Representation id="1" height="720"/></AdaptationSet><AdaptationSet mimeType="audio/mp4"><Representation id="a" codecs="mp4a.40.2"/></AdaptationSet><AdaptationSet mimeType="audio/webm"><Representation id="o" codecs="opus" bandwidth="1"/><Representation id="v" codecs="vorbis" bandwidth="9"/></AdaptationSet></Period></MPD>"#,
             &base,

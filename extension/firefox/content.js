@@ -672,8 +672,11 @@
   let canvasUntil = 0;
 
   function canvasAllowed() {
+    // EME-protected video cannot be drawn to a canvas, so protected playback
+    // does not block a canvas on the same page. Device and call streams stay excluded.
     return configReady && alive() && allowed({ type: "webm" }) && !siteMatches(panelCfg?.exceptions) &&
-      !items.some(i => i.encrypted && inFrame(i)) && !Array.from(playerVideos()).some(blocked);
+      !Array.from(playerVideos()).some(v => v.srcObject && !workerPlayer(v) &&
+        !(typeof MediaSource !== "undefined" && v.srcObject instanceof MediaSource));
   }
 
   const playerRecorder = createPlayerRecorder({
@@ -991,6 +994,30 @@
   });
 
   listenForPlaylists(resources, send);
+
+  // DRM hints from the page: EME key system/PSSH and license request addresses.
+  window.addEventListener("klippo-drm-eme", event => {
+    if (event.target !== window || typeof event.detail !== "string" || event.detail.length > 200000) return;
+    try {
+      const data = JSON.parse(event.detail);
+      if (!data || typeof data !== "object") return;
+      send({
+        type: "drm-info",
+        keySystem: typeof data.keySystem === "string" ? data.keySystem.slice(0, 128) : "",
+        ...(typeof data.pssh === "string" && data.pssh.length <= 180000 ? { pssh: data.pssh } : {}),
+      });
+    } catch {}
+  }, true);
+  window.addEventListener("klippo-drm-license", event => {
+    if (event.target !== window || typeof event.detail !== "string" || event.detail.length > 200000) return;
+    try {
+      const data = JSON.parse(event.detail);
+      if (!data || typeof data.url !== "string") return;
+      const url = playerAddress(data.url);
+      if (!url) return;
+      send({ type: "drm-info", licenseUrl: url, headers: data.headers && typeof data.headers === "object" ? data.headers : {} });
+    } catch {}
+  }, true);
 
   // A player can be mounted after the stream list arrived. A control or
   // overlay can receive the pointer instead of the player underneath.

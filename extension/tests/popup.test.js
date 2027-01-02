@@ -304,7 +304,7 @@ test("recording opens a visible local page without the source URL or reuses the 
   assert.match(protectedTab.el("emptyHelp").textContent, /DRM capture assist/);
 });
 
-test("the canvas picker targets the current tab only after a trusted click and hides for protected video", async () => {
+test("the canvas picker stays available on protected pages and targets the current tab only after a trusted click", async () => {
   const sent = [];
   const { el, window, update } = await popup({ url: movie.url, send(msg) { sent.push(msg); return { ok: true }; } });
   const canvas = el("canvas");
@@ -312,11 +312,8 @@ test("the canvas picker targets the current tab only after a trusted click and h
   await canvas.click({ isTrusted: false });
   assert.equal(sent.length, 0);
   update([{ ...movie, encrypted: true }]);
-  assert.equal(canvas.hidden, true);
-  assert.equal(el("canvasHint").hidden, true);
-  await canvas.click({ isTrusted: true });
-  assert.equal(sent.length, 0);
-  update([movie]);
+  assert.equal(canvas.hidden, false);
+  assert.equal(el("canvasHint").hidden, false);
   await canvas.click({ isTrusted: true });
   assert.deepEqual(sent, [{ type: "klippo-select-canvas", id: 42 }]);
   assert.equal(window.closed, true);
@@ -364,7 +361,7 @@ test("diagnostics distinguish protection, unsupported pages, streams and site ex
     assert.match(el("emptyHelp").textContent, text);
     if (diagnostics.protected) {
       assert.equal(el("record").disabled, false);
-      assert.equal(el("canvas").hidden, true);
+      assert.equal(el("canvas").hidden, false);
     }
   }
 });

@@ -45,7 +45,8 @@ The EXE, MSI and extension ZIPs all include build `2027010202`.
   [record a browser tab](#record-a-browser-tab) in real time.
 - **Save streams.** Choose a camera or encoding, [record live HLS or
   DASH](#record-a-live-stream) and save supported Smooth Streaming video.
-  Some combinations need FFmpeg. DRM-protected streams cannot be downloaded.
+  Some combinations need FFmpeg. [DRM-protected streams](#drm-protected-streams)
+  can be saved with content keys or a Widevine device.
 - **Keep one-use downloads working.** The browser can finish temporary
   links and [Flaticon icons](#flaticon-icons-and-http-403) before Klippo
   imports the completed file.
@@ -274,8 +275,9 @@ full source. The finished size counts only the clips you kept.
   M3U lists, live and finished HLS and DASH streams, and selected
   [Smooth Streaming manifests](#video-capture-and-browser-downloads-in-195).
   It supports HLS variables and DASH videos spanning multiple periods.
-  Dynamic or signed-in pages may require the browser extension. Klippo
-  skips DRM-protected media.
+  Dynamic or signed-in pages may require the browser extension.
+  [DRM-protected streams](#drm-protected-streams) need content keys or a
+  Widevine device.
 - Optional **yt-dlp** can inspect additional video pages and playlists.
   **FFmpeg** provides local thumbnails, previews, chapter export and
   conversion. Keep **FFprobe** beside FFmpeg so Klippo can read the
@@ -286,6 +288,43 @@ full source. The finished size counts only the clips you kept.
 - Choose **Convert media** on a finished video or audio file. Select MP4,
   WebM, MP3, M4A or WAV and a destination. Klippo keeps the original,
   refuses to replace an existing output and lets you cancel the conversion.
+
+### DRM-protected streams
+
+Klippo can save DRM-protected HLS and DASH streams, live or finished, when
+you provide content keys or a Widevine device file. It also decrypts direct
+encrypted MP4 files when their DRM metadata is known. New in extension build
+`2027010204`.
+
+- In **Settings > Downloads > Video streams**, enter **DRM content keys**
+  as `KID:KEY` or a bare `KEY` (hex, one per line), or choose a **Widevine
+  device** `.wvd` file. Klippo also reads `%APPDATA%\Klippo\drm-keys.txt`
+  and `%APPDATA%\Klippo\widevine\device.wvd` automatically.
+- In the console, use `--drm-key KID:KEY` (repeatable) or a bare key, and
+  `--widevine-device C:\path\device.wvd`, for example with `--hls` or
+  `--record-live`.
+- The browser extension reads DRM metadata from the manifest
+  (`ContentProtection`, `cenc:pssh`, `Laurl`, `#EXT-X-KEY` /
+  `#EXT-X-SESSION-KEY`) and from the page's EME session: key system,
+  PSSH and a raw Widevine license request URL with its headers. When Klippo
+  reports that keys or a Widevine device are available, protected HLS and
+  DASH rows become downloadable and encrypted **LIVE · Record** entries work.
+- Klippo asks the site's license server for content keys with your Widevine
+  device, using the page's cookies, referer and captured license headers.
+  **FFmpeg** is required for decryption; install it under **Tasks > Video
+  tools**. Keys and license metadata stay in memory and settings; DRM
+  metadata is not saved to the download history.
+
+Limits: you need keys that decrypt the stream or a device identity that the
+license server accepts. DRM systems other than Widevine need manual content
+keys. Sites with custom-wrapped license requests, or license servers that
+demand a privacy/service certificate or a hardware-backed device, may need
+manual keys too.
+Encrypted MPEG-TS segments and YouTube DRM films are not decrypted by the
+stream downloader; record protected playback from the browser instead.
+Playback capture prefers software Widevine on Chromium so the
+[DRM capture assist](extension/README.md#drm-protected-playback) can see
+protected frames; sites that only accept PlayReady keep PlayReady.
 
 ### Install or update video tools
 
@@ -392,7 +431,9 @@ tracks as separate files.
 Recordings start immediately and cannot be queued or resumed. **Record again**
 starts a new recording near the current broadcast position. YouTube live
 recording through the bundled player integration requires an accessible
-HLS playlist. Live SABR and DRM-protected broadcasts are unsupported.
+HLS playlist. Live SABR is unsupported. DRM-protected HLS and DASH
+broadcasts can be recorded with [content keys or a Widevine
+device](#drm-protected-streams); FFmpeg decrypts the saved stream.
 
 With **low-latency HLS**, Klippo can record completed
 parts before a full segment arrives. Klippo skips preload hints. If parts
@@ -425,14 +466,15 @@ Select a canvas** and point to it within 30 seconds, or hold **Shift** and
 move the pointer over it. Select **Record this canvas > Start recording**.
 Canvas recordings are video only, up to 30 frames per second. For sound,
 use [Record a tab](#record-a-browser-tab). Browser restrictions can prevent
-capture. Klippo excludes protected playback and device or call streams.
+capture. Klippo excludes device or call streams. Protected playback does not
+block canvas selection, but EME-protected frames cannot be drawn to a canvas.
 
 Keep the page open. Playback pauses also pause the recording. **Pause**
 lets you skip a portion manually. Select **Stop and save** to finish.
 If the player ends or changes source, Klippo finishes the current clip.
 For a silent clip, clear **Include player audio** before starting.
 If the browser blocks player capture, try [recording the tab](#record-a-browser-tab)
-for permitted content. Extension build `2027010203` can record protected
+for permitted content. Extension build `2027010204` can record protected
 playback through the tab with DRM capture assist; see
 [DRM-protected playback](extension/README.md#drm-protected-playback).
 
@@ -453,16 +495,16 @@ The tab recorder rejects window and desktop shares and never uses the
 microphone. It stops when sharing ends or a required track ends.
 
 **DRM-protected playback** works with DRM capture assist in extension build
-`2027010203`. Open the popup on the tab that plays the video, choose
+`2027010204`. Open the popup on the tab that plays the video, choose
 **Record a tab**, then share that tab. While sharing, Klippo puts protected
 video on the normal page surface with an invisible style that it removes
 when recording stops. This captures software-protected Widevine (L3)
-playback in Chromium browsers. Hardware-protected playback (for example
-PlayReady SL3000 or Widevine L1) still records black, and browser changes
-can affect the assist. DRM-protected streams still cannot be downloaded or
-decrypted, and live HLS or DASH recording still rejects them. See
+playback in Chromium browsers. On multi-DRM pages the extension prefers
+software Widevine over hardware PlayReady so the assist can see the picture;
+sites that only accept PlayReady keep PlayReady and still record black. See
 [DRM-protected playback](extension/README.md#drm-protected-playback) for
-details and limits.
+details and limits. To save a protected stream without re-encoding, add
+[content keys or a Widevine device](#drm-protected-streams).
 
 **For long recordings**, select **Write to disk while recording** before
 starting either recorder, where available. Choose a WebM file when prompted.
@@ -969,8 +1011,9 @@ older version, upgrade first to use this option.
   supports `#EXT-X-MAP` and `#EXT-X-BYTERANGE`, downloads parts in parallel,
   resumes by part and joins them into one file. AES-128 streams are
   decrypted. For an ongoing broadcast, choose **Record live** in the
-  desktop app. Klippo follows the playlist as segments arrive and rejects
-  DRM streams (SAMPLE-AES, FairPlay, Widevine).
+  desktop app. Klippo follows the playlist as segments arrive. DRM-protected
+  streams (SAMPLE-AES, Widevine, PlayReady) are decrypted with
+  [content keys or a Widevine device](#drm-protected-streams).
 - **TS to MP4**: an MPEG-TS stream with H.264 video and AAC audio is saved
   as a regular MP4 file (an M4A file when it has only audio). The frames are
   copied, not encoded again: the index goes at the start of the file, B-frame
@@ -1423,8 +1466,10 @@ tests/                    integration tests
 
 - SOCKS4 is used only for a proxy that comes from the browser; Options set
   SOCKS5.
-- DRM-protected streams (SAMPLE-AES, FairPlay, Widevine) cannot be
-  downloaded or decrypted. Browser recording of protected playback uses
+- DRM-protected streams need content keys or a Widevine device that the
+  license server accepts; [FFmpeg](#drm-protected-streams) performs the
+  decryption. FairPlay and PlayReady license requests are not built in:
+  supply content keys instead. Browser recording of protected playback uses
   [DRM capture assist](extension/README.md#drm-protected-playback) and
   works only where the browser's software DRM path permits capture.
 - YouTube videos saved by the first YouTube builds (1.3.0 before the

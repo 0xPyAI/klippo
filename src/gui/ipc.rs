@@ -105,6 +105,9 @@ pub struct IpcMessage {
     /// The master playlist of an HLS quality (its audio languages and subtitles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_url: Option<String>,
+    /// DRM metadata (PSSH, license URL and headers) from the browser extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drm: Option<crate::core::drm::DrmInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -63,6 +63,10 @@ pub struct DownloadRequest {
     pub subtitles: Option<Vec<crate::core::tracks::Track>>,
     /// The master playlist of an HLS quality from the browser.
     pub master_url: Option<String>,
+    /// Content keys and Widevine device from the settings.
+    pub drm: crate::core::drm::DrmOptions,
+    /// DRM metadata sent by the browser extension.
+    pub drm_info: Option<crate::core::drm::DrmInfo>,
     /// `DownloadKind::Torrent`: the info hash from an earlier start (its metadata is kept).
     pub torrent_hash: Option<String>,
     /// The torrent's files to download (None: all).
@@ -521,7 +525,7 @@ fn build_job(mut req: DownloadRequest, global_limiter: TokenBucketLimiter, sink:
             engine.set_file_time_from_server(req.set_file_time);
             let control = engine.control();
             let export = chapters.map(|p| (p, control.cancellation()));
-            (Control::Http(control), Box::pin(run_http(req.id, engine, sink, export, req.request, req.subtitles.unwrap_or_default())))
+            (Control::Http(control), Box::pin(run_http(req.id, engine, sink, export, req.request, req.subtitles.unwrap_or_default(), req.drm, req.drm_info, req.ffmpeg)))
         }
         DownloadKind::Hls => {
             let reset = req.fresh.then(|| HLSGrabber::temp_dir_for(&req.save_path));
@@ -535,6 +539,7 @@ fn build_job(mut req: DownloadRequest, global_limiter: TokenBucketLimiter, sink:
             grabber.set_ts_to_mp4(req.ts_to_mp4);
             grabber.set_record_live(req.record_live);
             grabber.set_ffmpeg(&req.ffmpeg);
+            grabber.set_drm(req.drm.keys.clone(), req.drm.widevine_device.clone(), req.drm_info.clone());
             grabber.set_languages(req.audio_langs.clone(), req.subtitle_langs.clone());
             grabber.set_subtitles(req.subtitles.clone());
             grabber.set_master_url(req.master_url.clone());
@@ -644,6 +649,7 @@ fn eta(total: Option<u64>, downloaded: u64, speed_bps: f64) -> Option<u64> {
 async fn run_http(
     id: u64, mut engine: DownloadEngine, sink: EventSink, chapters: Option<ChapterJob>,
     options: crate::core::http::RequestOptions, captions: Vec<crate::core::tracks::Track>,
+    drm: crate::core::drm::DrmOptions, drm_info: Option<crate::core::drm::DrmInfo>, ffmpeg: String,
 ) {
     sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Connecting, error: None });
 
@@ -730,6 +736,14 @@ async fn run_http(
     let final_status = *engine.status.read().await;
     match final_status {
         EngineStatus::Completed => {
+            if let Some(info) = &drm_info {
+                if !info.is_empty() {
+                    if let Err(error) = decrypt_download(&engine.output_path(), &ffmpeg, &drm, info, &options).await {
+                        sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Failed, error: Some(error) });
+                        return;
+                    }
+                }
+            }
             if let Some(export) = chapters {
                 finish_chapters(id, engine.output_path(), export, &sink).await;
                 return;
@@ -751,6 +765,32 @@ async fn run_http(
             sink.send(GuiEvent::StatusChanged { id, status: DownloadStatus::Failed, error: Some(error) });
         }
     }
+}
+
+/// Decrypt a completed protected file with content keys (settings keys or a
+/// Widevine license). The file is replaced only after FFmpeg succeeds.
+async fn decrypt_download(
+    path: &std::path::Path, ffmpeg: &str, options: &crate::core::drm::DrmOptions,
+    info: &crate::core::drm::DrmInfo, request: &crate::core::http::RequestOptions,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let client = request.build_client().map_err(|e| e.to_string())?;
+    let mut meta = info.clone();
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| format!("Could not open the downloaded file for DRM decryption. {e}"))?;
+    let mut head = Vec::new();
+    (&mut file).take(4 * 1024 * 1024).read_to_end(&mut head).await.map_err(|e| e.to_string())?;
+    drop(file);
+    let keys = crate::core::drm::obtain_keys(&client, request, &mut meta, options, Some(&head)).await?;
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".dec.mp4");
+    let temporary = std::path::PathBuf::from(temporary);
+    let _ = tokio::fs::remove_file(&temporary).await;
+    crate::core::drm::decrypt_media(ffmpeg, path, &temporary, &keys).await?;
+    tokio::fs::rename(&temporary, path).await.map_err(|e| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("Could not replace the encrypted file. {e}")
+    })?;
+    Ok(())
 }
 
 /// Runs a stream download (HLS or YouTube) and reports its progress.

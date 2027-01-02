@@ -135,6 +135,11 @@ impl RequestOptions {
         self.finish(client.get(url), self.same_site(url))
     }
 
+    /// POST to the site's license server with the download's credentials.
+    pub(crate) fn post(&self, client: &Client, url: &str) -> RequestBuilder {
+        self.finish(client.post(url), true)
+    }
+
     /// The initial file request can be a GET or an explicit form POST.
     pub fn download(&self, client: &Client, url: &str) -> RequestBuilder {
         match self.post {

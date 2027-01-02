@@ -12,6 +12,51 @@
   let requestNumber = 0;
   let reading = 0, blobReads = 0, eventStreams = 0;
   window.addEventListener?.("pagehide", clear);
+  const licenseSeen = new Map();
+
+  // A DRM license request carries the CDM's SignedMessage protobuf (type 1 =
+  // LICENSE_REQUEST starts 08 01 12), or its base64 form (CAES...).
+  function licenseHeaders(value) {
+    const out = {};
+    const add = (k, v) => {
+      if (Object.keys(out).length < 24 && typeof k === "string" && typeof v === "string" && k.length <= 128 && v.length <= 8192) out[k] = v;
+    };
+    try {
+      if (!value) return out;
+      if (typeof Headers === "function" && value instanceof Headers) value.forEach((v, k) => add(k, v));
+      else if (Array.isArray(value)) for (const pair of value) { if (Array.isArray(pair)) add(pair[0], pair[1]); }
+      else if (typeof value === "object") for (const [k, v] of Object.entries(value)) add(k, v);
+    } catch {}
+    return out;
+  }
+
+  function looksLikeLicenseBody(body) {
+    try {
+      if (!body) return false;
+      let view = null;
+      if (body instanceof ArrayBuffer) view = new Uint8Array(body);
+      else if (ArrayBuffer.isView(body)) view = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      if (view) return view.length >= 32 && view.length <= 8 * 1024 * 1024 && view[0] === 0x08 && view[1] === 0x01 && view[2] === 0x12;
+      if (typeof body === "string") return body.length <= 8 * 1024 * 1024 && /(?:^|["=:,\s])CAES[A-Za-z0-9+/=_-]{40,}/.test(body);
+      if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+        for (const [, v] of body) if (/^CAES[A-Za-z0-9+/=_-]{40,}$/.test(v)) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function announceLicense(url, headers) {
+    const license = address(url);
+    if (!license) return;
+    const signature = license + "|" + JSON.stringify(headers);
+    const now = Date.now();
+    if (licenseSeen.has(signature) && now - licenseSeen.get(signature) < 30000) return;
+    licenseSeen.set(signature, now);
+    if (licenseSeen.size > 32) licenseSeen.delete(licenseSeen.keys().next().value);
+    try {
+      window.dispatchEvent(new CustomEvent("klippo-drm-license", { detail: JSON.stringify({ url: license, headers }) }));
+    } catch {}
+  }
 
   function address(value) {
     try {
@@ -2309,6 +2354,9 @@
       const promise = Reflect.apply(original, this, arguments);
       try {
         const method = String(init?.method || input?.method || "GET").toUpperCase();
+        if ((method === "POST" || method === "PUT") && looksLikeLicenseBody(init?.body)) {
+          announceLicense(input?.url || input, licenseHeaders(init?.headers));
+        }
         if (method === "GET" || method === "POST") {
           const request = address(input?.url || input);
           const revision = ++requestNumber, page = pageStamp();
@@ -2390,6 +2438,24 @@
         pending.set(this, verb === "GET" || verb === "POST" ? { request: address(url), post: verb === "POST", revision: ++requestNumber, page: pageStamp() } : null);
       } catch {}
       return result;
+    };
+    const xhrHeaders = new WeakMap();
+    const setHeader = proto.setRequestHeader;
+    if (typeof setHeader === "function") proto.setRequestHeader = function setRequestHeader(name, value) {
+      try {
+        const list = xhrHeaders.get(this) || {};
+        if (Object.keys(list).length < 24 && typeof name === "string" && typeof value === "string" && name.length <= 128 && value.length <= 8192) list[name] = value;
+        xhrHeaders.set(this, list);
+      } catch {}
+      return Reflect.apply(setHeader, this, arguments);
+    };
+    const sendBody = proto.send;
+    if (typeof sendBody === "function") proto.send = function send(body) {
+      try {
+        const op = pending.get(this);
+        if (op?.post && looksLikeLicenseBody(body)) announceLicense(op.request, licenseHeaders(xhrHeaders.get(this)));
+      } catch {}
+      return Reflect.apply(sendBody, this, arguments);
     };
   } catch {}
 })();

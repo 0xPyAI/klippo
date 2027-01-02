@@ -82,13 +82,19 @@ impl HLSGrabber {
         Ok((index, webm.unwrap_or(false)))
     }
 
-    pub(super) async fn assemble_periods(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>) -> Result<PathBuf, BoxError> {
+    pub(super) async fn assemble_periods(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>, drm_keys: Option<&crate::core::drm::DrmKeys>) -> Result<PathBuf, BoxError> {
         if let Some(dir) = self.output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
         }
         let work = tempfile::Builder::new().prefix("periods-").tempdir_in(&self.temp_dir)?;
         let picture = self.write_periods(video, Stream::Video, work.path())?;
         let sound = audio.map(|a| self.write_periods(a, Stream::Audio, work.path())).transpose()?;
+        if let Some(keys) = drm_keys {
+            self.decrypt_sections(work.path(), Stream::Video, picture.len(), keys).await?;
+            if let Some(counts) = &sound {
+                self.decrypt_sections(work.path(), Stream::Audio, counts.len(), keys).await?;
+            }
+        }
         let path = self.join_sections(work.path(), &picture, sound.as_deref(), video.period_ends.is_empty()).await?;
         drop(work);
         let _ = resume::clear(&self.temp_dir, Source::Hls);

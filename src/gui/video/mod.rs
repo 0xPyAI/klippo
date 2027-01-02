@@ -221,12 +221,30 @@ pub fn settings(ui: &mut egui::Ui, prefs: &mut Preferences) {
             }
             ui.end_row();
         }
+        let keys_label = ui.label("DRM content keys");
+        ui.add(egui::TextEdit::multiline(&mut prefs.drm_keys).desired_rows(2).desired_width(320.)
+            .hint_text("KID:KEY or KEY, one per line"))
+            .labelled_by(keys_label.id)
+            .on_hover_text("Content keys for DRM-protected streams. Klippo also reads %APPDATA%\\Klippo\\drm-keys.txt.");
+        ui.end_row();
+        let device_label = ui.label("Widevine device");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut prefs.widevine_device).desired_width(210.)
+                .hint_text("Automatic: %APPDATA%\\Klippo\\widevine\\device.wvd"))
+                .labelled_by(device_label.id);
+            if ui.button("Browse…").clicked() {
+                if let Some(file) = rfd::FileDialog::new().set_title("Select a Widevine device").add_filter("Widevine device", &["wvd"]).pick_file() {
+                    prefs.widevine_device = file.display().to_string();
+                }
+            }
+        });
+        ui.end_row();
     });
     playlist_numbering(ui, &mut prefs.playlist_names);
     for (name, label, refresh) in automatic {
         show_automatic_helper(ui, name, label, refresh);
     }
-    note(ui, "FFmpeg enables previews and conversion. Optional yt-dlp supports additional video pages and playlists.");
+    note(ui, "FFmpeg enables previews, conversion and DRM decryption. Optional yt-dlp supports additional video pages and playlists. DRM streams also need content keys or a Widevine device that the site's license server accepts.");
     if !prefs.sites.is_empty() {
         ui.collapsing(format!("Website presets ({})", prefs.sites.len()), |ui| {
             prefs.sites.retain(|host, preset| {

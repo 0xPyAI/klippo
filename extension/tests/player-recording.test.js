@@ -414,9 +414,8 @@ test("canvas selection is explicit, video only, and never inherits a page downlo
   }
 });
 
-test("canvas respects exclusions, protected frames, device streams, browser denials and Escape", async () => {
+test("canvas respects exclusions, device streams, browser denials and Escape, and stays usable with protected playback", async () => {
   for (const opts of [{ config: { exceptions: ["example.org"] } }, { config: { types: ["mp4"] } },
-    { items: [{ ...item(master), encrypted: true }] }, { peers: [Object.assign(new Video({}), { mediaKeys: {} })] },
     { peers: [Object.assign(new Video({}), { srcObject: {} })] }]) {
     const f = await fixture({ props: canvas, ...opts });
     let allowed;
@@ -424,6 +423,15 @@ test("canvas respects exclusions, protected frames, device streams, browser deni
     assert.equal(allowed, false);
     f.ui.hover(100, f.player, { isTrusted: true, shiftKey: true });
     assert.notEqual(f.ui.main.title, "Record this canvas");
+    assert.equal(f.streams.length, 0);
+  }
+  for (const opts of [{ items: [{ ...item(master), encrypted: true }] }, { peers: [Object.assign(new Video({}), { mediaKeys: {} })] }]) {
+    const f = await fixture({ props: canvas, ...opts });
+    let allowed;
+    f.ui.receive({ type: "klippo-select-canvas" }, {}, reply => { allowed = reply.ok; });
+    assert.equal(allowed, true, "protected playback does not block a canvas");
+    f.ui.hover(100, f.player, { isTrusted: true, shiftKey: true });
+    assert.equal(f.ui.main.title, "Record this canvas");
     assert.equal(f.streams.length, 0);
   }
   const f = await fixture({ props: canvas, denied: true });

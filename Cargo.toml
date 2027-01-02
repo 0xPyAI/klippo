@@ -36,6 +36,8 @@ raw-window-handle = "0.6"
 base64 = "0.22"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# Widevine license requests (device RSA signing and OAEP session keys, core/drm.rs).
+rsa = { version = "0.9", features = ["sha1", "getrandom"] }
 suppaftp = "12"
 socks = "0.3"
 getrandom = "0.3"

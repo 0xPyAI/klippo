@@ -90,9 +90,11 @@ Long description:
 > build. For permitted content, record one player, a selected canvas or a
 > browser tab. Save the WebM locally. Player and tab recordings can include
 > sound. Canvas recordings are silent. Supported browsers
-> can write long recordings to disk. Downloads skip DRM-protected streams;
-> browser recording of protected playback can use DRM capture assist where
-> the browser allows it and hardware DRM does not block it.
+> can write long recordings to disk. Browser recording of protected
+> playback can use DRM capture assist where the browser allows it. When the
+> desktop app has content keys or a Widevine device, protected HLS and DASH
+> streams can be sent to it for local decryption; otherwise protected
+> streams stay disabled.
 >
 > The extension needs the Klippo program: https://github.com/0xPyAI/klippo
 > Klippo can inspect playlists and check a video link you select on its

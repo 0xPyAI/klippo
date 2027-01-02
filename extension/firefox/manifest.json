@@ -68,6 +68,19 @@
         "https://*/*"
       ],
       "js": [
+        "drm_main.js"
+      ],
+      "all_frames": true,
+      "match_origin_as_fallback": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
         "playlist_main.js"
       ],
       "all_frames": true,

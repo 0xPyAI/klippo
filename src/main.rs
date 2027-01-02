@@ -82,6 +82,14 @@ struct Cli {
     #[arg(long = "sub-lang")]
     sub_lang: Option<String>,
 
+    /// DRM content key for protected streams: KID:KEY, KID=KEY or a bare KEY (repeatable)
+    #[arg(long = "drm-key")]
+    drm_key: Vec<String>,
+
+    /// Widevine device file (.wvd) for DRM license requests
+    #[arg(long = "widevine-device")]
+    widevine_device: Option<String>,
+
     /// Download in the console instead of the window
     #[arg(long = "cli")]
     cli_mode: bool,
@@ -386,6 +394,14 @@ fn run_cli(cli: &Cli) -> Result<(), BoxError> {
             grabber.set_request_options(request_options(cli)?);
             grabber.set_ts_to_mp4(!cli.keep_ts);
             grabber.set_record_live(cli.record_live);
+            let app_data = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Klippo"));
+            let mut keys = app_data.as_ref().map(|dir| klippo::core::drm::load_keys_file(&klippo::core::drm::default_keys_path(dir))).unwrap_or_default();
+            for value in &cli.drm_key {
+                keys.extend(&klippo::core::drm::DrmKeys::parse(value)?);
+            }
+            let device = cli.widevine_device.clone().map(PathBuf::from)
+                .or_else(|| app_data.as_ref().map(|dir| klippo::core::drm::default_device_path(dir)));
+            grabber.set_drm(keys, device.filter(|p| p.is_file()), None);
             let langs = |text: &str| klippo::core::tracks::parse_languages(text);
             let subtitles = cli.sub_lang.as_deref().map(|l| if l.trim().eq_ignore_ascii_case("all") { Vec::new() } else { langs(l) });
             grabber.set_languages(cli.audio_lang.as_deref().map(langs).unwrap_or_default(), subtitles);

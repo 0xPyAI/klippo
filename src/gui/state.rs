@@ -434,6 +434,9 @@ pub struct DownloadItem {
     /// The master playlist of an HLS quality from the browser (its languages and subtitles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_url: Option<String>,
+    /// DRM metadata for this stream from the browser or manifest (not saved to history).
+    #[serde(skip)]
+    pub drm: Option<crate::core::drm::DrmInfo>,
     /// A torrent's name and files, when they are known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent: Option<crate::core::torrent::TorrentInfo>,
@@ -1698,6 +1701,8 @@ pub struct AddDialog {
     pub post_type: Option<String>,
     /// The master playlist of the HLS quality that the browser sent.
     pub master_url: Option<String>,
+    /// DRM metadata from the browser or manifest.
+    pub drm: Option<crate::core::drm::DrmInfo>,
     /// The stream's audio languages and subtitles.
     pub tracks: crate::gui::streams::TracksState,
     /// The chosen audio track (an index into the stream's audio list).
@@ -1733,6 +1738,7 @@ impl AddDialog {
         self.post_data = None;
         self.post_type = None;
         self.master_url = None;
+        self.drm = None;
         if self.step == AddStep::Info {
             self.username.clear();
             self.password.clear();
@@ -1980,6 +1986,8 @@ pub struct NewDownload {
     pub subtitles: Option<Vec<crate::core::tracks::Track>>,
     /// The master playlist of an HLS quality from the browser.
     pub master_url: Option<String>,
+    /// DRM metadata from the browser or manifest.
+    pub drm: Option<crate::core::drm::DrmInfo>,
     /// A torrent's name and files, when they are known.
     pub torrent: Option<crate::core::torrent::TorrentInfo>,
     /// The torrent's files to download (None: all).
@@ -2565,6 +2573,7 @@ impl KlippoApp {
             self.add.dir_edited = true;
         }
         self.add.master_url = msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://"));
+        self.add.drm = msg.drm.as_ref().and_then(crate::core::drm::sanitize);
         self.add.from_browser = msg.from_browser;
         self.add.browser_size = msg.browser_size;
         self.add.private = msg.private;
@@ -2815,6 +2824,7 @@ impl KlippoApp {
             post_type: self.add.post_type.clone(),
             subtitles: None,
             master_url: self.add.master_url.clone(),
+            drm: self.add.drm.clone(),
             torrent: None,
             torrent_files: None,
         };
@@ -3028,6 +3038,7 @@ impl KlippoApp {
             server_version: None,
             subtitles: new.subtitles,
             master_url: new.master_url,
+            drm: new.drm,
             torrent: new.torrent,
             torrent_files: new.torrent_files,
         };
@@ -3105,6 +3116,7 @@ impl KlippoApp {
             post_data: msg.post_data.clone(),
             post_type: msg.post_type.clone(),
             master_url: msg.master_url.clone().filter(|m| m.starts_with("http://") || m.starts_with("https://")),
+            drm: msg.drm.as_ref().and_then(crate::core::drm::sanitize),
             filename_auto: msg.filename.is_none() || kind == DownloadKind::Torrent,
             dir: msg.dir.clone().map(PathBuf::from).unwrap_or_else(|| self.settings.category_dir(category)),
             url,
@@ -3172,6 +3184,11 @@ impl KlippoApp {
             subtitle_langs: self.settings.subtitle_langs(),
             subtitles: item.subtitles.clone(),
             master_url: item.master_url.clone(),
+            drm: crate::core::drm::DrmOptions {
+                keys: crate::core::drm::settings_keys(&self.settings.video, &app_data_dir()),
+                widevine_device: crate::core::drm::settings_device(&self.settings.video, &app_data_dir()),
+            },
+            drm_info: item.drm.clone(),
             torrent_hash: item.torrent.as_ref().map(|t| t.info_hash.clone()),
             torrent_files: item.torrent_files.clone(),
             torrent: self.settings.torrent_settings(),

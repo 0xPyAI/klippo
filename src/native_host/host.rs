@@ -69,6 +69,8 @@ pub struct ExtensionRequest {
     pub path: Option<String>,
     /// The master playlist of an HLS quality (its audio languages and subtitles).
     pub master_url: Option<String>,
+    /// DRM metadata from the page's player or manifest.
+    pub drm: Option<crate::core::drm::DrmInfo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,6 +107,9 @@ pub struct ExtensionResponse {
     /// The background script uses this order to estimate the selected audio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_languages: Option<Vec<String>>,
+    /// Whether Klippo has content keys or a Widevine device for protected streams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drm: Option<bool>,
 }
 
 impl ExtensionResponse {
@@ -112,7 +117,7 @@ impl ExtensionResponse {
         Self {
             status: status.to_string(), message: message.into(), file_types: None, exceptions: None,
             keys: None, menu: None, panel: None, capture_fetched: None, magnet: None,
-            video_quality: None, audio_languages: None, extension_build: None, imported: None, site_presets: None,
+            video_quality: None, audio_languages: None, drm: None, extension_build: None, imported: None, site_presets: None,
         }
     }
 }
@@ -211,6 +216,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
             video_quality: Some(settings.video.quality),
             audio_languages: Some(settings.audio_langs()),
             site_presets: Some(settings.video.sites.clone()),
+            drm: Some(crate::core::drm::credentials_available(&settings.video, &app_data_dir())),
             ..ExtensionResponse::new("ok", "config")
         },
         "batch" => {
@@ -270,6 +276,7 @@ pub fn handle_request(req: ExtensionRequest) -> ExtensionResponse {
                 post_data: req.post_data.filter(|d| !d.is_empty()),
                 post_type: req.post_type,
                 master_url: req.master_url.filter(|m| m.starts_with("http://") || m.starts_with("https://")),
+                drm: req.drm.as_ref().and_then(crate::core::drm::sanitize),
                 ..Default::default()
             };
             if deliver_or_launch(&msg) {

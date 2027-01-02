@@ -34,6 +34,10 @@ pub struct Preferences {
     pub playlist_names: PlaylistNames,
     pub ffmpeg: String,
     pub extractor: String,
+    /// DRM content keys: `KID:KEY` or a bare `KEY`, one per line.
+    pub drm_keys: String,
+    /// Path to a Widevine device (`.wvd`) file for license requests.
+    pub widevine_device: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

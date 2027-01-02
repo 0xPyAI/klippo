@@ -6,6 +6,7 @@ pub mod http;
 pub mod engine;
 pub mod ftp;
 pub mod dash;
+pub mod drm;
 pub mod hls;
 pub mod mkvmux;
 pub mod mp4mux;

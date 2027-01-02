@@ -106,6 +106,8 @@ pub struct MediaPlaylist {
     /// End part indices, including each period's own initialization section.
     pub(crate) period_ends: Vec<usize>,
     pub(crate) dash: Option<Box<dash::Window>>,
+    /// DRM metadata of the stream (ContentProtection, PSSH, license URL).
+    pub drm: Option<super::drm::DrmInfo>,
 }
 
 impl MediaPlaylist {
@@ -349,6 +351,12 @@ pub struct HLSGrabber {
     finish_tx: Option<Arc<watch::Sender<bool>>>,
     cancel_tx: Arc<watch::Sender<bool>>,
     cancel_rx: watch::Receiver<bool>,
+    /// Content keys supplied by the user (`drm-keys.txt`, settings or CLI).
+    drm_keys: super::drm::DrmKeys,
+    /// Optional Widevine device file for license requests.
+    widevine_device: Option<PathBuf>,
+    /// DRM metadata sent by the browser extension.
+    drm_info: Option<super::drm::DrmInfo>,
 }
 
 impl HLSGrabber {
@@ -375,7 +383,17 @@ impl HLSGrabber {
             finish_tx: None,
             cancel_tx: Arc::new(cancel_tx),
             cancel_rx,
+            drm_keys: super::drm::DrmKeys::default(),
+            widevine_device: None,
+            drm_info: None,
         }
+    }
+
+    /// DRM credentials and the browser's license metadata for this download.
+    pub fn set_drm(&mut self, keys: super::drm::DrmKeys, widevine_device: Option<PathBuf>, info: Option<super::drm::DrmInfo>) {
+        self.drm_keys = keys;
+        self.widevine_device = widevine_device.filter(|p| p.is_file());
+        self.drm_info = info;
     }
 
     /// Folder that holds downloaded parts until they are merged.
@@ -704,11 +722,12 @@ impl HLSGrabber {
             None => None,
         };
 
+        let drm_keys = self.resolve_drm_keys(&client, &video, audio.as_ref()).await?;
         if let Some(finish) = &self.finish_tx {
             if !video.live {
                 return Err("This broadcast is no longer live. Download it as a finished video instead.".into());
             }
-            return self.record(&client, video, audio, finish.subscribe()).await;
+            return self.record(&client, video, audio, finish.subscribe(), drm_keys).await;
         }
         if audio.as_ref().is_some_and(|a| a.partial.skipped) {
             return Err("This HLS update omits earlier audio. Open the full playlist to save it.".into());
@@ -845,9 +864,9 @@ impl HLSGrabber {
 
         self.progress.stage.store(HlsProgress::MERGING, Ordering::Relaxed);
         let (path, start) = if !sections {
-            self.assemble(&video, audio.as_ref()).await?
+            self.assemble(&video, audio.as_ref(), drm_keys.as_ref()).await?
         } else {
-            (self.assemble_periods(&video, audio.as_ref()).await?, 0.)
+            (self.assemble_periods(&video, audio.as_ref(), drm_keys.as_ref()).await?, 0.)
         };
         let chosen = match (&self.subtitles, &self.subtitle_langs) {
             (Some(list), _) => list.clone(),
@@ -862,6 +881,83 @@ impl HLSGrabber {
 
     fn note(&self, text: String) {
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+    }
+
+    /// Merged DRM metadata of the request and the resolved playlists.
+    fn drm_metadata(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>) -> Option<super::drm::DrmInfo> {
+        let mut info = self.drm_info.clone().unwrap_or_default();
+        if let Some(drm) = &video.drm { info.merge(drm); }
+        if let Some(drm) = audio.and_then(|a| a.drm.as_ref()) { info.merge(drm); }
+        (!info.is_empty()).then_some(info)
+    }
+
+    async fn fetch_part_bytes(&self, client: &Client, part: &HlsSegment) -> Result<Vec<u8>, String> {
+        let mut req = self.request.get(client, &part.url);
+        if let Some((offset, len)) = part.byte_range {
+            let end = offset.checked_add(len).and_then(|v| v.checked_sub(1)).ok_or("Invalid byte range")?;
+            req = req.header(RANGE, format!("bytes={offset}-{end}"));
+        }
+        let response = req.send().await.map_err(|e| http::describe_error(&e))?;
+        if !response.status().is_success() { return Err(format!("HTTP {}", response.status().as_u16())); }
+        let bytes = response.bytes().await.map_err(|e| http::describe_error(&e))?;
+        if bytes.len() > 8 * 1024 * 1024 { return Err("The initialization segment is too large for a PSSH scan.".into()); }
+        Ok(bytes.to_vec())
+    }
+
+    /// Resolve content keys for a protected stream before any media is fetched.
+    async fn resolve_drm_keys(&self, client: &Client, video: &MediaPlaylist, audio: Option<&MediaPlaylist>) -> Result<Option<super::drm::DrmKeys>, BoxError> {
+        let Some(mut info) = self.drm_metadata(video, audio) else { return Ok(None); };
+        if info.pssh.is_empty() {
+            let source = video.init.as_ref().or_else(|| video.segments.first());
+            if let Some(part) = source {
+                if let Ok(bytes) = self.fetch_part_bytes(client, part).await {
+                    use base64::Engine;
+                    for b in super::drm::pssh_boxes(&bytes) {
+                        info.pssh.push(base64::engine::general_purpose::STANDARD.encode(b));
+                    }
+                }
+            }
+        }
+        let mut keys = self.drm_keys.clone();
+        if let Some(device) = &self.widevine_device {
+            if !info.license_url.is_empty() && !info.pssh.is_empty() {
+                let widevine = info.pssh.iter().any(|p| super::drm::widevine_pssh_data(p).is_ok());
+                match super::drm::request_widevine_keys(client, &self.request, &info.license_url, &info.license_headers, device, &info.pssh).await {
+                    Ok(licensed) => keys.extend(&licensed),
+                    Err(error) if keys.is_empty() && widevine => return Err(format!("DRM license request failed: {error}").into()),
+                    Err(error) => self.note(format!("DRM license request failed. {error}")),
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Err("This stream is DRM-protected. Add content keys (KID:KEY or KEY) in Settings > Downloads > Video streams or %APPDATA%\\Klippo\\drm-keys.txt, add a Widevine device file, or play the video in your browser so Klippo can capture the license request.".into());
+        }
+        Ok(Some(keys))
+    }
+
+    async fn decrypt_file(&self, path: &Path, keys: &super::drm::DrmKeys) -> Result<(), BoxError> {
+        if !path.is_file() { return Ok(()); }
+        let mut temporary = path.as_os_str().to_os_string();
+        temporary.push(".dec.mp4");
+        let temporary = PathBuf::from(temporary);
+        let _ = fs::remove_file(&temporary);
+        super::drm::decrypt_media(&self.ffmpeg, path, &temporary, keys).await?;
+        fs::remove_file(path)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    }
+
+    async fn decrypt_tracks(&self, dir: &Path, keys: &super::drm::DrmKeys) -> Result<(), BoxError> {
+        self.decrypt_file(&dir.join("video.bin"), keys).await?;
+        self.decrypt_file(&dir.join("audio.bin"), keys).await?;
+        Ok(())
+    }
+
+    async fn decrypt_sections(&self, dir: &Path, stream: Stream, count: usize, keys: &super::drm::DrmKeys) -> Result<(), BoxError> {
+        for index in 0..count {
+            self.decrypt_file(&dir.join(periods::section_name(stream, index)), keys).await?;
+        }
+        Ok(())
     }
 
     /// Fetches the AES-128 keys of `segments` that are not loaded yet.
@@ -889,7 +985,7 @@ impl HLSGrabber {
 
     /// Joins the downloaded parts into the output file. Also returns the
     /// stream's first time (seconds), where the file starts: subtitles count from it.
-    async fn assemble(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>) -> Result<(PathBuf, f64), BoxError> {
+    async fn assemble(&self, video: &MediaPlaylist, audio: Option<&MediaPlaylist>, drm_keys: Option<&super::drm::DrmKeys>) -> Result<(PathBuf, f64), BoxError> {
         if let Some(parent) = self.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -898,6 +994,9 @@ impl HLSGrabber {
         self.concat(Stream::Video, video, &self.temp_dir.join("video.bin"))?;
         if let Some(sound) = audio {
             self.concat(Stream::Audio, sound, &self.temp_dir.join("audio.bin"))?;
+        }
+        if let Some(keys) = drm_keys {
+            self.decrypt_tracks(&self.temp_dir, keys).await?;
         }
         let has_audio = audio.is_some();
         let result = self.assemble_files(&self.temp_dir, has_audio).await?;
@@ -1348,9 +1447,11 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
             let secs = n.split(',').next().unwrap_or("").trim().parse::<f64>().unwrap_or(0.);
             segment_ms = (secs.clamp(0., 86400.) * 1000.).round() as u64;
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
-            let method = attr_value(attrs, "METHOD").unwrap_or_default();
-            if !matches!(method.as_str(), "AES-128" | "NONE") || attr_value(attrs, "KEYFORMAT").is_some_and(|s| s != "identity") {
-                return Err("This HLS stream is DRM-protected.".into());
+            if let Some(info) = super::drm::drm_from_hls_attrs(attrs) {
+                match &mut media.drm {
+                    Some(drm) => drm.merge(&info),
+                    None => media.drm = Some(info),
+                }
             }
         } else if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
             ended = true;
@@ -1362,9 +1463,16 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
             } else if method.eq_ignore_ascii_case("AES-128") && format == "identity" {
                 let uri = attr_value(attrs, "URI").ok_or("The AES-128 key has no address")?;
                 key = Some((base.join(&uri)?.to_string(), attr_value(attrs, "IV").and_then(|v| parse_iv(&v))));
+            } else if let Some(info) = super::drm::drm_from_hls_attrs(attrs) {
+                // SAMPLE-AES and key systems such as Widevine/PlayReady are DRM.
+                // Segments stay encrypted until the content keys decrypt them.
+                match &mut media.drm {
+                    Some(drm) => drm.merge(&info),
+                    None => media.drm = Some(info),
+                }
+                key = None;
             } else {
-                // SAMPLE-AES and key systems such as FairPlay are DRM.
-                return Err(format!("This HLS stream is DRM-protected ({}) and cannot be downloaded", method).into());
+                return Err(format!("This HLS stream uses an unsupported encryption method ({method}).").into());
             }
         } else if line == "#EXT-X-GAP" {
             gap = true;
@@ -1642,7 +1750,11 @@ video
         let b = m.segments[1].key.as_ref().unwrap();
         assert_eq!((b.iv[14], b.iv[15]), (1, 2));
         assert!(m.segments[2].key.is_none());
-        assert!(parse_playlist("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\na.ts\n", &base).is_err());
+        let Playlist::Media(protected) = parse_playlist("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\na.ts\n#EXTINF:4,\na.ts\n", &base).unwrap() else { panic!("media playlist") };
+        let drm = protected.drm.as_ref().unwrap();
+        assert_eq!((drm.system.as_str(), drm.scheme.as_str()), ("fairplay", "cbcs"));
+        assert!(protected.segments[0].key.is_none(), "DRM segments decrypt after download");
+        assert!(parse_playlist("#EXTM3U\n#EXT-X-KEY:METHOD=UNKNOWN\n#EXTINF:4,\na.ts\n", &base).is_err());
         assert!(parse_playlist("<html></html>", &base).is_err());
     }
 

@@ -12,7 +12,7 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2027010203;
+const EXTENSION_BUILD = 2027010204;
 const AUDIO_PICKER_BUILD = 2027010201;
 const DASH_ENCODING_BUILD = 2026122907;
 const CAPTURE_FORMATS_BUILD = 2026122906;
@@ -100,7 +100,7 @@ async function sendToHost(message) {
 }
 
 /** Options > General of Klippo: special keys and context menu items. */
-const hostConfig = { build: 0, browser: "", keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, magnet: false, at: 0 };
+const hostConfig = { build: 0, browser: "", keys: null, menu: { download: true, last_video: true, videos: true, all_links: true }, panel: null, captureFetched: false, magnet: false, drm: false, at: 0 };
 
 let configLoading = null;
 /** Reads the settings from Klippo (at most once a minute). A caller during a read gets that read's answer. */
@@ -122,6 +122,8 @@ function loadConfig(force) {
       hostConfig.captureFetched = r.capture_fetched === true;
       // An older Klippo sends no "magnet": magnet links then stay with the browser.
       hostConfig.magnet = r.magnet === true;
+      // A Klippo with content keys or a Widevine device can save protected streams.
+      hostConfig.drm = r.drm === true;
       if (r.menu && JSON.stringify(r.menu) !== JSON.stringify(hostConfig.menu)) {
         hostConfig.menu = r.menu;
         buildMenus();
@@ -533,6 +535,147 @@ function attr(attrs, key) {
   return match ? match[1].trim().replace(/^"|"$/g, "") : "";
 }
 
+// ---------------------------------------------------------------------------
+// DRM metadata: manifest ContentProtection / EXT-X-KEY and EME license hints
+// ---------------------------------------------------------------------------
+
+/** tabId -> latest DRM hints observed in the page (license URL, PSSH, key system). */
+const tabDrm = new Map();
+const DRM_TTL = 30 * 60 * 1000;
+
+function validPssh(value) {
+  if (typeof value !== "string") return "";
+  const compact = value.replace(/\s+/g, "");
+  if (!compact || compact.length > 131072 || compact.length % 4 === 1 || !/^[A-Za-z0-9+/_=-]+$/.test(compact)) return "";
+  return compact;
+}
+
+function drmSystemFromText(text, format = "", uri = "") {
+  const lower = (String(text || "") + " " + String(format || "")).toLowerCase();
+  if (lower.includes("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") || /widevine/.test(lower)) return "widevine";
+  if (lower.includes("9a04f079-9840-4286-ab92-e65be0885f95") || /playready/.test(lower)) return "playready";
+  if (lower.includes("e2719d58-a985-b3c9-781a-b030af78d30e") || /clearkey/i.test(format)) return "clearkey";
+  if (lower.includes("fairplay") || /skd:/i.test(uri) || /fairplay/i.test(format)) return "fairplay";
+  return "";
+}
+
+function drmSystemFromKeySystem(system) {
+  const s = String(system || "").toLowerCase();
+  if (s.includes("widevine")) return "widevine";
+  if (s.includes("playready")) return "playready";
+  if (s.includes("fairplay")) return "fairplay";
+  if (s.includes("clearkey")) return "clearkey";
+  return "";
+}
+
+function cleanLicenseUrl(value) {
+  try {
+    const u = new URL(String(value || "").trim());
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.href.length > 2048) return "";
+    return u.href;
+  } catch { return ""; }
+}
+
+function drmFromDash(text) {
+  const info = { system: "", scheme: "", pssh: [], license_url: "" };
+  info.system = drmSystemFromText(text);
+  const protection = /<(?:\w+:)?ContentProtection\b([^>]*)>/gi;
+  let m;
+  while ((m = protection.exec(text))) {
+    const attrs = m[1];
+    const schemeId = xmlAttr(attrs, "schemeIdUri").toLowerCase();
+    const value = xmlAttr(attrs, "value").toLowerCase();
+    if (schemeId.includes("mp4protection") && /^(?:cenc|cbcs|cens|cbc1)$/.test(value)) info.scheme = value;
+    if (/^urn:uuid:/.test(schemeId) && !info.system) info.system = drmSystemFromText(schemeId);
+  }
+  for (const match of text.matchAll(/<(?:\w+:)?pssh\b[^>]*>([^<]{4,200000})<\/(?:\w+:)?pssh\s*>/gi)) {
+    if (info.pssh.length >= 16) break;
+    const value = validPssh(match[1]);
+    if (value) info.pssh.push(value);
+  }
+  const laurl = /<(?:\w+:)?Laurl\b[^>]*>([^<]{1,2048})<\/(?:\w+:)?Laurl\s*>/i.exec(text);
+  if (laurl) info.license_url = cleanLicenseUrl(laurl[1].replace(/&amp;/g, "&"));
+  return info.system || info.pssh.length || info.license_url || info.scheme ? info : null;
+}
+
+function drmFromHls(text) {
+  const info = { system: "", scheme: "", pssh: [], license_url: "" };
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("#EXT-X-KEY:") && !trimmed.startsWith("#EXT-X-SESSION-KEY:")) continue;
+    const attrs = trimmed.slice(trimmed.indexOf(":") + 1);
+    const method = (attr(attrs, "METHOD") || "").toUpperCase();
+    const format = (attr(attrs, "KEYFORMAT") || "identity").toLowerCase();
+    if (method === "NONE" || (method === "AES-128" && format === "identity")) continue;
+    const uri = attr(attrs, "URI");
+    if (!info.system) info.system = drmSystemFromText(uri, format, uri);
+    if (!info.scheme) info.scheme = /^SAMPLE-AES-(?:CTR|CENC)$/.test(method) ? "cenc" : "cbcs";
+    const split = uri.indexOf(";base64,");
+    if (split >= 0 && info.pssh.length < 16) {
+      const value = validPssh(uri.slice(split + 8));
+      if (value) info.pssh.push(value);
+    }
+  }
+  return info.system || info.pssh.length ? info : null;
+}
+
+function rememberDrm(tabId, update) {
+  if (!Number.isInteger(tabId) || !update || typeof update !== "object") return;
+  const previous = tabDrm.get(tabId) || { system: "", keySystem: "", license_url: "", license_headers: {}, pssh: [], scheme: "", time: 0 };
+  const next = { ...previous, pssh: previous.pssh.slice(), license_headers: { ...previous.license_headers } };
+  if (typeof update.keySystem === "string" && update.keySystem.length <= 128) {
+    next.keySystem = update.keySystem;
+    const system = drmSystemFromKeySystem(update.keySystem);
+    if (system) next.system = system;
+  }
+  const licenseUrl = cleanLicenseUrl(update.licenseUrl);
+  if (licenseUrl) next.license_url = licenseUrl;
+  if (update.headers && typeof update.headers === "object") {
+    const headers = {};
+    for (const [name, value] of Object.entries(update.headers).slice(0, 24)) {
+      if (typeof name !== "string" || typeof value !== "string" || name.length > 128 || value.length > 8192) continue;
+      if (!/^[A-Za-z0-9_.!~*'()-]+$/.test(name)) continue;
+      headers[name] = value;
+    }
+    next.license_headers = headers;
+  }
+  for (const value of (Array.isArray(update.pssh) ? update.pssh : [update.pssh]).slice(0, 8)) {
+    const pssh = validPssh(value);
+    if (pssh && next.pssh.length < 16 && !next.pssh.includes(pssh)) next.pssh.push(pssh);
+  }
+  next.time = Date.now();
+  tabDrm.set(tabId, next);
+  changed(tabId);
+}
+
+/** DRM metadata for one protected item: manifest fields first, page EME hints next. */
+function drmForItem(item, tabId) {
+  const hints = tabDrm.get(tabId);
+  const fresh = hints && Date.now() - hints.time < DRM_TTL ? hints : null;
+  const own = item?.drm && typeof item.drm === "object" ? item.drm : {};
+  const result = {
+    system: own.system || fresh?.system || "",
+    license_url: cleanLicenseUrl(own.license_url) || fresh?.license_url || "",
+    license_headers: {},
+    pssh: [],
+    scheme: /^(?:cenc|cbcs|cens|cbc1)$/.test(own.scheme || "") ? own.scheme : "",
+  };
+  for (const [name, value] of Object.entries({ ...(fresh?.license_headers || {}), ...(own.license_headers || {}) })) {
+    if (typeof name === "string" && typeof value === "string" && name.length <= 128 && value.length <= 8192 &&
+        /^[A-Za-z0-9_.!~*'()-]+$/.test(name) && Object.keys(result.license_headers).length < 24) result.license_headers[name] = value;
+  }
+  for (const value of [...(own.pssh || []), ...(fresh?.pssh || [])]) {
+    const pssh = validPssh(value);
+    if (pssh && result.pssh.length < 16 && !result.pssh.includes(pssh)) result.pssh.push(pssh);
+  }
+  if (!result.system && item?.encrypted) result.system = "widevine";
+  return result;
+}
+
+function drmDownloadable(item) {
+  return item?.encrypted && hostConfig.drm === true && item.kind !== "youtube";
+}
+
 /** tabId -> files that are parts of an HLS stream (hidden from the list). */
 const segmentFiles = new Map();
 /** tabId -> audio playlists named by a master playlist. */
@@ -788,7 +931,9 @@ async function inspectPlaylist(tabId, key, original) {
       keep.add(track.url);
     }
     retireRenditions(tabId, key, keep);
+    const masterDrm = protectedMaster ? drmFromHls(lines.join("\n")) : null;
     if (protectedMaster) master.encrypted = true;
+    if (masterDrm) master.drm = masterDrm;
     if (!variants.length) {
       master.hidden = false;
       changed(tabId);
@@ -823,6 +968,7 @@ async function inspectPlaylist(tabId, key, original) {
         averageBandwidth: v.averageBandwidth,
         live: existing?.live ?? broadcasting,
         encrypted: protectedMaster || !!existing?.encrypted,
+        ...(masterDrm && { drm: masterDrm }),
         duration: existing?.live || broadcasting ? null : existing?.duration || loaded?.duration,
         fmp4: existing?.fmp4 ?? loaded?.fmp4,
         audioUrl: v.audioUrl,
@@ -911,6 +1057,8 @@ async function inspectPlaylist(tabId, key, original) {
   const list = media.get(tabId) || [];
   const item = list.find((m) => m.key === key);
   if (!item) return;
+  const hlsDrm = encrypted ? drmFromHls(text) : null;
+  if (hlsDrm) item.drm = { ...(item.drm || {}), ...hlsDrm };
   item.duration = live ? null : duration + trailingSeconds;
   item.rangeBytes = !live && !partial && segmentBytes && initBytes !== null ? validBytes(initBytes + segmentBytes) : null;
   const seq = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(text);
@@ -1080,6 +1228,7 @@ async function inspectManifest(tabId, key, original) {
   const duration = live ? 0 : isoSeconds(xmlAttr(mpd?.[1], "mediaPresentationDuration")) ||
     (periods.every(p => p.seconds > 0) ? periods.reduce((sum, p) => sum + p.seconds, 0) : 0);
   const drm = /<(\w+:)?ContentProtection[\s>/]/.test(text);
+  const drmInfo = drm ? drmFromDash(text) : null;
   if (!drm && (live || periods.length > 1)) {
     await loadConfig(false);
     if (!current()) return;
@@ -1110,6 +1259,7 @@ async function inspectManifest(tabId, key, original) {
   }
   if (drm) {
     manifest.encrypted = true;
+    if (drmInfo) manifest.drm = drmInfo;
     changed(tabId);
   }
   const isVideo = r => r.mime.startsWith("video/") || r.height > 0;
@@ -1198,6 +1348,7 @@ async function inspectManifest(tabId, key, original) {
         live, requiresDash: exact || v.inferredVideo || mixed || needsCaptureFormats || advanced || !!manifest.requiresDash, multiLive: live && periods.length > 1,
         withAudio: !!audio,
         encrypted: drm,
+        ...(drmInfo && { drm: drmInfo }),
         parent: key,
         referer: manifest?.referer || "",
         name: manifest?.name || "",
@@ -1684,7 +1835,8 @@ function describe(item, tabId, override) {
   const requestUrl = parent?.requestUrl || item.requestUrl;
   const parents = parent?.frames;
   const frames = parents && item.frames ? [...new Set([...parents, ...item.frames])] : parents || item.frames;
-  if (item.live) parts.push(item.encrypted || unsupported ? "LIVE" : "LIVE · Record");
+  const drmStream = drmDownloadable(item);
+  if (item.live) parts.push(item.encrypted && !drmStream || unsupported ? "LIVE" : "LIVE · Record");
   if (item.audioOnly || isAudioFile(item)) parts.push("Audio only");
   if (item.angle) parts.push(item.angle);
   if (item.quality || item.qualityHint) parts.push(item.quality || item.qualityHint);
@@ -1721,11 +1873,11 @@ function describe(item, tabId, override) {
     ...(isAudioFile(item) || item.audioOnly ? { audioOnly: true } : {}),
     type: panelType(item),
     size: bytes,
-    disabled: !!item.encrypted || !!unsupported,
+    disabled: (!!item.encrypted && !drmStream) || !!unsupported,
     ...(item.encrypted && { encrypted: true }),
     ...(unsupported && { unsupported: true }),
     ...(videoOnly && { videoOnly: true }),
-    note: item.encrypted ? "DRM-protected stream, Klippo cannot download it" :
+    note: item.encrypted ? (drmStream ? "DRM-protected · Klippo decrypts with your content keys or Widevine device" : "DRM-protected stream, Klippo cannot download it") :
       videoOnly ? "Play the Reel with sound and look for “with audio”. This option saves video only." : unsupported || "",
   };
 }
@@ -2501,7 +2653,8 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly, audioId) 
     if (!(await tracksReady(tabId, item))) return { ok: false, error: "Still checking the audio. Try again in a moment." };
     if (!media.get(tabId)?.includes(item) || item.hidden) return { ok: false, error: "This video is no longer in the list. Play it again." };
   }
-  if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
+  if (item.encrypted && !hostConfig.drm) await loadConfig(false);
+  if (item.encrypted && !drmDownloadable(item)) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
   if (item.unsupported) return { ok: false, error: item.unsupported };
   if (item.requiresDash) {
     await loadConfig(false);
@@ -2530,7 +2683,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly, audioId) 
         (item.kind === "file" && segmentFiles.get(tabId)?.has(withoutQuery(item.url)))) {
       return { ok: false, error: "The available streams changed. Choose the current video again." };
     }
-    if (item.encrypted) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
+    if (item.encrypted && !drmDownloadable(item)) return { ok: false, error: "This stream is DRM-protected. Klippo cannot download it." };
     if (item.unsupported) return { ok: false, error: item.unsupported };
     const changedRequirement = streamUpdateReason(item, tabId, audioUrl);
     if (changedRequirement) return { ok: false, error: changedRequirement };
@@ -2542,9 +2695,11 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly, audioId) 
     // builds the chosen pair directly. New builds retain subtitle discovery.
     const keepMaster = !manual || hostConfig.build >= AUDIO_PICKER_BUILD;
     const pin = manual && keepMaster ? "#klippo-audio=" + (audioUrl ? "selected" : "embedded") : "";
+    const drm = item.encrypted ? drmForItem(item, tabId) : null;
     resp = await sendToHost({
       action: "download",
       force: true,
+      ...(drm && { drm }),
       url: dashDownloadUrl(item, tabId, override) + pin,
       referer: mediaAddress(item.referer) || mediaAddress(frameUrl) || mediaAddress(tab?.url),
       private: privateTab,
@@ -2693,6 +2848,10 @@ async function handleMessage(msg, sender) {
         return downloadMedia(sender.tab.id, key, msg.frameUrl);
       }
       return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster, msg.videoOnly === true, msg.audioId);
+    case "drm-info":
+      if (!sender.tab) return { ok: false };
+      rememberDrm(sender.tab.id, msg);
+      return { ok: true };
     case "capture-diagnostics":
       if (sender.tab) return { ok: false };
       await restored;

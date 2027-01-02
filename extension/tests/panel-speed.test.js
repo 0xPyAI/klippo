@@ -72,7 +72,7 @@ test("the content scripts start with the page, and both browsers get the same fi
     for (const script of manifest.content_scripts) assert.equal(script.run_at, "document_start", script.js.join());
   }
   assert.deepEqual(firefox.background.scripts, ["media_urls.js", "playlist_worker.js", "media_head.js", "transfers.js", "background.js"]);
-  for (const name of ["background.js", "transfers.js", "media_urls.js", "player_capture.js", "recording.js", "drm_capture.js", "player_recorder.js", "playlist_main.js", "playlist_worker.js", "media_head.js", "content.js", "popup.js", "popup.html", "recorder.html", "recorder.js", "youtube_main.js"]) {
+  for (const name of ["background.js", "transfers.js", "media_urls.js", "player_capture.js", "recording.js", "drm_capture.js", "drm_main.js", "player_recorder.js", "playlist_main.js", "playlist_worker.js", "media_head.js", "content.js", "popup.js", "popup.html", "recorder.html", "recorder.js", "youtube_main.js"]) {
     const a = fs.readFileSync(path.join(EXTENSION, "chromium", name));
     const b = fs.readFileSync(path.join(EXTENSION, "firefox", name));
     assert.ok(a.equals(b), `${name} differs between chromium/ and firefox/`);

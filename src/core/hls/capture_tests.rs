@@ -1030,3 +1030,96 @@ async fn check_smooth_output(output: &std::path::Path) {
     decode.args(["-v", "error", "-xerror", "-nostdin", "-i"]).arg(output).args(["-f", "null", "-"]);
     tools::capture(&mut decode, 1024, 10, "FFmpeg").await.unwrap();
 }
+
+#[tokio::test]
+async fn drm_hls_decrypts_with_content_keys_and_refuses_without_them() {
+    if tools::locate("", "ffmpeg").is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.mp4");
+    let enc = dir.path().join("enc.mp4");
+    let kid = "00112233445566778899aabbccddeeff";
+    let key = "ffeeddccbbaa99887766554433221100";
+    let run = |args: Vec<String>| async move {
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(tools::locate("", "ffmpeg").unwrap()).args(args)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap()
+        }).await.unwrap()
+    };
+    let made = run(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(), "-f".into(), "lavfi".into(),
+        "-i".into(), "testsrc=duration=1:size=160x90:rate=10".into(), "-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into(),
+        plain.display().to_string()]).await;
+    if !made.success() { return; }
+    let encrypted = run(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(), "-i".into(), plain.display().to_string(),
+        "-c".into(), "copy".into(), "-encryption_scheme".into(), "cenc-aes-ctr".into(), "-encryption_key".into(), key.into(),
+        "-encryption_kid".into(), kid.into(), enc.display().to_string()]).await;
+    if !encrypted.success() { return; }
+    let bytes = fs::read(&enc).unwrap();
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"data:text/plain;base64,AAAA\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n#EXTINF:1,\nenc.mp4\n#EXT-X-ENDLIST\n";
+    let (root, server) = serve(HashMap::from([
+        ("/movie.m3u8", vec![playlist.as_bytes().to_vec()]),
+        ("/enc.mp4", vec![bytes]),
+    ])).await;
+    let without = dir.path().join("without.mp4");
+    let job = HLSGrabber::new(&format!("{root}/movie.m3u8"), &without, 1);
+    let error = job.run().await.unwrap_err().to_string();
+    assert!(error.contains("DRM-protected"), "{error}");
+    assert!(!without.exists());
+
+    let output = dir.path().join("decrypted.mp4");
+    let mut job = HLSGrabber::new(&format!("{root}/movie.m3u8"), &output, 1);
+    let keys = crate::core::drm::DrmKeys::parse(&format!("{kid}:{key}")).unwrap();
+    job.set_drm(keys, None, None);
+    let saved = timeout(Duration::from_secs(20), job.run()).await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(saved, output);
+    assert!(fs::metadata(&output).unwrap().len() > 2000);
+    let decoded = run(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-i".into(), output.display().to_string(), "-f".into(), "null".into(), "-".into()]).await;
+    assert!(decoded.success());
+}
+
+#[tokio::test]
+async fn drm_live_hls_decrypts_recorded_segments_with_content_keys() {
+    if tools::locate("", "ffmpeg").is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.mp4");
+    let enc = dir.path().join("enc.mp4");
+    let kid = "00112233445566778899aabbccddeeff";
+    let key = "ffeeddccbbaa99887766554433221100";
+    let run = |args: Vec<String>| async move {
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(tools::locate("", "ffmpeg").unwrap()).args(args)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap()
+        }).await.unwrap()
+    };
+    let made = run(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(), "-f".into(), "lavfi".into(),
+        "-i".into(), "testsrc=duration=1:size=160x90:rate=10".into(), "-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into(),
+        plain.display().to_string()]).await;
+    if !made.success() { return; }
+    let encrypted = run(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(), "-i".into(), plain.display().to_string(),
+        "-c".into(), "copy".into(), "-encryption_scheme".into(), "cenc-aes-ctr".into(), "-encryption_key".into(), key.into(),
+        "-encryption_kid".into(), kid.into(), enc.display().to_string()]).await;
+    if !encrypted.success() { return; }
+    let playlist = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"data:text/plain;base64,AAAA\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n#EXTINF:1,\nenc.mp4\n");
+    let (root, server) = serve(HashMap::from([
+        ("/live.m3u8", vec![playlist.into_bytes()]),
+        ("/enc.mp4", vec![fs::read(&enc).unwrap()]),
+    ])).await;
+    let output = dir.path().join("live.mp4");
+    let mut job = HLSGrabber::new(&format!("{root}/live.m3u8"), &output, 1);
+    job.set_record_live(true);
+    let keys = crate::core::drm::DrmKeys::parse(&format!("{kid}:{key}")).unwrap();
+    job.set_drm(keys, None, None);
+    let control = job.control();
+    let progress = job.progress();
+    let task = tokio::spawn(async move { job.run().await });
+    timeout(Duration::from_secs(10), async {
+        while progress.done_parts.load(Ordering::Relaxed) == 0 { sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    control.stop();
+    let saved = timeout(Duration::from_secs(20), task).await.unwrap().unwrap().unwrap();
+    server.abort();
+    assert_eq!(saved, output);
+    assert!(fs::metadata(&output).unwrap().len() > 2000);
+    let decoded = run(vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-i".into(), output.display().to_string(), "-f".into(), "null".into(), "-".into()]).await;
+    assert!(decoded.success());
+}

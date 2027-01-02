@@ -196,7 +196,7 @@ impl Mpd {
             let byte_range = range.map(|r| byte_range(Some(r)).ok_or("Invalid DASH byte range.")).transpose()?;
             rep.base.segment(u, byte_range)
         };
-        let mut media = MediaPlaylist { live: self.live, target_seconds: self.update_secs, smooth_header: rep.smooth_header.clone(), ..Default::default() };
+        let mut media = MediaPlaylist { live: self.live, target_seconds: self.update_secs, smooth_header: rep.smooth_header.clone(), drm: self.drm.clone(), ..Default::default() };
         let scale = rep.template.as_ref().map(|t| t.timescale).or_else(|| rep.list.as_ref().map(|l| l.timescale)).unwrap_or(1);
         if scale == 0 {
             return Err(INVALID.into());
@@ -593,6 +593,8 @@ mod tests {
         }
         let url = Url::parse("https://media.example/live.mpd").unwrap();
         assert!(inspect(r#"<MPD type="dynamic"><Period/><Period/></MPD>"#, &url).is_err());
-        assert!(inspect(r#"<MPD type="dynamic"><Period><ContentProtection/></Period></MPD>"#, &url).is_err());
+        // Protected live manifests are inspected like clear ones; their tracks
+        // and keys are resolved at download time.
+        assert!(inspect(r#"<MPD type="dynamic"><Period><ContentProtection/></Period></MPD>"#, &url).unwrap().choose(None, &[]).is_err());
     }
 }
