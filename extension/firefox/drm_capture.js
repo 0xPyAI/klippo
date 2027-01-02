@@ -28,11 +28,22 @@
     }
   }
 
+  function apply(video) {
+    try {
+      for (const [name, value] of PROPERTIES) video.style.setProperty(name, value, "important");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function attach(video) {
     if (!video || video.tagName !== "VIDEO") return false;
     const existing = saved.get(video);
     if (existing) {
       existing.count++;
+      // A player may replace its inline style mid-stream. Keep the assist active.
+      apply(video);
       return true;
     }
     const style = video.style;
@@ -46,9 +57,7 @@
     }
     const original = { values, count: 1 };
     saved.set(video, original);
-    try {
-      for (const [name, value] of PROPERTIES) style.setProperty(name, value, "important");
-    } catch {
+    if (!apply(video)) {
       saved.delete(video);
       restore(video, original);
       return false;
@@ -72,10 +81,18 @@
     }
   }
 
+  /// Reapply the assist after a site changes the video's inline style.
+  function refresh(video) {
+    if (video) return saved.has(video) && apply(video);
+    for (const target of saved.keys()) apply(target);
+    return true;
+  }
+
   globalThis.KlippoDrmCapture = {
     properties: PROPERTIES,
     attach,
     detach,
+    refresh,
     release,
     has: video => saved.has(video),
     count: () => saved.size,

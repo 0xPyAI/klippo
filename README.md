@@ -318,8 +318,9 @@ encrypted MP4 files when their DRM metadata is known. New in extension build
 Limits: you need keys that decrypt the stream or a device identity that the
 license server accepts. DRM systems other than Widevine need manual content
 keys. Sites with custom-wrapped license requests, or license servers that
-demand a privacy/service certificate or a hardware-backed device, may need
-manual keys too.
+require a hardware-backed device or reject the offered privacy certificate,
+may need manual keys too. Klippo encrypts its client ID to the server's
+privacy certificate when the plain license request is refused.
 Encrypted MPEG-TS segments and YouTube DRM films are not decrypted by the
 stream downloader; record protected playback from the browser instead.
 Playback capture prefers software Widevine on Chromium so the

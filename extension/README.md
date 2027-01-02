@@ -720,11 +720,13 @@ require FFmpeg for decryption and the desktop changes in this repository.
   before, and **Record a tab** still captures protected playback.
 - Captured license headers stay in the extension until the download is
   sent. Klippo uses them, the page cookies and referer for its own license
-  request with your device. Sites that wrap the Widevine challenge in a
-  custom JSON or proprietary protocol, or license servers that require a
-  privacy/service certificate or hardware-backed device, may need manual
-  content keys in Klippo. Encrypted MPEG-TS segments and YouTube DRM films
-  are not decrypted by the stream downloader.
+  request with your device. Klippo retries with privacy mode (encrypted
+  client ID using the server's service certificate) when the plain request
+  is refused. Sites that wrap the Widevine challenge in a custom JSON or
+  proprietary protocol, or license servers that require a hardware-backed
+  device, may need manual content keys in Klippo. Encrypted MPEG-TS
+  segments and YouTube DRM films are not decrypted by the stream
+  downloader.
 
 ### Recording storage
 

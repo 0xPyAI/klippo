@@ -242,6 +242,9 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange, is
       // Tab capture keeps working when protected playback starts. Element
       // capture of a normal player cannot continue after EME protects it.
       if ((!s.tab && protects(video)) || !permitted(video)) return protectedVideo();
+      if (s.assist) {
+        try { assist?.refresh?.(video); } catch {}
+      }
       if (!selected() || !host.isConnected || video.ended) return changed();
       if (s.stream.getTracks().some(t => t.readyState !== "live" || !video.paused && t.muted)) {
         return stop("A required track is no longer available.");

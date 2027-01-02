@@ -128,6 +128,7 @@ async function panel({ players = [], videos = [], resources = [], items = [], co
   }
   const context = vm.createContext({
     MutationObserver,
+    setInterval() { return 1; }, clearInterval() {},
     ...globals, document, window, chrome: { runtime, dom }, HTMLMediaElement: Video, URL,
     location: new URL(url), innerHeight: 900, innerWidth: 1600,
     requestAnimationFrame: fn => frames.push(fn), setTimeout() {},

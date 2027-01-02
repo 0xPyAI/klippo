@@ -561,7 +561,6 @@ fn aes_cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Result<V
         .map_err(|_| "The license key could not be decrypted.".to_string())
 }
 
-#[cfg(test)]
 fn aes_cbc_encrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
     use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
     cbc::Encryptor::<aes::Aes128>::new(key.into(), iv.into()).encrypt_padded_vec_mut::<Pkcs7>(data)
@@ -577,6 +576,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 // Widevine device and license exchange
 // ---------------------------------------------------------------------------
+
+/// A license server's service certificate for Widevine privacy mode.
+#[derive(Clone)]
+pub struct ServiceCertificate {
+    pub provider_id: String,
+    pub serial: Vec<u8>,
+    pub public_key: rsa::RsaPublicKey,
+}
+
+/// Parse a SERVICE_CERTIFICATE SignedMessage (or a bare SignedDrmCertificate).
+pub fn service_certificate_from_message(message: &[u8]) -> Result<ServiceCertificate, String> {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::traits::PublicKeyParts;
+    let fields = protobuf::parse(message).ok_or("The license server did not return a service certificate.")?;
+    let body = if protobuf::varint(&fields, 1) == Some(5) {
+        protobuf::bytes(&fields, 2).ok_or("The service certificate response is empty.")?
+    } else {
+        message
+    };
+    let signed = protobuf::parse(body).ok_or("The service certificate is not valid.")?;
+    let certificate = protobuf::bytes(&signed, 1).ok_or("The service certificate has no certificate.")?;
+    let cert = protobuf::parse(certificate).ok_or("The service certificate is not valid.")?;
+    let serial = protobuf::bytes(&cert, 2).unwrap_or(&[]).to_vec();
+    let provider_id = protobuf::bytes(&cert, 7).map(|value| String::from_utf8_lossy(value).into_owned()).unwrap_or_default();
+    let public = protobuf::bytes(&cert, 4).ok_or("The service certificate has no public key.")?;
+    let public_key = rsa::RsaPublicKey::from_pkcs1_der(public).or_else(|_| rsa::RsaPublicKey::from_public_key_der(public))
+        .map_err(|_| "The service certificate public key is not valid RSA DER.".to_string())?;
+    if public_key.size() < 128 { return Err("The service certificate key is too small.".into()); }
+    Ok(ServiceCertificate { provider_id, serial, public_key })
+}
 
 /// A Widevine device identity from a `.wvd` file (client ID and RSA key).
 #[derive(Clone)]
@@ -620,6 +650,38 @@ impl WidevineDevice {
 
     /// Build a LicenseRequest and the SignedMessage that carries it.
     pub fn license_request(&self, pssh_data: &[u8]) -> Result<(Vec<u8>, LicenseSession), String> {
+        self.license_request_all(&[pssh_data.to_vec()])
+    }
+
+    /// Build one license request that covers several Widevine PSSH entries
+    /// (for example key rotation or separate audio/video key IDs).
+    pub fn license_request_all(&self, pssh_datas: &[Vec<u8>]) -> Result<(Vec<u8>, LicenseSession), String> {
+        self.build_license_request(pssh_datas, None)
+    }
+
+    /// Build a license request in privacy mode: the client ID is encrypted
+    /// to the license server's service certificate (provider ID, serial and
+    /// RSA public key) instead of being sent in plain text.
+    pub fn license_request_encrypted(&self, pssh_datas: &[Vec<u8>], certificate: &ServiceCertificate) -> Result<(Vec<u8>, LicenseSession), String> {
+        let mut privacy_key = [0u8; 16];
+        let mut iv = [0u8; 16];
+        getrandom::fill(&mut privacy_key).map_err(|e| e.to_string())?;
+        getrandom::fill(&mut iv).map_err(|e| e.to_string())?;
+        let encrypted_client_id = aes_cbc_encrypt_pkcs7(&privacy_key, &iv, &self.client_id);
+        let encrypted_privacy_key = certificate.public_key
+            .encrypt(&mut rsa::rand_core::OsRng, rsa::Oaep::new::<Sha1>(), &privacy_key)
+            .map_err(|_| "Could not encrypt the privacy key with the service certificate.".to_string())?;
+        let mut eci = Writer::new();
+        eci.bytes(1, certificate.provider_id.as_bytes());
+        eci.bytes(2, &certificate.serial);
+        eci.bytes(3, &encrypted_client_id);
+        eci.bytes(4, &iv);
+        eci.bytes(5, &encrypted_privacy_key);
+        self.build_license_request(pssh_datas, Some(eci.finish()))
+    }
+
+    fn build_license_request(&self, pssh_datas: &[Vec<u8>], encrypted_client_id: Option<Vec<u8>>) -> Result<(Vec<u8>, LicenseSession), String> {
+        if pssh_datas.is_empty() { return Err("The stream has no Widevine PSSH data for a license request.".into()); }
         let mut request_id = vec![0u8; 16];
         if self.device_type == 2 {
             // OEMCrypto request IDs are 16 bytes shown as 32 upper-case hex characters.
@@ -636,13 +698,19 @@ impl WidevineDevice {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
 
         let mut pssh = Writer::new();
-        pssh.bytes(1, pssh_data);
+        for data in pssh_datas.iter().take(16) {
+            if !data.is_empty() { pssh.bytes(1, data); }
+        }
         pssh.varint(2, 1); // STREAMING
         pssh.bytes(3, &request_id);
         let mut content = Writer::new();
         content.bytes(1, &pssh.finish());
         let mut request = Writer::new();
-        request.bytes(1, &self.client_id);
+        if let Some(encrypted) = encrypted_client_id {
+            request.bytes(8, &encrypted);
+        } else {
+            request.bytes(1, &self.client_id);
+        }
         request.bytes(2, &content.finish());
         request.varint(3, 1); // NEW
         request.varint(4, now);
@@ -773,19 +841,10 @@ fn derive_context(message: &[u8]) -> (Vec<u8>, Vec<u8>) {
 // Network and FFmpeg
 // ---------------------------------------------------------------------------
 
-/// Ask the license server for content keys with a Widevine device identity.
-pub async fn request_widevine_keys(
-    client: &reqwest::Client,
-    request: &super::http::RequestOptions,
-    license_url: &str,
-    headers: &BTreeMap<String, String>,
-    device_path: &Path,
-    pssh_entries: &[String],
-) -> Result<DrmKeys, String> {
-    let device = WidevineDevice::load(device_path)?;
-    let pssh = pssh_entries.iter().find_map(|entry| widevine_pssh_data(entry).ok())
-        .ok_or("The stream has no Widevine PSSH for the license request.")?;
-    let (body, session) = device.license_request(&pssh)?;
+async fn post_license(
+    client: &reqwest::Client, request: &super::http::RequestOptions, license_url: &str,
+    headers: &BTreeMap<String, String>, body: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     let mut rb = request.post(client, license_url);
     for (name, value) in headers {
         let name = name.trim();
@@ -803,7 +862,45 @@ pub async fn request_widevine_keys(
     if response.content_length().is_some_and(|n| n > 4 * 1024 * 1024) { return Err("The license response is too large.".into()); }
     let bytes = response.bytes().await.map_err(|e| super::http::describe_error(&e))?;
     if bytes.len() > 4 * 1024 * 1024 { return Err("The license response is too large.".into()); }
-    device.parse_license(&session, &bytes)
+    Ok(bytes.to_vec())
+}
+
+/// Ask the license server for content keys with a Widevine device identity.
+/// Plain client ID is tried first; servers that require privacy mode are
+/// retried with the service certificate they offer.
+pub async fn request_widevine_keys(
+    client: &reqwest::Client,
+    request: &super::http::RequestOptions,
+    license_url: &str,
+    headers: &BTreeMap<String, String>,
+    device_path: &Path,
+    pssh_entries: &[String],
+) -> Result<DrmKeys, String> {
+    let device = WidevineDevice::load(device_path)?;
+    let mut pssh_datas: Vec<Vec<u8>> = Vec::new();
+    for entry in pssh_entries {
+        if let Ok(data) = widevine_pssh_data(entry) {
+            if !data.is_empty() && !pssh_datas.contains(&data) && pssh_datas.len() < 16 { pssh_datas.push(data); }
+        }
+    }
+    if pssh_datas.is_empty() { return Err("The stream has no Widevine PSSH for the license request.".into()); }
+    let (body, session) = device.license_request_all(&pssh_datas)?;
+    let first_error = match post_license(client, request, license_url, headers, body).await {
+        Ok(bytes) => match device.parse_license(&session, &bytes) {
+            Ok(keys) => return Ok(keys),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    // Privacy mode: ask for the service certificate and encrypt the client ID to it.
+    let certificate_bytes = post_license(client, request, license_url, headers, vec![0x08, 0x04]).await.unwrap_or_default();
+    let certificate = match service_certificate_from_message(&certificate_bytes) {
+        Ok(certificate) => certificate,
+        Err(_) => return Err(first_error),
+    };
+    let (private_body, private_session) = device.license_request_encrypted(&pssh_datas, &certificate)?;
+    let response = post_license(client, request, license_url, headers, private_body).await.map_err(|_| first_error.clone())?;
+    device.parse_license(&private_session, &response).map_err(|_| first_error)
 }
 
 /// Decrypt an encrypted fragmented MP4 with FFmpeg (`mov` demuxer keys).
@@ -998,6 +1095,15 @@ mod tests {
         let sig = rsa::pss::Signature::try_from(signature).unwrap();
         verify.verify(request, &sig).unwrap();
 
+        // Several Widevine PSSH entries travel in one license request.
+        let (multi, _) = device.license_request_all(&[vec![1, 2, 3], vec![4, 5, 6]]).unwrap();
+        let multi_signed = protobuf::parse(&multi).unwrap();
+        let multi_request = protobuf::parse(protobuf::bytes(&multi_signed, 2).unwrap()).unwrap();
+        let content = protobuf::message(&multi_request, 2).unwrap();
+        let pssh_data = protobuf::message(&content, 1).unwrap();
+        let pssh_values: Vec<&[u8]> = pssh_data.iter().filter_map(|f| match (&f.value, f.number) { (protobuf::Value::Bytes(b), 1) => Some(b.as_slice()), _ => None }).collect();
+        assert_eq!(pssh_values, vec![&[1u8, 2, 3][..], &[4u8, 5, 6][..]]);
+
         // Build a license response like a Widevine server.
         let session_key = [7u8; 16];
         let enc_key = {
@@ -1048,6 +1154,39 @@ mod tests {
         let again = WidevineDevice::from_wvd(&wvd).unwrap();
         assert_eq!(again.client_id, device.client_id);
         assert_eq!(again.to_wvd().unwrap(), wvd);
+    }
+
+    #[test]
+    fn privacy_mode_encrypts_the_client_id_with_the_service_certificate() {
+        use rsa::pkcs1::EncodeRsaPublicKey;
+        let device_key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let service_key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let device = WidevineDevice::test_device(b"client-identification".to_vec(), device_key);
+        let mut cert = Writer::new();
+        cert.bytes(2, &[1u8; 16]); // serial number
+        cert.bytes(4, rsa::RsaPublicKey::from(&service_key).to_pkcs1_der().unwrap().as_bytes());
+        cert.bytes(7, b"service.example");
+        let mut signed_cert = Writer::new();
+        signed_cert.bytes(1, &cert.finish());
+        let mut message = Writer::new();
+        message.varint(1, 5);
+        message.bytes(2, &signed_cert.finish());
+        let parsed = service_certificate_from_message(&message.finish()).unwrap();
+        assert_eq!(parsed.provider_id, "service.example");
+        assert_eq!(parsed.serial, vec![1u8; 16]);
+        let (body, _) = device.license_request_encrypted(&[vec![1, 2, 3]], &parsed).unwrap();
+        let signed = protobuf::parse(&body).unwrap();
+        let request = protobuf::parse(protobuf::bytes(&signed, 2).unwrap()).unwrap();
+        assert!(protobuf::bytes(&request, 1).is_none(), "plain client ID must not be sent in privacy mode");
+        let eci = protobuf::parse(protobuf::bytes(&request, 8).unwrap()).unwrap();
+        assert_eq!(protobuf::bytes(&eci, 1).unwrap(), b"service.example");
+        assert_eq!(protobuf::bytes(&eci, 2).unwrap(), &[1u8; 16]);
+        let iv: [u8; 16] = protobuf::bytes(&eci, 4).unwrap().try_into().unwrap();
+        let wrapped = protobuf::bytes(&eci, 5).unwrap();
+        let privacy_key_vec = service_key.decrypt(rsa::Oaep::new::<Sha1>(), wrapped).unwrap();
+        let privacy_key: [u8; 16] = privacy_key_vec.as_slice().try_into().unwrap();
+        let decrypted = aes_cbc_decrypt_pkcs7(&privacy_key, &iv, protobuf::bytes(&eci, 3).unwrap()).unwrap();
+        assert_eq!(decrypted, b"client-identification");
     }
 
     #[tokio::test]

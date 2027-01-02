@@ -261,7 +261,9 @@ at `%APPDATA%\Klippo\widevine\device.wvd`. The keys are saved in Klippo's
 protected settings or in the file you write. To obtain keys from the
 site's license server, Klippo sends its own Widevine license request to the
 license URL supplied by the page, with the page cookies, referer and the
-license request headers captured by the extension. The license response
+license request headers captured by the extension. If that request is
+refused, Klippo may request the license server's privacy service certificate
+from the same URL and retry with an encrypted client ID. The license response
 and keys stay in memory for the current download; DRM metadata is not
 saved in the download history. Klippo never sends your keys or device file
 to the extension or the developer. Decryption runs locally with FFmpeg.

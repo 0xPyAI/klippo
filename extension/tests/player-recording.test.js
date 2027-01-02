@@ -202,6 +202,10 @@ test("protected playback records the player through tab capture and releases DRM
   assert.equal(encoder.stream.getVideoTracks()[0], f.displayTracks[0]);
   assert.match(encoder.options.mimeType, /opus/);
   assert.match(f.note(), /DRM capture/);
+  // A player that replaces its inline style does not lose the assist.
+  f.player.style.setProperty("filter", "none");
+  f.advance(500);
+  assert.equal(f.player.style.getPropertyValue("filter"), "blur(0px)");
   // Protected playback is expected for a tab capture and must not end it.
   f.player.fire("encrypted");
   f.advance(500);

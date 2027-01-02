@@ -20,6 +20,7 @@
   let statusUntil = 0;
   let frame = 0;
   let drmAssist = false; // temporary capture assist while a tab is recorded
+  let drmAssistTimer = 0;
   const dismissed = new WeakMap(); // video -> playlist, which can change between lessons
   const reported = new WeakMap();
   const videos = document.getElementsByTagName("video");
@@ -685,6 +686,7 @@
     assist: {
       start(video) { globalThis.KlippoDrmCapture?.attach(video); },
       stop(video) { globalThis.KlippoDrmCapture?.detach(video); },
+      refresh(video) { globalThis.KlippoDrmCapture?.refresh(video); },
     },
     permitted(video) {
       if (video.tagName === "CANVAS") return canvasAllowed();
@@ -1327,8 +1329,20 @@
     }
     if (msg?.type === "klippo-drm-assist") {
       drmAssist = msg.on === true && alive();
-      if (drmAssist) applyDrmAssist();
-      else globalThis.KlippoDrmCapture?.release();
+      if (drmAssistTimer) {
+        clearInterval(drmAssistTimer);
+        drmAssistTimer = 0;
+      }
+      if (drmAssist) {
+        applyDrmAssist();
+        // Players sometimes replace the video's style while playback continues.
+        drmAssistTimer = setInterval(() => {
+          if (!drmAssist || !alive()) return;
+          globalThis.KlippoDrmCapture?.refresh();
+        }, 1000);
+      } else {
+        globalThis.KlippoDrmCapture?.release();
+      }
       sendResponse({ ok: true, applied: globalThis.KlippoDrmCapture?.count?.() || 0 });
     }
     if (msg && msg.type === "klippo-collect-links" && window === window.top) {
@@ -1383,6 +1397,10 @@
   );
   window.addEventListener("pagehide", () => {
     drmAssist = false;
+    if (drmAssistTimer) {
+      clearInterval(drmAssistTimer);
+      drmAssistTimer = 0;
+    }
     globalThis.KlippoDrmCapture?.release();
   });
   // A page restored from the back-forward cache doesn't rerun this script.
