@@ -402,7 +402,7 @@ end it early with a warning.
 
 ### Record one player
 
-In extension build `2026122908`, play a video you have permission to save.
+In extension build `2027010201`, play a video you have permission to save.
 Hover over it and select the red circle beside **Download this video**.
 If there is no download link, the bar can show **Record this player**.
 Choose **Start recording** to save only that player's video and sound.
@@ -538,8 +538,8 @@ That version can accept the file but cannot confirm the completed move.
 ### Download fixes after 1.9.4
 
 The [current extension source](extension/README.md#browser-transfers-and-recovery)
-uses build `2026122908`. The **1.9.4 installer and release ZIPs** include
-an older extension. Reload the updated extension and refresh existing
+uses build `2027010201`. The **1.9.4 installer and release ZIPs** include
+build `2026122502`. Reload the updated extension and refresh existing
 video tabs. The new browser controls work with the 1.9.4 desktop app.
 **HLS variable imports, changing initialization files and advanced DASH
 features need an updated desktop app.** Build `2026122904` adds low-latency
@@ -558,6 +558,30 @@ The desktop changes are available in source. Reloading the extension
 alone leaves the installed desktop app unchanged. A disabled choice with
 **Update Klippo** needs a newer desktop build.
 
+- **Find a particular lesson.** Open **Klippo Integration > Show media**.
+  Build `2027010201` lists eight rows at a time. Use **Show more** to
+  browse up to 32 page suggestions alongside detected streams. Look for
+  titles, resolutions and previews from video frames or images already
+  loaded by the page. The player may block a preview. The list refreshes
+  every four seconds while open. Use **Refresh** for an immediate scan
+  or expand **Video detection** for playback, site access and protection
+  hints. Switching lessons drops late replies from the previous page.
+- **Choose the soundtrack.** In **Download this video**, choose an
+  **Audio track** before clicking a quality. HLS and DASH streams with
+  distinct tracks also have a picker in the toolbar. Your choice affects
+  that download and its size estimate. For audio in an inline playlist,
+  choose a language under **Show media**, then use **Check**. Changing
+  the language requires another check. HLS now respects the site language
+  (for example, `ta` for Tamil) and favors ordinary sound over narration
+  in that language. Choose audio description explicitly to hear it.
+- **Check a suggested link.** A complete HTTP 206 response can pass
+  when its byte range covers the whole resource. Klippo rejects partial
+  ranges and text presented as a video. Messages distinguish expired
+  links, sign-in pages, rate limits and temporary server failures.
+  The desktop source also checks for common error messages if the link
+  stops working after verification. See the
+  [extension instructions](extension/README.md#finding-a-video-and-choosing-a-soundtrack)
+  for browser and version limits.
 - **Choose the right stream.** A DASH player can replace a playlist at
   the same address. Klippo refreshes the menu and removes old qualities.
   If a selection expires, choose again. HLS and DASH rows show the frame

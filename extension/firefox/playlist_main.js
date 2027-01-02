@@ -38,9 +38,23 @@
   const openings = new Map();
   const liveMaps = new Map();
   const buffers = new WeakMap();
-  let scope = location.href;
+  let scope = location.href, generation = 1;
+  const activeReads = new Set();
+  const SOURCE_LIMIT = 32;
+
+  // Bind asynchronous work to the lesson that started it. A delayed body
+  // or XHR must not repopulate the next lesson, even on an A → B → A trip.
+  function pageStamp() {
+    if (scope !== location.href) clear();
+    return generation;
+  }
+  window.addEventListener?.("popstate", pageStamp);
+  window.addEventListener?.("hashchange", pageStamp);
+  window.navigation?.addEventListener?.("currententrychange", pageStamp);
 
   function clear() {
+    generation++;
+    for (const stop of activeReads) stop();
     for (const stop of channels) stop();
     for (const stop of activeIndexes) stop();
     for (const cache of [sent, revisions, recentDash, sources, objects, playlists, openings, liveMaps, definitions, templates, ranges, recentLengths]) cache.clear();
@@ -83,7 +97,7 @@
         pending = false;
       }
     }
-    if (!pending && segments && output.size < 16) output.set(file, { url: file, mime: "video/mp4", fullBytes: end, time: Date.now() });
+    if (!pending && segments && output.size < SOURCE_LIMIT) output.set(file, { url: file, mime: "video/mp4", fullBytes: end, time: Date.now() });
   }
 
   // Inline DASH has no address the desktop could request. A Location
@@ -102,7 +116,7 @@
     const location = /<(?:\w+:)?Location\b[^>]*>([^<]{1,8192})<\/(?:\w+:)?Location>/.exec(xml);
     const manifest = location && resolve(decode(location[1]), base);
     if (manifest && manifest !== base && /(?:\.mpd|\/[^/.]+|\.(?:php|asp|aspx|ashx|cgi|jsp|do|svc|bin|dat))$/i.test(new URL(manifest).pathname)) {
-      if (output.size < 16) output.set(manifest, { url: manifest, mime: "application/dash+xml", time: Date.now() });
+      if (output.size < SOURCE_LIMIT) output.set(manifest, { url: manifest, mime: "application/dash+xml", time: Date.now() });
       return;
     }
     if (/\btype\s*=\s*["']dynamic["']|<(?:\w+:)?(?:SegmentTemplate|SegmentList|SegmentURL|SegmentTimeline)\b|\b(?:sourceURL|xlink:href)\s*=|\/guidelines\/(?:trickmode|thumbnail_tile)/i.test(xml)) return;
@@ -119,7 +133,7 @@
       const webm = file ? /\.webm$/i.test(path) : node.mime.endsWith("/webm");
       if (node.kind === "audio" && !/\.m4v$/i.test(path)) sounds.push({ url, webm, lang: node.lang, role: node.role,
         codecs: node.codecs.slice(0, 64), bandwidth: node.rate });
-      if (node.kind === "video" && !/\.m4a$/i.test(path)) pictures.push({ url, webm, rate: node.rate, muxed: node.muxed });
+      if (node.kind === "video" && !/\.m4a$/i.test(path)) pictures.push({ url, webm, rate: node.rate, height: node.height, muxed: node.muxed });
     };
     for (const m of xml.matchAll(/<(\/?)(?:\w+:)?(MPD|Period|AdaptationSet|Representation|ContentComponent|BaseURL|Role)\b([^>]*)>([^<]*)/g)) {
       if (++count > 2048 || stack.length > 5) return;
@@ -160,7 +174,7 @@
         if (parent && kind) parent.kind = kind;
         continue;
       }
-      const node = { tag, kind, base: parent?.base || base, rate: Number(fields.bandwidth) || 0,
+      const node = { tag, kind, base: parent?.base || base, rate: Number(fields.bandwidth) || 0, height: Number(fields.height) || parent?.height,
         mime: fields.mimeType || parent?.mime || "", codecs: codecs || parent?.codecs || "",
         lang: (fields.lang || parent?.lang || "").slice(0, 48), role: parent?.role || "",
         muxed: codecs ? /,\s*(?:mp4a|ac-3|ec-3|opus|vorbis|flac|alac)\b/.test(codecs) : parent?.muxed };
@@ -175,13 +189,13 @@
     const good = a => /^(?:mp4a|opus)/.test(a.codecs);
     sounds.sort((a, b) => mix(b) - mix(a) || good(b) - good(a) || b.bandwidth - a.bandwidth);
     for (const video of pictures.sort((a, b) => b.rate - a.rate)) {
-      if (output.size >= 16) break;
+      if (output.size >= SOURCE_LIMIT) break;
       const choices = video.muxed ? [] : sounds.filter(a => a.webm === video.webm && a.url !== video.url &&
         new URL(a.url).origin === new URL(video.url).origin).slice(0, 16);
       const audio = choices[0]?.url;
       if (expectsAudio && !video.muxed && !audio) continue;
       output.set(video.url, { url: video.url, mime: video.webm ? "video/webm" : "video/mp4",
-        dashFile: true, ...(audio && { audio }), ...(choices.length > 1 && { audioChoices: choices }), time: Date.now() });
+        dashFile: true, ...(video.height && { height: video.height }), ...(audio && { audio }), ...(choices.length > 1 && { audioChoices: choices }), time: Date.now() });
     }
   }
 
@@ -205,7 +219,7 @@
     const lines = body.split(/\r?\n/).map(line => line.trim());
     const groups = new Map();
     // An addressless master cannot be opened by the desktop to look up a
-    // companion later. Carry its default audio through the same user check.
+    // companion later. Preserve the group for language and manual selection.
     const fields = line => Object.fromEntries(Array.from(line.slice(line.indexOf(":") + 1)
       .matchAll(/(?:^|,)\s*([\w-]+)\s*=\s*(?:"([^"]*)"|([^,]*))/g), m => [m[1], m[2] ?? m[3].trim()]));
     if (!lines.some(s => s.startsWith("#EXT-X-STREAM-INF:"))) return inlineMovie(lines, base, output, fields);
@@ -213,12 +227,17 @@
       if (!line.startsWith("#EXT-X-MEDIA:") || line.length > 16384) continue;
       const row = fields(line), id = row["GROUP-ID"];
       if (row.TYPE !== "AUDIO" || !id || groups.size >= 64 && !groups.has(id)) continue;
-      const current = groups.get(id);
-      if (!current || row.DEFAULT === "YES" || current.DEFAULT !== "YES" && row.URI == null) groups.set(id, row);
+      if (!groups.has(id)) groups.set(id, []);
+      const tracks = groups.get(id);
+      if (tracks.length >= 16) continue;
+      const url = row.URI && !row.URI.includes("{$") && resolve(row.URI, base);
+      if (row.URI != null && (!url || url === base)) continue;
+      tracks.push({ url: url || "", lang: (row.LANGUAGE || "").slice(0, 48), name: (row.NAME || "").slice(0, 80),
+        characteristics: (row.CHARACTERISTICS || "").slice(0, 256), isDefault: row.DEFAULT === "YES" });
     }
     let pending;
     for (const line of lines) {
-      if (output.size >= 16) break;
+      if (output.size >= SOURCE_LIMIT) break;
       if (!line) continue;
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const row = line.length <= 16384 ? fields(line) : null;
@@ -229,11 +248,13 @@
         pending = null;
         const url = row && !line.includes("{$") && resolve(line, base);
         if (!url || url === base) continue;
-        const group = groups.get(row.AUDIO);
-        if (row.AUDIO && !group) continue;
-        const audio = group?.URI && !group.URI.includes("{$") && resolve(group.URI, base);
-        if (group?.URI != null && (!audio || audio === url || audio === base)) continue;
-        output.set(url, { url, mime: "application/vnd.apple.mpegurl", ...(audio && { audio }), time: Date.now() });
+        const choices = (groups.get(row.AUDIO) || []).filter(t => !t.url ||
+          t.url !== url && new URL(t.url).origin === new URL(url).origin);
+        if (row.AUDIO && !choices.length) continue;
+        const audio = (choices.find(t => t.isDefault) || choices[0])?.url;
+        const height = Number(/^\d+x(\d+)$/i.exec(row.RESOLUTION)?.[1]);
+        output.set(url, { url, mime: "application/vnd.apple.mpegurl", ...(audio && { audio }),
+          ...(height && { height }), ...(choices.length > 1 && { audioChoices: choices }), time: Date.now() });
       }
     }
   }
@@ -319,7 +340,7 @@
         const attrs = Object.fromEntries(Array.from(tag[1].matchAll(/\s(src|type)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi),
           m => [m[1].toLowerCase(), decode(m[2] ?? m[3])]));
         if (attrs.src && !/^audio\//i.test(attrs.type || "")) links.push(attrs);
-        if (links.length >= 16) break;
+        if (links.length >= SOURCE_LIMIT) break;
       }
     } else {
       const tracks = /<(?:\w+:)?trackList\b[^>]*>([\s\S]*?)<\/(?:\w+:)?trackList>/i.exec(xml)?.[1];
@@ -327,7 +348,7 @@
       for (const track of tracks.matchAll(/<(?:\w+:)?track\b[^>]*>([\s\S]*?)<\/(?:\w+:)?track>/gi)) {
         const location = /<(?:\w+:)?location\b[^>]*>\s*(?:<!\[CDATA\[([\s\S]{1,8192}?)\]\]>|([^<]{1,8192}))\s*<\/(?:\w+:)?location>/i.exec(track[1]);
         if (location) links.push({ src: location[1] ?? decode(location[2].trim()) });
-        if (links.length >= 16) break;
+        if (links.length >= SOURCE_LIMIT) break;
       }
     }
     readConfig({ sources: links }, base);
@@ -375,9 +396,17 @@
     // A lesson wrapper still cannot nominate a bare URL as a video.
     const operation = /^(?:get|fetch|find|load|query)?_?(video|player|playback|lesson|lecture|module|course|episode|recording|chapter|clip|reel|asset)s?(?:_?by_?(?:id|uuid|slug|key))?$/i;
     let remaining = 192, decoding = JSON_LIMIT;
-    function add(value, type) {
-      if (typeof value !== "string" || !value.trim() || output.size >= 16) return;
-      if (/^\s*(?:#EXTM3U|data:|<)/i.test(value)) return inlineMaster(value, base, output);
+    function add(value, type, info) {
+      if (typeof value !== "string" || !value.trim() || output.size >= SOURCE_LIMIT) return;
+      if (/^\s*(?:#EXTM3U|data:|<)/i.test(value)) {
+        const renditions = new Map();
+        inlineMaster(value, base, renditions);
+        for (const [url, data] of renditions) {
+          if (output.size >= SOURCE_LIMIT) break;
+          output.set(url, { ...info, ...data });
+        }
+        return;
+      }
       if (value.length > 8192 || settingsPrefix.test(value) || /^\s*(?:%7b|%5b|%22|['<])/i.test(value) ||
           /[{}\r\n"]/.test(value)) return;
       let url;
@@ -390,28 +419,40 @@
       if (/^(?:audio|image|text)\//i.test(mime)) return;
       if (!/(?:\.(?:m3u8?|mpd|ismc|m4v|mp4|webm|mov|mkv|ogv|wmv|avi|flv|3gp|mpg|mpeg)|\.isml?\/manifest)\/?$/i.test(url.split("?")[0]) &&
           !/^(?:video\/(?:mp4|webm|ogg|quicktime)|application\/(?:dash\+xml|vnd\.ms-sstr\+xml|vnd\.apple\.mpegurl|x-mpegurl))$/.test(mime)) return;
-      output.set(url, { url, mime: mime.slice(0, 96), time: Date.now() });
+      output.set(url, { ...info, url, mime: mime.slice(0, 96), time: Date.now() });
     }
-    function visit(obj, depth, video, declared) {
-      if (!obj || depth > 12 || remaining-- < 1 || output.size >= 16) return;
+    function visit(obj, depth, video, declared, inherited) {
+      if (!obj || depth > 12 || remaining-- < 1 || output.size >= SOURCE_LIMIT) return;
       if (Array.isArray(obj)) {
-        for (const child of obj.slice(0, 32)) visit(child, depth + 1, video);
+        for (const child of obj.slice(0, 32)) visit(child, depth + 1, video, declared, inherited);
         return;
       }
       if (typeof obj === "string") {
         if (settingsPrefix.test(obj)) {
           if (obj.length > decoding) return;
           decoding -= obj.length;
-          visit(parseSettings(obj), depth + 1, video, declared);
-        } else if (video) add(obj, declared);
+          visit(parseSettings(obj), depth + 1, video, declared, inherited);
+        } else if (video) add(obj, declared, inherited);
         return;
       }
       if (typeof obj !== "object" || obj.drm || obj.encrypted || obj.has_drm || obj.licenseUrl ||
           obj.license_url || obj.keySystems || obj.key_systems || obj.contentProtection) return;
       const type = obj.mimeType || obj.mime_type || obj.type || obj.mime;
+      // Carry descriptive fields only down this video's own branch.
+      const info = { ...inherited };
+      const title = obj.title || obj.videoTitle || obj.video_title || (video && obj.name);
+      if (typeof title === "string" && title.length <= 256 && !/https?:|[?&]\w+=/i.test(title)) info.title = title.slice(0, 120);
+      const size = obj.height || obj.videoHeight || obj.resolution || obj.quality || obj.label;
+      const height = Number(/^(?:\d{2,5}x)?(\d{2,5})p?$/i.exec(typeof size === "string" || typeof size === "number" ? size : "")?.[1]);
+      if (height >= 64 && height <= 16384) info.height = height;
+      const poster = obj.poster || obj.thumbnailUrl || obj.thumbnail_url || obj.thumbnail;
+      if (typeof poster === "string" && poster.length <= 2048) {
+        const picture = resolve(poster, base);
+        if (picture) info.poster = picture;
+      }
       const resource = obj.resource_type || obj.resourceType;
-      if (typeof resource === "string" && resource.toLowerCase() === "video") add(obj.secure_url, type);
-      if (obj.type === "video") embeddedVideo(obj.html, add);
+      if (typeof resource === "string" && resource.toLowerCase() === "video") add(obj.secure_url, type, info);
+      if (obj.type === "video") embeddedVideo(obj.html, (value, type) => add(value, type, info));
       const event = obj.event || obj.type;
       const videoPayload = typeof event === "string" && event.length <= 64 && playerEvent.test(event);
       let checked = 0;
@@ -422,13 +463,15 @@
         const value = obj[key];
         if (direct.test(key) && typeof value === "string" &&
             (video || !/^(?:src|file|url)$/i.test(key) || typeof type === "string" && /^(video|application)/i.test(type))) {
-          visit(value, depth + 1, true, type || (/^(?:hls|dash|mp4)(?:_?url)?$/i.test(key) ? key.replace(/_?url$/i, "") : ""));
+          visit(value, depth + 1, true, type || (/^(?:hls|dash|mp4)(?:_?url)?$/i.test(key) ? key.replace(/_?url$/i, "") : ""), info);
         } else if (value && (typeof value === "object" || typeof value === "string")) {
           const op = operation.exec(key);
           const group = groups.test(key) || video && quality.test(key) || videoPayload && /^(?:payload|data)$/i.test(key) ||
             op && /^(?:video|player|playback|clip|reel|recording)$/i.test(op[1]);
           if (group || op || wrappers.test(key)) {
-            visit(value, depth + 1, group || video && /^(?:edges?|nodes?|items?|attributes|data)$/i.test(key));
+            const namedHeight = video && /^(\d{2,4})p?$/i.exec(key);
+            visit(value, depth + 1, group || video && /^(?:edges?|nodes?|items?|attributes|data)$/i.test(key),
+              undefined, namedHeight ? { ...info, height: Number(namedHeight[1]) } : info);
           }
         }
       }
@@ -464,14 +507,30 @@
   }
 
   const graphEndpoint = url => /(?:^|\/)(?:graphql|gql)(?:\/|$)/i.test(new URL(url).pathname);
-  function readConfig(data, url, paths) {
-    if (scope !== location.href) clear();
+  function readConfig(data, url, paths, revision) {
+    pageStamp();
+    if (revision && revision < revisions.get(url)) return;
     try {
       if (typeof data === "string") data = parseSettings(data);
       if (!data || typeof data !== "object" && typeof data !== "string") return;
       const output = new Map();
       configuration(data, url, output, paths || (graphEndpoint(url) ? new Map() : null));
-      for (const [key, value] of output) bounded(sources, key, value, 16);
+      if (revision && output.size) bounded(revisions, url, revision, 32);
+      for (const [key, value] of output) {
+        // A numbered revision of the same named video replaces its
+        // predecessor. Opaque tokens alone cannot identify a clip.
+        if (key.includes("revision=")) {
+          const link = new URL(key);
+          if (/^\d+$/.test(link.searchParams.get("revision") || "") &&
+              link.searchParams.size === 1 && /\.(?:mp4|m3u8|webm|mpd|mov)$/i.test(link.pathname)) {
+            const prefix = link.origin + link.pathname + "?revision=";
+            for (const old of sources.keys()) {
+              if (old.startsWith(prefix) && /^\d+$/.test(old.slice(prefix.length))) sources.delete(old);
+            }
+          }
+        }
+        bounded(sources, key, value, SOURCE_LIMIT);
+      }
     } catch {}
   }
 
@@ -486,7 +545,7 @@
   // keep the original event, request body, credentials or event history.
   function streamConfig(mode, mime, url) {
     if (mode === "multipart") return multipart(mime, url);
-    const paths = new Map(), page = location.href;
+    const paths = new Map(), page = pageStamp();
     let pending = "", data = [], event = "", count = 0, size = 0, lines = 0;
     let sequenceStarted = false, attempts = 0;
     function record(value) {
@@ -497,7 +556,7 @@
     }
     return (text, done) => {
       size += text.length;
-      if (size > JSON_LIMIT || location.href !== page) return false;
+      if (size > JSON_LIMIT || pageStamp() !== page) return false;
       if (mode === "sequence") {
         // RFC 7464 permits pretty-printed objects. A trailing LF can
         // complete a record while a player keeps the connection open.
@@ -608,7 +667,7 @@
           }
           const url = address(channel.href);
           if (!url || !socketIO && !configEndpoint(url)) return stream;
-          const page = location.href, paths = new Map();
+          const page = pageStamp(), paths = new Map();
           const names = socket ? ["message"] : ["message", "next", "data", "video", "player", "playback", "manifest", "sources"];
           const end = socket ? "close" : "complete";
           let total = 0, count = 0, stopped = false;
@@ -623,7 +682,7 @@
             window.removeEventListener("pagehide", stop);
           }
           function read(e) {
-            if (stopped || page !== location.href) return stop();
+            if (stopped || page !== pageStamp()) return stop();
             const data = e.data;
             if (typeof data !== "string") return;
             if ((total += data.length) > JSON_LIMIT) return stop();
@@ -655,11 +714,11 @@
     const name = match?.[1] || match?.[2];
     if (!name || !/^[a-z0-9'()+_,./:=?-]+$/i.test(name)) return;
     const marker = "--" + name;
-    const paths = new Map(), page = location.href;
+    const paths = new Map(), page = pageStamp();
     let active = false, rest = "", lines = [], count = 0, size = 0;
     return (text, done) => {
       size += text.length;
-      if (size > JSON_LIMIT || location.href !== page) return false;
+      if (size > JSON_LIMIT || pageStamp() !== page) return false;
       const incoming = (rest + text).split("\n");
       rest = done ? "" : incoming.pop();
       for (let line of incoming) {
@@ -694,7 +753,7 @@
     const selector = 'script[type="application/json" i], [data-player-config], ' +
       ':is(video, video > source, video-js, hls-video, dash-video, media-player, video-player):is([data-setup], [data-plyr-config], [data-sources], [data-config], [data-options], [data-source])';
     for (const node of document.querySelectorAll(selector)) {
-      if (count++ >= 20 || left <= 0 || output.size >= 16) break;
+      if (count++ >= 20 || left <= 0 || output.size >= SOURCE_LIMIT) break;
       if (node.mediaKeys || node.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
       const script = node.localName === "script";
       for (const key of script ? [""] : ["data-setup", "data-player-config", "data-plyr-config", "data-sources",
@@ -709,7 +768,7 @@
       }
     }
     const inline = document.querySelectorAll('video[src^="data:" i], video > source[src^="data:" i], video[data-hls], video[data-dash], script[type="application/dash+xml" i], script[type="application/vnd.apple.mpegurl" i], script[type="application/x-mpegurl" i]');
-    for (let i = 0; i < Math.min(inline.length, 16); i++) {
+    for (let i = 0; i < Math.min(inline.length, SOURCE_LIMIT); i++) {
       const node = inline[i];
       if (node.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
       const raw = node.localName === "script" ? node.textContent : node.getAttribute("data-hls") || node.getAttribute("data-dash") || node.getAttribute("src");
@@ -718,16 +777,26 @@
         inlineMaster(raw, document.baseURI, output);
       }
     }
+    // Keep the order of renditions within a response. New links to the
+    // same resource are more useful than its older signed variants.
+    const recent = new Map();
     for (const [key, entry] of sources) {
-      if (Date.now() - entry.time < 120000) output.set(key, entry);
-      else sources.delete(key);
+      if (Date.now() - entry.time >= 120000) { sources.delete(key); continue; }
+      const path = key.split("?")[0];
+      if (!recent.has(path)) recent.set(path, []);
+      recent.get(path).push(entry);
     }
-    if (!output.size) return;
+    const fresh = new Map();
+    for (const group of recent.values()) {
+      for (const entry of group.reverse()) fresh.set(entry.url, { ...entry, recent: true });
+    }
+    for (const [key, entry] of output) if (!fresh.has(key)) fresh.set(key, entry);
+    if (!fresh.size) return;
     const list = [];
     let room = 149990;
-    for (const item of [...output.values()].slice(0, 16)) {
+    for (const item of [...fresh.values()].slice(0, SOURCE_LIMIT)) {
       let row = JSON.stringify(item);
-      if (row.length > room && item.audioChoices) row = JSON.stringify({ ...item, audioChoices: undefined });
+      if (row.length > room && item.poster) row = JSON.stringify({ ...item, poster: undefined });
       if (row.length > room) continue;
       room -= row.length + 1;
       list.push(row);
@@ -908,9 +977,9 @@
   const streamInfo = new WeakMap(), activeIndexes = new Set();
   function streamIndex(info) {
     const size = Number(info?.length || 0);
-    if (!info || info.range || !Number.isSafeInteger(size) || info.length && size <= HEAD || info.complete ||
+    if (!info || info.page !== pageStamp() || info.range || !Number.isSafeInteger(size) || info.length && size <= HEAD || info.complete ||
         activeIndexes.size >= 4 || parentsOf(info.address) || parentsOf(info.url)) return;
-    const page = location.href;
+    const page = pageStamp();
     let parser = fragmentIndex(size), step = parser.next(), offset = 0, buffer;
     const timer = setTimeout(stop, 30000);
     timer.unref?.();
@@ -922,7 +991,7 @@
     }
     function push(value, done) {
       if (!parser) return;
-      if (page !== location.href || info.complete) return stop();
+      if (page !== pageStamp() || info.complete) return stop();
       if (done) {
         if (!size && !buffer && !step.done && step.value.boundary && step.value.at === offset) step = parser.next(null);
         const valid = offset > HEAD && (!size || offset === size) && step.done && step.value;
@@ -1161,6 +1230,7 @@
   // Some players consume an entire buffer or Blob. Follow the declared
   // media box length without scanning the payload or requesting it again.
   async function inspectTail(request, url, value, range, declared) {
+    const page = pageStamp();
     const size = value?.byteLength || value?.size;
     if (!Number.isSafeInteger(size) || size <= HEAD || reading >= 4) return;
     reading++;
@@ -1172,7 +1242,10 @@
       if (range?.start) {
         const offset = ranges.get(url)?.offset;
         const at = offset >= range.start && offset <= range.end ? offset - range.start : size - HEAD;
-        if (at > 0 && at < size) joinRanges(request, url, { ...range, start: range.start + at }, await read(at));
+        if (at > 0 && at < size) {
+          const bytes = await read(at);
+          if (page === pageStamp()) joinRanges(request, url, { ...range, start: range.start + at }, bytes);
+        }
         return;
       }
       let tail = {};
@@ -1183,16 +1256,17 @@
       for (let n = 0; n < 5 && tail.more && tail.more <= size; n++) {
         const sample = await read(0, tail.more);
         tail = {};
+        if (page !== pageStamp()) return;
         if (binarySignature(sample, total, tail)) return videoSignature(request, url, "video/mp4");
       }
       if (tail.fragmented && !range) {
         if (declared && Number(declared) !== size) return;
-        if (parentsOf(url) === undefined && parentsOf(request) === undefined && await fragmentedMovie(read, size) &&
+        if (parentsOf(url) === undefined && parentsOf(request) === undefined && await fragmentedMovie(read, size) && page === pageStamp() &&
             parentsOf(url) === undefined && parentsOf(request) === undefined) videoSignature(request, url, "video/mp4");
         return;
       }
       if (!tail.offset || tail.offset + 8 > size) return;
-      if (tailHasVideo(await read(tail.offset), tail.offset, total)) videoSignature(request, url, "video/mp4");
+      if (tailHasVideo(await read(tail.offset), tail.offset, total) && page === pageStamp()) videoSignature(request, url, "video/mp4");
     } finally { reading--; }
   }
 
@@ -1216,7 +1290,7 @@
       !(Number(length) > JSON_LIMIT) && settingsPrefix.test(bytes ? new TextDecoder().decode(bytes.subarray(0, 128)) : value);
     if (mode === "json" || possibleJson) {
       if (bytes && bytes.length > JSON_LIMIT || typeof value === "string" && value.length > JSON_LIMIT) return;
-      readConfig(bytes ? new TextDecoder().decode(bytes) : value, url);
+      readConfig(bytes ? new TextDecoder().decode(bytes) : value, url, null, revision);
     } else if (mode !== "binary" || !length || Number(length) <= LIMIT) {
       publish(request, url, value, revision);
     }
@@ -1629,11 +1703,11 @@
           if (value instanceof Blob) {
             bounded(objects, id, { kind: "blob", source: origins.get(value) }, 64);
             if (blobReads < 4 && value.size <= JSON_LIMIT && /^(?:(?:application|audio)\/(?:x-|vnd\.apple\.)?mpegurl|application\/dash\+xml)\b/i.test(value.type)) {
-              const page = location.href, base = document.baseURI;
+              const page = pageStamp(), base = document.baseURI;
               const result = value.text();
               blobReads++;
               result.then(body => {
-                if (page === location.href) readConfig({ hls: body }, base);
+                if (page === pageStamp()) readConfig({ hls: body }, base);
               }).catch(() => {}).finally(() => { blobReads--; });
             }
           } else if (typeof MediaSource !== "undefined" && value instanceof MediaSource) {
@@ -1759,7 +1833,7 @@
     for (const method of ["blob", "arrayBuffer", "bytes"]) {
       observe(response, method, promise => promise.then(value => {
         rememberBytes(value, source);
-        if (binary) return inspectTail(binary.url, binary.address, value, binary.range, binary.length);
+        if (binary && binary.page === pageStamp()) return inspectTail(binary.url, binary.address, value, binary.range, binary.length);
       }).catch(() => {}));
     }
   }
@@ -2085,7 +2159,7 @@
   // A Cache API match need not have a corresponding network event. Keep
   // only a temporary toolbar suggestion. It must pass the normal Check.
   function cachedSource(url, bytes, page) {
-    if (page !== location.href || !bytes.length || bytes.length > LIMIT) return;
+    if (page !== pageStamp() || !bytes.length || bytes.length > LIMIT) return;
     const text = new TextDecoder().decode(bytes).trimStart();
     if (bytes.length <= JSON_LIMIT) {
       if (settingsPrefix.test(text) && configEndpoint(url)) return readConfig(text, url);
@@ -2096,11 +2170,11 @@
     const dash = /^(?:<\?xml[^>]*>\s*)?<(?:\w+:)?MPD\b/.test(text) && /<(?:\w+:)?(?:Period|AdaptationSet|Representation)\b/.test(text);
     if (!hls && !dash) return;
     if (scope !== location.href) clear();
-    bounded(sources, url, { url, mime: hls ? "application/vnd.apple.mpegurl" : "application/dash+xml", time: Date.now() }, 16);
+    bounded(sources, url, { url, mime: hls ? "application/vnd.apple.mpegurl" : "application/dash+xml", time: Date.now() }, SOURCE_LIMIT);
   }
 
-  async function readCopy(request, response, post, revision, cachePage) {
-    if (!request || ![200, 206].includes(response?.status) || !response.body) return;
+  async function readCopy(request, response, post, revision, page, cachePage = false) {
+    if (page !== pageStamp() || !request || ![200, 206].includes(response?.status) || !response.body) return;
     const url = cachePage && !response.url ? request : address(response.url);
     if (!url) return;
     const header = name => response.headers.get(name);
@@ -2109,7 +2183,7 @@
     const length = range?.size || header("content-length");
     let mode = responseMode(url, header("content-type"), length, response.status, range, post);
     if (cachePage) {
-      if (cachePage !== location.href || response.status !== 200 || new URL(url).origin !== location.origin ||
+      if (response.status !== 200 || new URL(url).origin !== location.origin ||
           !cacheCandidate(url) || Number(length) > LIMIT || !["playlist", "binary", "json"].includes(mode)) return;
       mode = "cache";
     }
@@ -2118,7 +2192,7 @@
     const reader = reading < 4 && mode ? response.clone().body.getReader() : null;
     if (!cachePage && !post && (binaryRead || /^(?:video\/|application\/(?:octet-stream|mp4))/i.test(header("content-type") || "") ||
         /\.(?:m4s|mp4|ts|webm|cmfv|mov)(?:$|\?)/i.test(url) || parentsOf(request) || templates.size && owners(request)?.size)) {
-      watchResponse(response, observedSource(request, url), reader && binaryRead && { url: request, range, address: url, length });
+      watchResponse(response, observedSource(request, url), reader && binaryRead && { url: request, range, address: url, length, page });
     }
     if (!reader) return;
     reading++;
@@ -2127,6 +2201,7 @@
       stopped = true;
       reader.cancel().catch(() => {});
     };
+    activeReads.add(stop);
     const timer = setTimeout(stop, streaming(mode) ? 10000 : 2500);
     try {
       if (streaming(mode)) {
@@ -2136,7 +2211,7 @@
         while (push && !stopped) {
           const { value, done } = await reader.read();
           total += value?.byteLength || 0;
-          if (stopped || total > JSON_LIMIT || !push(decoder.decode(value, { stream: !done }), done) || done) break;
+          if (stopped || page !== pageStamp() || total > JSON_LIMIT || !push(decoder.decode(value, { stream: !done }), done) || done) break;
         }
         return;
       }
@@ -2146,9 +2221,9 @@
       let binary = false;
       while (!stopped) {
         const part = await reader.read();
-        if (stopped) return;
+        if (stopped || page !== pageStamp()) return;
         if (part.done) {
-          if (cachePage) return cachedSource(url, data.subarray(0, size), cachePage);
+          if (cachePage) return cachedSource(url, data.subarray(0, size), page);
           examine(request, url, mode, data.subarray(0, size), length, range, revision);
           return;
         }
@@ -2190,6 +2265,7 @@
       }
     } finally {
       clearTimeout(timer);
+      activeReads.delete(stop);
       stop();
       reading--;
     }
@@ -2214,10 +2290,10 @@
               !(typeof Request === "function" && input instanceof Request && input.method === "GET") && !(input instanceof URL)) return result;
           const request = address(typeof input === "string" ? input : input.href || input.url);
           if (!request || !cacheCandidate(request)) return result;
-          const page = location.href;
+          const page = pageStamp();
           result.then(value => {
             const replies = method === "matchAll" ? value.slice(0, 4) : [value];
-            for (const reply of replies) if (reply) readCopy(request, reply, false, 0, page).catch(() => {});
+            for (const reply of replies) if (reply) readCopy(request, reply, false, 0, page, true).catch(() => {});
           }).catch(() => {});
         } catch {}
         return result;
@@ -2235,8 +2311,8 @@
         const method = String(init?.method || input?.method || "GET").toUpperCase();
         if (method === "GET" || method === "POST") {
           const request = address(input?.url || input);
-          const revision = ++requestNumber;
-          promise.then(resp => readCopy(request, resp, method === "POST", revision)).catch(() => {});
+          const revision = ++requestNumber, page = pageStamp();
+          promise.then(resp => readCopy(request, resp, method === "POST", revision, page)).catch(() => {});
         }
       } catch {}
       return promise;
@@ -2250,7 +2326,7 @@
     try {
       observeResult(proto, "response", xhr => {
         const op = pending.get(xhr);
-        if (!op?.request || op.post || xhr.readyState !== 4 || ![200, 206].includes(xhr.status) ||
+        if (!op?.request || op.page !== pageStamp() || op.post || xhr.readyState !== 4 || ![200, 206].includes(xhr.status) ||
             !["arraybuffer", "blob"].includes(xhr.responseType)) return;
         const url = address(xhr.responseURL);
         if (url) return observedSource(op.request, url);
@@ -2258,8 +2334,8 @@
     } catch {}
     function loaded() {
       try {
-        const { request, post, revision } = pending.get(this) || {};
-        if (!request || ![200, 206].includes(this.status) || !["", "text", "arraybuffer", "blob", "json", "document"].includes(this.responseType)) return;
+        const { request, post, revision, page } = pending.get(this) || {};
+        if (page !== pageStamp() || !request || ![200, 206].includes(this.status) || !["", "text", "arraybuffer", "blob", "json", "document"].includes(this.responseType)) return;
         const url = address(this.responseURL);
         if (!url) return;
         const header = name => this.getResponseHeader(name);
@@ -2280,7 +2356,7 @@
           if (!push || !size || size > JSON_LIMIT) return;
           if (typeof data === "string") push(data, true);
           else if (this.responseType === "arraybuffer") push(new TextDecoder().decode(data), true);
-          else if (this.responseType === "blob") data.text().then(text => push(text, true)).catch(() => {});
+          else if (this.responseType === "blob") data.text().then(text => page === pageStamp() && push(text, true)).catch(() => {});
         } else if (this.responseType === "document") {
           // Accept only recognized playlist roots. Reuse the same
           // bounded field filter as a text response.
@@ -2291,13 +2367,13 @@
           publish(request, url, root.outerHTML, revision);
         } else if (this.responseType === "json") {
           if (mode === "json" || this.status === 200 && (mode === "playlist" || mode === "binary") &&
-              !(Number(length) > JSON_LIMIT) && configEndpoint(url)) readConfig(this.response, url);
+              !(Number(length) > JSON_LIMIT) && configEndpoint(url)) readConfig(this.response, url, null, revision);
         } else if (this.responseType === "blob") {
           const blob = this.response;
           if (blob && (blob.size <= LIMIT || mode === "binary" || mode === "tail") && reading < 4) {
             reading++;
             const part = mode === "binary" || mode === "tail" ? blob.slice(0, HEAD) : blob;
-            part.arrayBuffer().then(value => examine(request, url, mode, value, length || blob.size, range, revision))
+            part.arrayBuffer().then(value => page === pageStamp() && examine(request, url, mode, value, length || blob.size, range, revision))
               .catch(() => {}).finally(() => reading--);
           }
         } else if (this.responseType === "arraybuffer" && (mode === "binary" || mode === "tail")) {
@@ -2311,7 +2387,7 @@
       try {
         if (!pending.has(this)) this.addEventListener("load", loaded, true);
         const verb = String(method).toUpperCase();
-        pending.set(this, verb === "GET" || verb === "POST" ? { request: address(url), post: verb === "POST", revision: ++requestNumber } : null);
+        pending.set(this, verb === "GET" || verb === "POST" ? { request: address(url), post: verb === "POST", revision: ++requestNumber, page: pageStamp() } : null);
       } catch {}
       return result;
     };

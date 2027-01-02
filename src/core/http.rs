@@ -230,7 +230,7 @@ pub(crate) fn torupload_address(address: &str) -> bool {
 }
 
 pub(crate) const WEBPAGE_HELP: &str =
-    "The server returned a web page instead of the file. Refresh the link or enable Always finish in browser in the Klippo extension.";
+    "The server returned a web page or an error message instead of the file. Refresh the link or enable Always finish in browser in the Klippo extension.";
 
 /// A one-use ticket or an explicit export should go straight to the
 /// download worker. Other signed links can still support range requests.
@@ -266,7 +266,7 @@ pub(crate) fn expects_binary(name: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "zip" | "7z" | "rar" | "gz" | "xz" | "bz2" | "tar" | "iso" | "exe" | "msi" | "apk" | "bin" | "pdf" | "docx" | "xlsx" | "pptx"
-            | "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "flv" | "wmv" | "ts" | "m2ts" | "mpg" | "3gp" | "m4a" | "mp3" | "wav"
+            | "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "flv" | "wmv" | "ts" | "m2ts" | "mpg" | "mpeg" | "ogv" | "3gp" | "m4a" | "mp3" | "wav"
             | "flac" | "ogg" | "aac" | "opus" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "torrent"
             | "ico" | "icns" | "svg" | "svgz" | "avif" | "heic" | "heif" | "bmp" | "tif" | "tiff" | "psd" | "eps" | "ai"
             | "tgz" | "tbz" | "tbz2" | "txz" | "zst" | "cab" | "dmg" | "deb" | "rpm" | "msix" | "epub"
@@ -301,6 +301,26 @@ pub(crate) fn html_prefix(bytes: &[u8]) -> bool {
     })
 }
 
+pub(crate) fn expects_video(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "flv" | "wmv" | "ts" | "m2ts" | "mpg" | "mpeg" | "3gp" | "ogv"))
+}
+
+// A working link can expire between Check and the download. Some CDNs
+// still return HTTP 200 with video/mp4 for short JSON or plain text errors.
+pub(crate) fn video_error_prefix(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if bytes.len() < 6 || bytes.iter().any(|b| b.is_ascii_control() && !b.is_ascii_whitespace()) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    let text = text.trim_start().to_ascii_lowercase();
+    text.starts_with("{\"") || text.starts_with("[{") || text.starts_with("<error") ||
+        ["no longer active", "access denied", "permission denied", "not found", "forbidden", "unauthorized", "sign in", "log in",
+            "expired", "too many requests", "try again", "not available", "server error", "invalid token", "invalid signature"]
+            .iter().any(|pattern| text.contains(pattern))
+}
+
 pub(crate) fn saved_webpage(path: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     if !path.file_name().and_then(|n| n.to_str()).is_some_and(expects_binary) {
@@ -308,7 +328,7 @@ pub(crate) fn saved_webpage(path: &Path) -> std::io::Result<bool> {
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.take(512).read_to_end(&mut bytes)?;
-    Ok(html_prefix(&bytes))
+    Ok(html_prefix(&bytes) || path.file_name().and_then(|n| n.to_str()).is_some_and(expects_video) && video_error_prefix(&bytes))
 }
 
 pub(crate) fn unexpected_page(from_torupload: bool, expects_file: bool, response: &reqwest::Response) -> Option<&'static str> {
@@ -657,6 +677,19 @@ mod tests {
         assert!(!html_prefix(b"PK\x03\x04<html>"));
         assert!(!html_prefix(b"<html5-video>"));
         assert!(html_mime("APPLICATION/XHTML+XML; charset=utf-8"));
+    }
+
+    #[test]
+    fn mislabeled_video_errors_are_not_successful_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, invalid) in [("lesson.MP4", true), ("show.webm", true), ("readme.txt", false), ("logo.svg", false)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "Your video link is no longer active. Please try again.").unwrap();
+            assert_eq!(saved_webpage(&path).unwrap(), invalid);
+        }
+        assert!(video_error_prefix(br#"{"error":"private"}"#));
+        assert!(!video_error_prefix(b"\0\0\0\x18ftypisom\0\0\0\0access denied"));
+        assert!(!video_error_prefix(b"\x1a\x45\xdf\xa3not found"));
     }
 
     #[test]

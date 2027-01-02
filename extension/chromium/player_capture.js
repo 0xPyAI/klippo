@@ -95,36 +95,92 @@ function observePlayerResources(notify) {
 
 // Called only for the toolbar's Show media view. Metadata is a hint, never
 // a reason to request a URL in the background or start a download.
-function pageVideoHints() {
-  const hints = new Map();
+const previewFrames = new WeakMap();
+// Use pixels the page already loaded. No poster fetches, tab screenshots,
+// remote image URLs, or persistent thumbnail storage.
+function playerPreview(node, identity) {
+  if (!node || !identity || node.mediaKeys || node.srcObject || node.readyState < 2) return "";
+  const cached = previewFrames.get(node);
+  if (cached?.identity === identity && Date.now() - cached.time < 30000) return cached.preview;
+  const width = node.videoWidth || node.naturalWidth, height = node.videoHeight || node.naturalHeight;
+  if (!width || !height) return "";
+  let preview = "";
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 144;
+    canvas.height = 81;
+    const scale = Math.max(144 / width, 81 / height);
+    canvas.getContext("2d").drawImage(node, (144 - width * scale) / 2, (81 - height * scale) / 2, width * scale, height * scale);
+    const jpeg = canvas.toDataURL("image/jpeg", 0.66);
+    if (jpeg.length <= 12000) preview = jpeg;
+  } catch {} // Cross-origin pixels are unavailable. Keep the format icon.
+  previewFrames.set(node, { identity, preview, time: Date.now() });
+  return preview;
+}
+
+function pageVideoHints(previews = false) {
+  const hints = new Map(), recent = new Set();
   const base = document.baseURI || location.href;
-  function add(value, type = "", companion, fullBytes, inline, choices) {
+  const pictures = new Map();
+  let budget = 96000;
+  if (previews) {
+    const images = document.images;
+    for (let i = 0; i < Math.min(images?.length || 0, 160); i++) {
+      const image = images[i];
+      if (image.complete && image.naturalWidth) pictures.set(image.currentSrc || image.src, image);
+    }
+  }
+  function add(value, type = "", companion, fullBytes, inline, choices, fields, player) {
     if (typeof value !== "string" || typeof type !== "string" || !value.trim() ||
-        value.length > 8192 || hints.size >= 8 || /^\s*(?:["'{\[<]|%7b|%5b|%22)/i.test(value)) return;
+        value.length > 8192 || hints.size >= PAGE_VIDEO_LIMIT && !fields?.recent || /^\s*(?:["'{\[<]|%7b|%5b|%22)/i.test(value)) return;
     const url = playerAddress(value, base);
-    if (!url || url === mediaAddress(location.href) || hints.has(url) && !companion && !inline) return;
+    if (!url || url === mediaAddress(location.href)) return;
     const kind = pageVideoKind(url, type);
     if (!kind) return;
+    if (fields?.recent === true) recent.add(url);
+    const before = hints.get(url);
+    const info = videoInfo({ title: fields?.title, height: fields?.height });
+    if (previews && budget > 0 && !before?.preview) {
+      const poster = typeof fields?.poster === "string" && fields.poster.length <= 8192 && playerAddress(fields.poster, base);
+      const frame = player && playerAddress(player.currentSrc, base) === url && playerPreview(player, url);
+      const preview = frame || poster && playerPreview(pictures.get(poster), poster);
+      if (preview && preview.length <= budget) {
+        info.preview = preview;
+        budget -= preview.length;
+      }
+    }
+    if (before && !companion && !inline && !choices) {
+      Object.assign(before, info);
+      return;
+    }
     const dashFile = kind === "file" && inline === true;
     const audio = (kind === "hls" || dashFile) && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion, base);
     if (companion && (!audio || audio === url)) return;
     const bounded = kind === "file" && Number.isSafeInteger(fullBytes) && fullBytes > 0;
-    const audioChoices = dashFile && audio && Array.isArray(choices) && choices.slice(0, 16);
-    hints.set(url, { url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }),
+    const audioChoices = (dashFile || kind === "hls") && Array.isArray(choices) && choices.length > 1 && choices.slice(0, 16);
+    hints.set(url, { ...videoInfo(before), ...info, url, kind, mime: mediaMime(type).slice(0, 120), ...(audio && { audio }), ...(bounded && { fullBytes }),
       ...(dashFile && { dashFile }), ...(audioChoices && { audioChoices }) });
   }
   let meta;
+  const pageInfo = {};
+  const labels = document.querySelectorAll('meta[property="og:title" i], meta[property="og:image" i], meta[name="twitter:title" i], meta[name="twitter:image" i]');
+  for (let i = 0; i < Math.min(labels.length, 16); i++) {
+    const el = labels[i], name = el.getAttribute("property") || el.getAttribute("name") || "";
+    if (/^(?:og|twitter):title$/i.test(name)) pageInfo.title = el.getAttribute("content");
+    if (/^(?:og|twitter):image$/i.test(name)) pageInfo.poster = el.getAttribute("content");
+  }
   const elements = document.querySelectorAll('meta[property^="og:video" i], meta[name^="og:video" i], meta[name^="twitter:player:stream" i], meta[property^="twitter:player:stream" i]');
   for (let i = 0; i < Math.min(elements.length, 64); i++) {
     const el = elements[i];
     const name = (el.getAttribute("property") || el.getAttribute("name") || "").toLowerCase();
     const value = el.getAttribute("content");
     if (["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"].includes(name)) {
-      if (meta) add(meta.url, meta.type);
-      meta = { url: value };
+      if (meta) add(meta.url, meta.type, null, null, false, null, meta);
+      meta = { ...pageInfo, url: value };
     } else if (meta && ["og:video:type", "twitter:player:stream:content_type"].includes(name)) meta.type = value;
+    else if (meta && name === "og:video:height") meta.height = value;
   }
-  if (meta) add(meta.url, meta.type);
+  if (meta) add(meta.url, meta.type, null, null, false, null, meta);
 
   // Only explicit video preloads and VideoObject microdata qualify.
   // Never borrow an image, author or unrelated nested object's address.
@@ -158,48 +214,55 @@ function pageVideoHints() {
   for (let i = 0; i < Math.min(players.length, 64); i++) {
     const el = players[i];
     if (el.mediaKeys || el.closest?.("[data-drm], [data-license-url], [data-encrypted]")) continue;
+    const player = el.localName === "source" ? el.parentElement : el;
+    const info = { title: el.getAttribute("title") || player?.getAttribute("aria-label") || player?.getAttribute("title"),
+      height: el.getAttribute("height") || player?.videoHeight, poster: player?.getAttribute("poster") };
     const declared = el.getAttribute("type") || (el.localName === "hls-video" ? manifestMime("hls") :
       el.localName === "dash-video" ? manifestMime("dash") : "");
     for (const key of ["src", "data-src", "data-lazy-src", "data-original", "data-video-src", "data-video-url", "data-stream-url", "data-file", "data-source"]) {
-      add(el.getAttribute(key), declared);
+      add(el.getAttribute(key), declared, null, null, false, null, info, player);
     }
     for (const [key, mime] of [["data-hls", manifestMime("hls")], ["data-hls-url", manifestMime("hls")],
       ["data-dash", manifestMime("dash")], ["data-dash-url", manifestMime("dash")], ["data-mp4", "video/mp4"]]) {
-      add(el.getAttribute(key), mime);
+      add(el.getAttribute(key), mime, null, null, false, null, info, player);
     }
   }
 
   let nodes = 0;
   const graph = new Map();
-  function visit(data, depth = 0, encoding = false) {
-    if (!data || typeof data !== "object" || depth > 8 || nodes++ >= 256 || hints.size >= 8) return;
+  function visit(data, depth = 0, encoding = false, inherited) {
+    if (!data || typeof data !== "object" || depth > 8 || nodes++ >= 256 || hints.size >= PAGE_VIDEO_LIMIT) return;
     if (Array.isArray(data)) {
-      for (const child of data.slice(0, 64)) visit(child, depth + 1, encoding);
+      for (const child of data.slice(0, 64)) visit(child, depth + 1, encoding, inherited);
       return;
     }
     if (data.drm || data.encrypted || data.has_drm || data.licenseUrl || data.keySystems) return;
     if (encoding && typeof data["@id"] === "string" && Object.keys(data).length === 1) {
       const linked = graph.get(data["@id"]);
-      if (linked && linked !== data) visit(linked, depth + 1, true);
+      if (linked && linked !== data) visit(linked, depth + 1, true, inherited);
       return;
     }
     const types = Array.isArray(data["@type"]) ? data["@type"].slice(0, 8) : [data["@type"]];
     const video = types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/|schema:)?VideoObject$/i.test(t));
     const media = encoding && (!data["@type"] || types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/|schema:)?MediaObject$/i.test(t)));
+    const info = video || media ? {
+      title: data.name || data.headline || inherited?.title, height: data.height?.value || data.height || inherited?.height,
+      poster: (Array.isArray(data.thumbnailUrl) ? data.thumbnailUrl[0] : data.thumbnailUrl) || inherited?.poster,
+    } : undefined;
     if (video || media) {
-      const urls = Array.isArray(data.contentUrl) ? data.contentUrl.slice(0, 8) : [data.contentUrl];
+      const urls = Array.isArray(data.contentUrl) ? data.contentUrl.slice(0, PAGE_VIDEO_LIMIT) : [data.contentUrl];
       for (const url of urls) {
-        if (typeof url === "string") add(url, data.encodingFormat);
-        else if (url && Object.keys(url).length === 1) add(url["@id"], data.encodingFormat);
+        if (typeof url === "string") add(url, data.encodingFormat, null, null, false, null, info);
+        else if (url && Object.keys(url).length === 1) add(url["@id"], data.encodingFormat, null, null, false, null, info);
       }
     }
     for (const field of ["@graph", "video", "itemListElement", "item", "mainEntity", "hasPart", "subjectOf", "encoding", "associatedMedia"]) {
-      visit(data[field], depth + 1, video && (field === "encoding" || field === "associatedMedia"));
+      visit(data[field], depth + 1, video && (field === "encoding" || field === "associatedMedia"), info);
     }
   }
   let remaining = 512 * 1024;
   const scripts = document.querySelectorAll('script[type="application/ld+json" i]');
-  for (let i = 0; i < Math.min(scripts.length, 24) && hints.size < 8; i++) {
+  for (let i = 0; i < Math.min(scripts.length, 24) && hints.size < PAGE_VIDEO_LIMIT; i++) {
     const text = scripts[i].textContent;
     if (!text || text.length > remaining) continue;
     remaining -= text.length;
@@ -216,19 +279,23 @@ function pageVideoHints() {
   }
   // Pull a bounded list of video addresses from the page world. A forged
   // response is still just a suggestion and cannot start a network request.
-  if (hints.size < 8 && typeof CustomEvent === "function") {
+  if (typeof CustomEvent === "function") {
+    let received = false;
     function receive(e) {
-      if (e.target !== window || typeof e.detail !== "string" || e.detail.length > 150000) return;
+      if (received || e.target !== window || typeof e.detail !== "string" || e.detail.length > 150000) return;
+      received = true;
       try {
         const list = JSON.parse(e.detail);
-        if (Array.isArray(list)) for (const item of list.slice(0, 16)) add(item?.url, item?.mime, item?.audio, item?.fullBytes, item?.dashFile, item?.audioChoices);
+        if (Array.isArray(list)) for (const item of list.slice(0, PAGE_VIDEO_LIMIT)) add(item?.url, item?.mime, item?.audio, item?.fullBytes, item?.dashFile, item?.audioChoices, item);
       } catch {}
     }
     window.addEventListener("klippo-config-list", receive, true);
     try { window.dispatchEvent(new CustomEvent("klippo-read-config")); }
     finally { window.removeEventListener("klippo-config-list", receive, true); }
   }
-  return [...hints.values()];
+  // Dynamic player settings stay visible even when a long static
+  // recommendation list already filled the page metadata budget.
+  return [...new Set([...recent, ...hints.keys()])].map(url => hints.get(url)).filter(Boolean).slice(0, PAGE_VIDEO_LIMIT);
 }
 
 // A same-document notification is only a candidate. Check the browser's

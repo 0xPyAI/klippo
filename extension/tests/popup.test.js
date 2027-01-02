@@ -33,7 +33,7 @@ function element() {
   };
 }
 
-async function popup({ url, incognito = false, site, visible = false, items = [], suggestions = [], send = () => ({ ok: true }), save = async () => {}, activity = { recent: [] }, build = 2, bundled = 2 } = {}) {
+async function popup({ url, incognito = false, site, visible = false, items = [], suggestions = [], diagnostics, send = () => ({ ok: true }), save = async () => {}, activity = { recent: [] }, build = 2, bundled = 2 } = {}) {
   const doc = element();
   doc.getElementById = doc.querySelector;
   doc.createElement = element;
@@ -51,14 +51,15 @@ async function popup({ url, incognito = false, site, visible = false, items = []
       onMessage: { addListener: (handler) => { listener = handler; } },
       async sendMessage(msg) {
         if (msg.type === "get-media") return { items, site };
-        if (msg.type === "page-suggestions") return { items: suggestions };
+        if (msg.type === "page-suggestions") return { items: suggestions, diagnostics };
         if (msg.type === "status") return { enabled: true, build, host: { ok: true, build: bundled } };
         if (msg.type === "capture-diagnostics") return activity;
         return send(msg);
       },
     },
   };
-  const window = { close() { this.closed = true; } };
+  const window = { close() { this.closed = true; }, addEventListener(type, fn) { this[type] = fn; },
+    setInterval(fn, ms) { this.tick = fn; this.interval = ms; return 1; }, clearInterval() { this.tick = undefined; } };
   await vm.runInNewContext(script, { document: doc, window, browser, URL });
   return { el, window, opened, update: (items, tabId = 42) => listener({ type: "klippo-popup-media", tabId, items }) };
 }
@@ -314,4 +315,89 @@ test("the canvas picker targets the current tab only after a trusted click and h
   await canvas.click({ isTrusted: true });
   assert.deepEqual(sent, [{ type: "klippo-select-canvas", id: 42 }]);
   assert.equal(window.closed, true);
+});
+
+test("Show more keeps focusable rows, refreshes metadata locally and stops scanning when hidden", async () => {
+  const suggestions = Array.from({ length: 12 }, (_, i) => ({ hint: true, key: "hint-" + i, url: "https://cdn.example.org/lesson" + i + ".mp4",
+    title: "Lesson " + i, text: "1080p · MP4 · From page", preview: i ? "https://tracking.example.org/" : "data:image/jpeg;base64,/9j/AA==" }));
+  const ui = await popup({ visible: true, suggestions, diagnostics: { players: 2, frames: 2 },
+    send: () => assert.fail("a scan must never start a download") });
+  const { el, window } = ui;
+  assert.equal(el("list").children.length, 8);
+  assert.equal(el("count").textContent, "12");
+  assert.match(el("scanCount").textContent, /2 players.*12 suggestions/);
+  assert.match(el("scanHelp").textContent, /embedded frame/);
+  assert.equal(el("list").children[0].querySelector(".preview").hidden, false);
+  assert.equal(el("list").children[1].querySelector(".preview").src, undefined);
+  el("more").click();
+  assert.equal(el("list").children.length, 12);
+  assert.equal(el("list").children[11].querySelector(".title").textContent, "Lesson 11");
+  assert.equal(el("more").hidden, true);
+  const first = el("list").children[0];
+  suggestions.splice(1);
+  await window.tick();
+  assert.equal(el("list").children.length, 1);
+  assert.equal(el("list").children[0], first);
+  suggestions.length = 0;
+  await el("refresh").click();
+  assert.equal(el("list").children.length, 0);
+  assert.match(el("emptyHelp").textContent, /Play the video/);
+  el("showMedia").checked = false;
+  await el("showMedia").change();
+  suggestions.push({ hint: true, key: "test", text: "MP4" });
+  await window.tick();
+  assert.equal(el("count").textContent, "0");
+  window.pagehide();
+  assert.equal(window.tick, undefined);
+});
+
+test("diagnostics distinguish protection, unsupported pages, streams and site exclusions", async () => {
+  for (const [diagnostics, text] of [[{ protected: 1 }, /protected/i], [{ connected: false }, /site access/],
+    [{ excluded: true }, /excluded/], [{ restricted: true }, /unavailable/], [{ blob: 1 }, /temporary media/],
+    [{ pending: 1 }, /checking/], [{ live: 1 }, /live media/], [{ waiting: 1 }, /Press play/]]) {
+    const { el } = await popup({ visible: true, diagnostics });
+    assert.match(el("emptyHelp").textContent, text);
+    if (diagnostics.protected) {
+      assert.equal(el("record").disabled, true);
+      assert.equal(el("canvas").hidden, true);
+    }
+  }
+});
+
+test("soundtrack selection survives live updates and changes the displayed estimate and request", async () => {
+  const entry = { ...movie, tracks: [
+    { id: "en", label: "English", text: "720p · ~2 MB", selected: true },
+    { id: "ta", label: "Tamil", text: "720p · ~3 MB" },
+  ] };
+  const messages = [];
+  const { el, update } = await popup({ items: [entry], visible: true, send(msg) { messages.push(msg); return { ok: true }; } });
+  const node = el("list").children[0], select = node.querySelector(".track");
+  assert.equal(select.value, "en");
+  select.value = "ta";
+  select.change();
+  update([{ ...entry }]);
+  assert.equal(select.value, "ta");
+  assert.equal(node.querySelector("strong").textContent, "720p · ~3 MB");
+  assert.deepEqual(messages, []);
+  await node.querySelector("button").click();
+  assert.equal(messages[0].audioId, "ta");
+});
+
+test("an unchecked inline soundtrack always requires Check before Download", async () => {
+  const calls = [];
+  const hint = { hint: true, text: "Video + audio", url: movie.url, key: "h", page: "https://example.org/",
+    tracks: [{ label: "English", id: "inline-0", selected: true }, { label: "Tamil", id: "inline-1" }] };
+  const { el } = await popup({ visible: true, suggestions: [hint], send(msg) {
+    calls.push([msg.type, msg.audioId]); return { ok: true, items: [movie] };
+  } });
+  const row = () => el("list").children[0];
+  const set = id => { const select = row().querySelector(".track"); select.value = id; select.change(); };
+  set("inline-1");
+  await row().querySelector("button").click();
+  assert.equal(row().querySelector(".track").value, "inline-1");
+  set("inline-0");
+  assert.equal(row().querySelector("button").querySelector("span").textContent, "Check");
+  await row().querySelector("button").click();
+  await row().querySelector("button").click();
+  assert.deepEqual(calls, [["check-page-video", "inline-1"], ["check-page-video", "inline-0"], ["download-media", undefined]]);
 });

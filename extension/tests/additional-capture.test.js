@@ -20,7 +20,7 @@ class CustomEvent {
 const globals = { CustomEvent, AbortController, clearTimeout };
 
 // Use per-test prototypes, so the page bridge cannot hook Node's native APIs.
-function attach(ui, get) {
+function attach(ui, get, location = new URL(page)) {
   class LocalResponse extends Response {}
   class LocalURL extends URL {
     static createObjectURL() { return "blob:" + new URL(page).origin + "/" + ++next; }
@@ -78,14 +78,15 @@ function attach(ui, get) {
   window.WebSocket = class LocalSocket extends LocalEvents {};
   window.structuredClone = structuredClone;
   window.fetch = async src => {
-    const { body, type = octet, status = 200, headers, final } = get(src);
+    const data = get(src);
+    const { body, type = octet, status = 200, headers, final } = data?.then ? await data : data;
     const response = new LocalResponse(body, { status, headers: {
       "content-type": type, "content-length": String(body.length), ...headers,
     } });
     Object.defineProperty(response, "url", { value: final || src });
     return response;
   };
-  vm.runInNewContext(main, { window, document, location: new URL(page), URL: LocalURL, TextDecoder, setTimeout,
+  vm.runInNewContext(main, { window, document, location, URL: LocalURL, TextDecoder, setTimeout,
     clearTimeout, CustomEvent, Blob, atob, TransformStream, WritableStream, AbortSignal, FileReader: LocalReader,
     Response: LocalResponse, XMLHttpRequest: LocalXHR, MediaSource, SourceBuffer, HTMLVideoElement: Video });
   return { fetch: window.fetch, object: LocalURL.createObjectURL, xhr: new LocalXHR(), MediaSource, Response: window.Response,
@@ -1603,4 +1604,127 @@ test("inline DASH honors extensionless Location links and rejects untyped, prote
     await sleep(12);
   }
   assert.deepEqual(hints(ui).map(h => [h.url, h.kind]), [["https://cdn.example.org/playback?type=mpd&n=2", "dash"]]);
+});
+
+test("delayed fetch, XHR and streamed bodies cannot bring back a previous lesson across A to B to A", async () => {
+  for (const mode of ["headers", "body", "xhr", "pagehide", "reverse"]) {
+    const ui = await panel({ globals });
+    const location = new URL(page);
+    const data = name => ({ player: { file: "/" + name + ".mp4" } });
+    const reply = name => ({ type: "application/json", body: JSON.stringify(data(name)) });
+    let resolve, first = true;
+    const api = attach(ui, () => {
+      if (!first) return reply("current");
+      first = false;
+      if (mode !== "body") return new Promise(done => { resolve = () => done(reply("old")); });
+      const body = new ReadableStream({ start(writer) {
+        resolve = () => { writer.enqueue(new TextEncoder().encode(reply("old").body)); writer.close(); };
+      } });
+      return { type: "application/json", headers: { "content-length": "" }, body };
+    }, location);
+    const request = url + "/player";
+    let original;
+    if (mode === "xhr") {
+      first = false;
+      api.xhr.open("GET", request);
+      resolve = () => api.xhr.finish(data("old"));
+    } else {
+      original = api.fetch(request).then(r => r.text());
+      await settle();
+    }
+    if (mode === "pagehide") ui.window.fire("pagehide");
+    else if (mode !== "reverse") {
+      location.pathname = "/lesson/next";
+      assert.deepEqual(hints(ui), []);
+      location.href = page;
+    }
+    await (await api.fetch(request)).text();
+    await sleep(20);
+    resolve();
+    if (original) assert.equal(await original, reply("old").body);
+    await sleep(20);
+    assert.deepEqual(hints(ui).map(i => i.url), ["https://cdn.example.org/current.mp4"], mode);
+  }
+});
+
+test("the toolbar can see more than eight named sources without mixing metadata or making requests", async () => {
+  const ui = await panel({ globals });
+  const sources = Array.from({ length: 24 }, (_, i) => ({ src: "/lesson-" + i + ".mp4", title: "Lesson " + i,
+    height: i % 2 ? 1080 : 720, poster: "https://images.example.org/poster.jpg?secret=private" }));
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { sources } }) }));
+  await (await api.fetch(url + "/settings/player")).text();
+  await sleep(20);
+  const list = hints(ui);
+  assert.equal(list.length, 24);
+  const bg = loadBackground({ api: { "tabs.get": async () => tab, "tabs.sendMessage": async () => ({ page, hints: list }) } });
+  const suggestions = await bg.context.pageSuggestions(tab.id);
+  assert.deepEqual(plain(suggestions.map(t => [t.title, t.height])), sources.map(s => [s.title, s.height]));
+  assert.doesNotMatch(JSON.stringify(suggestions), /secret|private/);
+  assert.deepEqual(ui.downloads(), []);
+});
+
+test("inline HLS retains language preferences, rechecks manual changes and rejects tampered or expired choices", async () => {
+  const ui = await panel({ globals });
+  const manifest = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="en.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="Tamil AD",LANGUAGE="ta",CHARACTERISTICS="public.accessibility.describes-video",URI="ad.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="Tamil",LANGUAGE="ta",URI="ta.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="French",LANGUAGE="fr"\n' +
+    '#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="g",BANDWIDTH=2000000\nvideo.m3u8\n';
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { hls: manifest } }) }));
+  await (await api.fetch("https://cdn.example.org/player/config")).text();
+  await sleep(20);
+  const list = hints(ui), reads = [], sent = [];
+  const bg = loadBackground({ api: {
+    "tabs.get": async () => tab, "tabs.sendMessage": async () => ({ page, hints: list }),
+    "runtime.sendNativeMessage": async (_, req) => {
+      if (req.action === "download") sent.push(req);
+      return { status: "ok", extension_build: 2026122502, audio_languages: ["en"],
+        site_presets: { [new URL(page).hostname]: { languages: "ta" } } };
+    },
+  }, fetch: async (src, opts) => {
+    reads.push(new URL(src).pathname.split("/").pop());
+    assert.equal(opts.credentials, "omit");
+    const body = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\npart.ts\n#EXT-X-ENDLIST\n";
+    return new Response(body, { status: 206, headers: { "content-length": String(body.length),
+      "content-range": "bytes 0-" + (body.length - 1) + "/" + body.length, "content-type": "application/vnd.apple.mpegurl" } });
+  } });
+  const ask = msg => bg.context.handleMessage({ ...msg, tabId: tab.id }, {});
+  const suggest = async () => (await ask({ type: "page-suggestions" })).items[0];
+  const hint = await suggest();
+  assert.equal(hint.height, 720);
+  assert.equal(hint.audio, "https://cdn.example.org/player/ta.m3u8");
+  assert.equal(hint.tracks.find(t => t.selected).label, "Tamil");
+  const check = audioId => ask({ type: "check-page-video", page, key: hint.key, audioId });
+  assert.equal((await check("https://malicious.example/a")).ok, false);
+  assert.deepEqual(reads, []);
+  for (const [label, file] of [["", "ta.m3u8"], ["English", "en.m3u8"], ["French", ""]]) {
+    const reply = await check(hint.tracks.find(t => t.label === label)?.id);
+    assert.ok(reply.ok, reply.error);
+    const [row] = bg.context.visibleItems(tab.id);
+    assert.ok((await bg.context.downloadMedia(tab.id, row.key)).ok);
+    assert.equal(sent.at(-1).audio_url, file ? "https://cdn.example.org/player/" + file : "");
+    assert.equal((await suggest()).tracks.find(t => t.checked).label, label || "Tamil");
+  }
+  assert.deepEqual(reads, ["video.m3u8", "ta.m3u8", "video.m3u8", "en.m3u8", "video.m3u8"]);
+  list[0].audioChoices[1].url += "?renewed";
+  assert.equal((await check("inline-1")).ok, false);
+  assert.equal(reads.length, 5);
+});
+
+test("a fresh source outranks a full static list and numeric revisions retire their old links", async () => {
+  const list = Array.from({ length: 32 }, (_, i) => ({ "@type": "VideoObject", contentUrl: "/catalog/" + i + ".mp4" }));
+  const ui = await panel({ globals, metadata: [Object.assign(new Element("script"), {
+    type: "application/ld+json", textContent: JSON.stringify(list),
+  })] });
+  let revision = 0;
+  const api = attach(ui, () => ({ type: "application/json", body: JSON.stringify({ player: { src: "/play/current.mp4?revision=" + ++revision } }) }));
+  assert.equal(hints(ui).length, 32);
+  for (let i = 0; i < 10; i++) {
+    await (await api.fetch("https://cdn.example.org/player")).text();
+    await sleep(10);
+  }
+  const results = hints(ui);
+  assert.equal(results.length, 32);
+  assert.equal(results[0].url, "https://cdn.example.org/play/current.mp4?revision=10");
+  assert.equal(results.filter(h => h.url.includes("revision=")).length, 1);
 });

@@ -64,6 +64,15 @@ fn with_fragment_value(url: &str, key: &str, value: &str) -> String {
     if pairs.is_empty() { base.to_owned() } else { format!("{}#{}", base, pairs.join("&")) }
 }
 
+fn browser_audio(add: &AddDialog, found: &StreamTracks, languages: &[String]) -> Option<usize> {
+    match crate::core::hls::pinned_audio(&add.url) {
+        Some("embedded") => found.audio.iter().position(|t| t.url.is_empty()),
+        Some("selected") => found.audio.iter().position(|t| Some(&t.url) == add.audio_url.as_ref()),
+        _ if languages.is_empty() => found.audio.iter().position(|t| Some(&t.url) == add.audio_url.as_ref()),
+        _ => None,
+    }
+}
+
 impl KlippoApp {
     /// Reads the audio and subtitle choices of an HLS or DASH stream in the dialog.
     pub fn tick_add_tracks(&mut self) {
@@ -99,8 +108,7 @@ impl KlippoApp {
         }
     }
 
-    /// Shows the choices, selected by the settings. Without audio languages
-    /// in the settings, the audio that the browser sent stays.
+    /// Honor a manual browser selection before applying language preferences.
     pub(crate) fn show_tracks(&mut self, mut found: StreamTracks) {
         for track in &self.add.media.captions {
             if !found.subtitles.iter().any(|s| s.url == track.url || (s.lang == track.lang && s.auto == track.auto && s.forced == track.forced)) {
@@ -114,7 +122,7 @@ impl KlippoApp {
             self.add.media.duration = 0;
         }
         let langs = self.settings.audio_for(&self.add.media.page, &self.add.url);
-        let from_browser = if langs.is_empty() { self.add.audio_url.as_ref().and_then(|a| found.audio.iter().position(|t| &t.url == a)) } else { None };
+        let from_browser = browser_audio(&self.add, &found, &langs);
         self.add.audio_choice = found.selected_audio.or(from_browser)
             .or_else(|| tracks::choose_audio(&found.audio, &langs).and_then(|t| found.audio.iter().position(|x| x == t)))
             .unwrap_or(0);
@@ -347,6 +355,26 @@ mod tests {
         assert_eq!(queued(&add).total_size, Some(1_500_000));
         add.kind = DownloadKind::Http;
         assert_eq!(add.download_size(), Some(1024));
+    }
+
+    #[test]
+    fn browser_soundtrack_overrides_the_saved_language_only_when_pinned() {
+        let found = StreamTracks {
+            audio: vec![
+                tracks::Track { lang: "en".into(), ..Default::default() },
+                tracks::Track { lang: "ta".into(), url: "https://example.org/ta".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut add = AddDialog {
+            url: "https://example.org/movie?sig=a%2Bb".into(), audio_url: Some(found.audio[1].url.clone()),
+            kind: DownloadKind::Hls, ..Default::default()
+        };
+        assert_eq!(browser_audio(&add, &found, &["en".into()]), None);
+        add.url.push_str("#klippo-audio=selected");
+        assert_eq!(browser_audio(&add, &found, &["en".into()]), Some(1));
+        add.url = add.url.replace("selected", "embedded");
+        assert_eq!(browser_audio(&add, &found, &["ta".into()]), Some(0));
     }
 
     #[test]

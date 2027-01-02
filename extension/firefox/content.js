@@ -112,6 +112,11 @@
     .menu.above { top: auto; bottom: calc(100% + 6px); }
     .heading { padding: 6px 10px 9px; margin-bottom: 3px; border-bottom: 1px solid var(--stroke);
                font-weight: 600; font-size: 12px; color: var(--muted); }
+    .soundtrack { display: flex; align-items: center; gap: 9px; padding: 6px 10px 4px;
+                  font-size: 12px; font-weight: 600; color: var(--muted); }
+    .soundtrack select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--stroke);
+                         flex: 1; min-width: 0; border-radius: 6px; cursor: pointer; padding: 5px 6px; }
+    .soundtrack select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .row { width: 100%; text-align: left; justify-content: space-between; padding: 10px; border-radius: 7px; font-weight: 600; }
     .row span { overflow-wrap: anywhere; }
     .row svg { flex: none; color: var(--accent); }
@@ -772,15 +777,57 @@
     if (menuOpen) fillMenu();
   }
 
-  function fillMenu() {
-    const focusedKey = root.activeElement?.streamKey;
+  // Qualities in one group share a selector. A different manifest
+  // receives different IDs, so a selection cannot drift to another clip.
+  const chosenAudio = new Map();
+  function withTrack(item) {
+    const id = chosenAudio.get(item.tracks?.[0]?.id);
+    const track = id && item.tracks?.find(t => t.id === id);
+    if (!track) return item;
+    return { ...item, audioId: id, text: track.text, size: track.size, disabled: track.disabled,
+      note: track.note || (item.confirm ? item.note : "") };
+  }
+
+  function fillMenu(force = false) {
+    const focused = root.activeElement;
+    // Let a native dropdown finish opening. Revalidate on change and send.
+    if (!force && focused?.localName === "select") return;
+    const focusedKey = focused?.streamKey;
+    const groups = new Set();
     menu.replaceChildren(el("div", "heading", "Choose a download"));
-    for (const item of choices()) {
+    for (const original of choices()) {
+      const item = withTrack(original);
+      const first = item.tracks?.[0]?.id;
+      if (first && !groups.has(first)) {
+        groups.add(first);
+        const label = el("label", "soundtrack", "Audio track");
+        const select = el("select");
+        select.streamKey = "audio:" + first;
+        select.setAttribute("aria-label", "Audio track for " + (item.title || item.text));
+        for (const t of item.tracks) {
+          const option = el("option", "", t.label);
+          option.value = t.id;
+          option.disabled = !!t.disabled;
+          select.append(option);
+        }
+        select.value = item.audioId || item.tracks.find(t => t.selected)?.id || first;
+        select.addEventListener("change", () => {
+          if (item.tracks.some(t => t.id === select.value && !t.disabled)) chosenAudio.set(first, select.value);
+          fillMenu(true);
+          place();
+        });
+        select.addEventListener("blur", () => {
+          if (menuOpen && !items.some(i => i.tracks?.[0]?.id === first)) render();
+        });
+        label.append(select);
+        menu.append(label);
+        if (focusedKey === select.streamKey) select.focus({ preventScroll: true });
+      }
       const row = el("button", "row");
       row.streamKey = item.key;
       const description = el("span", "", item.text);
       row.append(description);
-      row.title = item.local ? item.text : item.url;
+      row.title = item.title || item.text;
       if (item.note) description.append(el("span", "note", item.note));
       if (item.disabled) {
         row.disabled = true;
@@ -830,7 +877,7 @@
   async function download(item) {
     // The player can switch lessons between opening the menu and clicking a row.
     if (target) playerSource(target, true);
-    if (!target?.isConnected || !choices().some(i => i.key === item.key && !i.disabled)) {
+    if (!target?.isConnected || !choices().map(withTrack).some(i => i.key === item.key && i.audioId === item.audioId && !i.disabled)) {
       render();
       schedule();
       return;
@@ -840,12 +887,14 @@
       catch { showStatus("Could not save. Play this video again.", "err", 4000); }
       return;
     }
-    if (lastSend.key === item.key && Date.now() - lastSend.time < 4000) return;
-    lastSend = { key: item.key, time: Date.now() };
+    const selection = JSON.stringify([item.key, item.audioId]);
+    if (lastSend.key === selection && Date.now() - lastSend.time < 4000) return;
+    lastSend = { key: selection, time: Date.now() };
     showStatus("Sending to Klippo…", "", 15000);
     const resp = await send({
       type: "download-media",
       key: item.key,
+      audioId: item.audioId,
       videoOnly: item.videoOnly,
       url: item.fromElement ? item.url : undefined,
       mime: item.fromElement ? item.mime : undefined,
@@ -853,11 +902,14 @@
       frameUrl: pageAddress(),
     });
     if (resp && resp.ok) showStatus("Sent to Klippo", "ok", 2500);
-    else showStatus((resp && resp.error) || "Klippo is not reachable", "err", 5000);
+    else {
+      if (lastSend.key === selection) lastSend.time = 0;
+      showStatus((resp && resp.error) || "Klippo is not reachable", "err", 5000);
+    }
   }
 
   function singleDownload(list) {
-    return list.length === 1 && !list[0].disabled && !list[0].videoOnly && !list[0].confirm;
+    return list.length === 1 && !list[0].tracks?.length && !list[0].disabled && !list[0].videoOnly && !list[0].confirm;
   }
 
   record.addEventListener("click", e => {
@@ -1045,6 +1097,9 @@
   function setItems(next) {
     const fresh = next.some(i => inFrame(i) && !items.some(prev => prev.key === i.key && inFrame(prev)));
     items = next;
+    for (const group of chosenAudio.keys()) {
+      if (!items.some(i => i.tracks?.[0]?.id === group)) chosenAudio.delete(group);
+    }
     if (fresh) {
       if (!playerVideos().length) discover();
       // A new stream was found: show the button on the playing video for a
@@ -1196,11 +1251,18 @@
     }
     if ((msg?.type === "klippo-page-videos" && window === window.top) ||
         (msg?.type === "klippo-frame-scan" && window !== window.top)) {
-      const skip = !/^https?:/i.test(location.href) || [...playerVideos()].some(blocked) ||
-        siteMatches(panelCfg?.exceptions) || /(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname);
-      const response = { page: mediaAddress(location.href), hints: skip ? [] : pageVideoHints() };
+      const videos = [...playerVideos()];
+      const excluded = siteMatches(panelCfg?.exceptions);
+      const dedicated = /(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname);
+      const skip = !/^https?:/i.test(location.href) || videos.some(blocked) || excluded || dedicated;
+      const diagnostics = { players: videos.length, excluded, dedicated,
+        protected: videos.filter(v => blocked(v) && (!v.srcObject || v.mediaKeys)).length,
+        live: videos.filter(v => v.srcObject && !workerPlayer(v) && !v.mediaKeys).length,
+        blob: videos.filter(v => v.currentSrc?.startsWith("blob:")).length,
+        waiting: videos.filter(v => !v.currentSrc && !v.srcObject || v.readyState === 0).length };
+      const response = { page: mediaAddress(location.href), hints: skip ? [] : pageVideoHints(msg.previews === true), diagnostics };
       if (window === window.top) sendResponse(response);
-      else if (response.hints.length) send({ type: "frame-video-hints", id: msg.id, ...response });
+      else if (response.hints.length || videos.length) send({ type: "frame-video-hints", id: msg.id, ...response });
     }
     if (msg?.type === "klippo-select-canvas") {
       const ok = canvasAllowed();

@@ -28,8 +28,9 @@ function session(files = {}, config = {}) {
     if (!media.some(m => m.key === url)) media.push({ key: url, url, kind: "hls" });
     await bg.context.inspectPlaylist(1, url);
   }
-  async function download(url) {
-    assert.equal((await bg.context.downloadMedia(1, url)).ok, true);
+  async function download(url, audioId) {
+    const result = await bg.context.downloadMedia(1, url, undefined, undefined, false, audioId);
+    assert.equal(result.ok, true, result.error);
     return sent;
   }
   const row = (url) => bg.context.visibleItems(1).find(m => m.url === url);
@@ -486,5 +487,86 @@ test("recording, course and file identities cannot be overridden by equal track 
     assert.equal((await download(v)).audio_url, "", id);
     media[1].url = a.replace("=B", "=A");
     assert.equal(row(v).size, 900000, id);
+  }
+});
+
+test("HLS prefers normal audio in any order and manual choices pin the correct size and companion", async () => {
+  const ad = root + "description.m3u8", tamil = root + "ta.m3u8";
+  const ranged = bytes => "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\n#EXT-X-BYTERANGE:" + bytes + "@0\nclip.ts\n#EXT-X-ENDLIST\n";
+  const lines = [
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",DEFAULT=YES,CHARACTERISTICS="public.accessibility.describes-video",URI="description.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",URI="audio.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Tamil",LANGUAGE="ta",URI="ta.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="French",LANGUAGE="fr"',
+  ];
+  for (const [languages, expected] of [[[], audio], [["en"], audio], [["en:description"], ad], [["ta"], tamil]]) {
+    const x = session({
+      [master]: "#EXTM3U\n" + lines.join("\n") + '\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="a",BANDWIDTH=2000000\nvideo.m3u8\n',
+      [video]: ranged(1000000), [audio]: ranged(100000), [ad]: ranged(140000), [tamil]: ranged(130000),
+    }, { audio_languages: languages, extension_build: 2027010201 });
+    for (const url of [master, video, audio, ad, tamil]) await x.playlist(url);
+    const row = x.row(video);
+    assert.equal(row.tracks.length, 4);
+    assert.doesNotMatch(JSON.stringify(row.tracks), /https:|\.m3u8/);
+    assert.equal((await x.download(video)).audio_url, expected);
+    const regular = row.tracks.find(t => t.label === "English");
+    const descriptive = row.tracks.find(t => t.label.includes("description"));
+    assert.equal(regular.size, 1100000);
+    assert.equal(descriptive.size, 1140000);
+    for (const [track, target] of [[regular, audio], [descriptive, ad], [row.tracks.find(t => t.label === "French"), ""]]) {
+      const sent = await x.download(video, track.id);
+      assert.equal(sent.audio_url, target);
+      assert.equal(sent.url, video + "#klippo-audio=" + (target ? "selected" : "embedded"));
+      assert.equal(sent.master_url, master);
+      assert.equal(sent.media.estimate, track.size);
+    }
+    assert.equal((await x.bg.context.downloadMedia(1, video, "", "", false, "https://unlisted.example/file")).ok, false);
+    const stale = row.tracks.find(t => t.label === "Tamil").id;
+    x.media.find(m => m.key === master).audioGroups.a = [];
+    assert.equal((await x.bg.context.downloadMedia(1, video, "", "", false, stale)).ok, false);
+    lines.reverse();
+  }
+});
+
+test("manual HLS preserves an explicit pair on older desktops and refuses a newly protected companion", async () => {
+  const x = session({
+    [master]: '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",LANGUAGE="en",NAME="English",DEFAULT=YES\n' +
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",LANGUAGE="ta",NAME="Tamil",URI="audio.m3u8"\n' +
+      '#EXT-X-STREAM-INF:RESOLUTION=640x360,AUDIO="g",BANDWIDTH=800000\nvideo.m3u8\n',
+  }, { audio_languages: ["en"], extension_build: 2026122502 });
+  await x.playlist(master);
+  const ta = x.row(video).tracks.find(t => t.label === "Tamil");
+  const sent = await x.download(video, ta.id);
+  assert.equal(sent.master_url, "");
+  assert.equal(sent.url, video);
+  assert.equal(sent.audio_url, audio);
+  x.media.push({ key: audio, url: audio, kind: "hls", encrypted: true, audioOnly: true, parent: master });
+  assert.equal(x.row(video).tracks.find(t => t.id === ta.id).disabled, true);
+  x.bg.get("recentSends").clear();
+  const result = await x.bg.context.downloadMedia(1, video, "", "", false, ta.id);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /protected/);
+});
+
+test("DASH collapses multiple bitrates in each mix and sends the selected language and role", async () => {
+  const dash = root + "language.mpd";
+  const x = session({ [dash]: '<MPD mediaPresentationDuration="PT8S"><Period>' +
+    '<AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>' +
+    '<AdaptationSet mimeType="audio/mp4" lang="en"><Role value="main"/><Representation bandwidth="64000"/></AdaptationSet>' +
+    '<AdaptationSet mimeType="audio/mp4" lang="ta"><Representation bandwidth="128000"/><Representation bandwidth="64000"/></AdaptationSet>' +
+    '<AdaptationSet mimeType="audio/mp4" lang="en"><Role value="commentary"/><Representation bandwidth="96000"/></AdaptationSet>' +
+    '</Period></MPD>',
+  }, { extension_build: 2027010201, audio_languages: ["en"] });
+  x.media.push({ kind: "dash", key: dash, url: dash });
+  await x.bg.context.inspectManifest(1, dash);
+  const key = dash + "#height=720";
+  const row = x.row(key);
+  assert.equal(row.tracks.length, 3);
+  for (const [which, ending, size] of [["Tamil", "ta:", 928000], ["commentary", "en:commentary", 896000]]) {
+    const track = row.tracks.find(t => t.label.includes(which));
+    assert.equal(track.size, size);
+    const sent = await x.download(key, track.id);
+    assert.equal(sent.url, key + "&audio=" + ending);
+    assert.equal(sent.media.estimate, size);
   }
 });

@@ -29,6 +29,9 @@ pub struct Track {
     pub url: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// An alternate HLS mix such as audio description or commentary.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub role: String,
     /// Subtitles only for the parts in another language.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forced: bool,
@@ -49,6 +52,9 @@ impl Track {
         let mut label = if self.name.trim().is_empty() { language_name(&self.lang) } else { self.name.trim().to_string() };
         if label.is_empty() {
             label = "Unknown language".to_string();
+        }
+        if self.role == "description" && !label.to_lowercase().contains("descri") {
+            label.push_str(" (audio description)");
         }
         if self.forced && !label.to_lowercase().contains("forced") {
             label.push_str(" (forced)");
@@ -206,23 +212,36 @@ pub(super) fn score(track: &Track, wanted: &str) -> u8 {
     0
 }
 
-/// True when the track has the wanted language (a code or a language name).
-pub fn fits(track: &Track, wanted: &str) -> bool {
-    score(track, wanted) > 0
+fn audio_score(track: &Track, wanted: &str) -> u8 {
+    if let Some((lang, role)) = wanted.split_once(':') {
+        let role = if role == "main" { "" } else { role };
+        if !track.role.eq_ignore_ascii_case(role) {
+            return 0;
+        }
+        score(track, lang)
+    } else {
+        score(track, wanted)
+    }
 }
 
-/// The audio track to download: the first wanted language that the stream
-/// has, else the stream's default, else the first track.
+/// Match the requested language, including an optional HLS mix.
+pub fn fits(track: &Track, wanted: &str) -> bool {
+    audio_score(track, wanted) > 0
+}
+
+/// Keep language order. Within a language prefer normal sound over
+/// narration, then the closest language code, the default and the first.
 pub fn choose_audio<'a>(tracks: &'a [Track], wanted: &[String]) -> Option<&'a Track> {
-    for w in wanted {
-        let best = tracks.iter().map(|t| score(t, w)).max().unwrap_or(0);
-        if best > 0 {
-            // Among equal fits: the stream's default, else the first in the list.
-            let fits: Vec<&Track> = tracks.iter().filter(|t| score(t, w) == best).collect();
-            return fits.iter().find(|t| t.default).or(fits.first()).copied();
+    for language in wanted.iter().map(String::as_str).chain(std::iter::once("")) {
+        let best = tracks.iter().rev().filter_map(|t| {
+            let fit = if language.is_empty() { 1 } else { audio_score(t, language) };
+            (fit > 0).then_some(((t.role.is_empty(), fit, t.default), t))
+        }).max_by_key(|(rank, _)| *rank);
+        if let Some((_, track)) = best {
+            return Some(track);
         }
     }
-    tracks.iter().find(|t| t.default).or(tracks.first())
+    None
 }
 
 /// The subtitles to download for the wanted languages (all for an empty list).

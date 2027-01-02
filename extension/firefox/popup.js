@@ -13,6 +13,11 @@ let quickKey = null;
 let latestItems = [];
 let suggestions = [];
 let receivedUpdate = false;
+let scan = {};
+let scanning = false, stopped = false;
+let scanVersion = 0;
+const PAGE_SIZE = 8;
+let shown = PAGE_SIZE;
 
 async function send(message) {
   try {
@@ -33,25 +38,98 @@ function describeButton(row) {
     item.disabled ? "Unavailable" : error ? "Retry" : item.hint ? "Check" : "Download";
   button.disabled = sending || !!item.disabled;
   button.querySelector("span").textContent = action;
-  button.setAttribute("aria-label", action + " " + item.text);
+  button.setAttribute("aria-label", [action, row.title, item.text].filter(Boolean).join(" "));
+  row.select.disabled = sending;
   const feedback = row.node.querySelector(".error");
   feedback.textContent = error;
   feedback.hidden = !error;
 }
 
+function audioPicker(row, tracks) {
+  const { select } = row;
+  select.hidden = !tracks?.length;
+  const signature = JSON.stringify(tracks?.map(t => [t.id, t.label, t.disabled]));
+  if (signature !== row.options) {
+    row.options = signature;
+    select.replaceChildren();
+    for (const track of tracks || []) {
+      const option = document.createElement("option");
+      option.value = track.id;
+      option.textContent = track.label;
+      option.disabled = !!track.disabled;
+      select.append(option);
+    }
+  }
+  if (select.hidden) { row.audioId = undefined; return; }
+  if (!tracks.some(t => t.id === row.audioId)) row.audioId = undefined;
+  const selected = tracks.find(t => t.id === row.audioId) || tracks.find(t => t.checked) || tracks.find(t => t.selected) || tracks[0];
+  select.value = selected.id;
+  select.setAttribute("aria-label", "Audio track for " + (row.title || row.item.text));
+  return selected;
+}
+
+// Keep a checked pair usable while the user chooses a different language.
+// Only an explicit second Check can switch to an unchecked soundtrack.
+function paintRow(row, source, hint, index) {
+  const { node } = row;
+  row.source = source;
+  row.hint = hint;
+  row.index = index;
+  row.title = source.title || hint?.title || (source.hint ? "Page video " + (index + 1) : "");
+  const inline = !source.hint && !source.tracks && hint?.tracks?.some(t => t.checked);
+  const tracks = inline ? hint.tracks : source.tracks;
+  const selected = audioPicker(row, tracks);
+  let item = source;
+  if (inline && !selected.checked) item = hint;
+  else if (source.tracks && !source.hint && selected) {
+    item = { ...source, text: selected.text, disabled: selected.disabled, note: selected.note };
+  }
+  row.item = item;
+  node.classList.toggle("audio", item.text.startsWith("Audio only"));
+  node.classList.toggle("suggestion", !!item.hint);
+  const title = node.querySelector(".title");
+  title.textContent = title.title = row.title;
+  title.hidden = !row.title;
+  const image = node.querySelector(".preview");
+  const preview = hint?.preview || item.preview;
+  image.hidden = !preview || preview.length > 12000 || !/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(preview);
+  if (image.hidden) image.removeAttribute?.("src");
+  else if (image.src !== preview) image.src = preview;
+  node.querySelector("strong").textContent = item.text;
+  const sub = node.querySelector(".sub");
+  try { sub.textContent = new URL(item.url).hostname; }
+  catch { sub.textContent = ""; }
+  sub.title = sub.textContent;
+  const note = node.querySelector(".note");
+  note.textContent = item.hint && !inline ? "" : item.note || "";
+  note.hidden = !note.textContent;
+  describeButton(row);
+}
+
 function createRow(item) {
   const node = byId("stream").content.firstElementChild.cloneNode(true);
   const button = node.querySelector("button");
-  const row = { item, node, button, sending: false, error: "" };
+  const select = node.querySelector(".track");
+  const row = { item, node, button, select, sending: false, error: "" };
+  select.addEventListener("change", () => {
+    row.audioId = select.value;
+    row.error = "";
+    paintRow(row, row.source, row.hint, row.index);
+  });
+  node.querySelector(".preview").addEventListener("error", e => { e.target.hidden = true; });
   button.addEventListener("click", async () => {
     row.sending = true;
     row.error = "";
     describeButton(row);
     if (row.item.hint) {
-      const result = await send({ type: "check-page-video", tabId, key: row.item.key, page: row.item.page });
+      scanVersion++;
+      const checked = row.item;
+      const result = await send({ type: "check-page-video", tabId, key: checked.key, page: checked.page, audioId: row.audioId });
       row.sending = false;
       if (result?.ok && Array.isArray(result.items)) {
-        suggestions = suggestions.filter(i => i.key !== row.item.key);
+        if (checked.tracks) {
+          for (const t of checked.tracks) t.checked = row.audioId ? t.id === row.audioId : t.selected;
+        }
         render(result.items);
       } else {
         row.error = result?.error || "Play the video on the page to check it.";
@@ -59,7 +137,8 @@ function createRow(item) {
       }
       return;
     }
-    const response = await send({ type: "download-media", tabId, key: row.item.key, videoOnly: row.item.videoOnly });
+    const response = await send({ type: "download-media", tabId, key: row.item.key,
+      audioId: row.item.tracks ? row.audioId : undefined, videoOnly: row.item.videoOnly });
     if (response?.ok) {
       window.close();
       return;
@@ -73,16 +152,19 @@ function createRow(item) {
 
 function render(items) {
   latestItems = items;
-  const protectedVideo = items.some(item => item.encrypted);
+  const protectedVideo = !!scan.protected || items.some(item => item.encrypted);
   byId("record").disabled = protectedVideo;
   byId("canvas").hidden = byId("canvasHint").hidden = protectedVideo || tabId === null;
   byId("recordLabel").textContent = protectedVideo ? "Recording unavailable for protected video" : "Record a tab";
   const first = items[0];
+  const matched = new Map(suggestions.map(i => [i.url, i]));
   const seen = new Set(items.flatMap(i => [i.url, i.masterUrl, i.requestUrl]));
   items = items.concat(suggestions.filter(i => !seen.has(i.url)));
+  const total = items.length;
+  items = items.slice(0, shown);
   const preset = sitePreference?.preset;
   const audioOnly = first?.audioOnly || first?.text?.startsWith("Audio only");
-  quickKey = preset && first && !first.disabled && !first.videoOnly && (preset.quality === "Audio") === !!audioOnly ? first.key : null;
+  quickKey = preset && first && !first.tracks && !matched.get(first.url)?.tracks && !first.disabled && !first.videoOnly && (preset.quality === "Audio") === !!audioOnly ? first.key : null;
   byId("quick").hidden = !quickKey;
   if (quickKey) byId("quickLabel").textContent = "Download · " + first.text;
   const focused = document.activeElement;
@@ -96,36 +178,77 @@ function render(items) {
   items.forEach((item, index) => {
     const row = rows.get(item.key) || createRow(item);
     rows.set(item.key, row);
-    row.item = item;
     const { node } = row;
-    node.classList.toggle("audio", item.text.startsWith("Audio only"));
-    node.querySelector("strong").textContent = item.text;
-    const sub = node.querySelector(".sub");
-    try {
-      sub.textContent = new URL(item.url).hostname;
-    } catch {
-      sub.textContent = "";
-    }
-    sub.title = sub.textContent;
-    const note = node.querySelector(".note");
-    note.textContent = item.note || "";
-    note.hidden = !item.note;
-    describeButton(row);
+    const hint = matched.get(item.url) || matched.get(item.masterUrl) || matched.get(item.requestUrl);
+    paintRow(row, item, hint, index);
     if (node !== list.children[index]) list.insertBefore(node, list.children[index] || null);
   });
-  byId("count").textContent = String(items.length);
+  byId("count").textContent = String(total);
+  byId("more").hidden = total <= shown;
+  byId("more").textContent = "Show " + Math.min(PAGE_SIZE, Math.max(0, total - shown)) + " more (" + items.length + " of " + total + ")";
+  explainDetection(total, total - latestItems.length, protectedVideo);
   list.hidden = items.length === 0;
   byId("empty").hidden = items.length > 0;
   // Moving an existing node with insertBefore can blur its button.
   if (focused && focused !== document.activeElement && list.contains(focused)) focused.focus({ preventScroll: true });
 }
 
-async function loadSuggestions() {
-  if (tabId === null || !showMediaBox.checked) return;
-  const response = await send({ type: "page-suggestions", tabId });
-  suggestions = Array.isArray(response?.items) ? response.items.filter(i => i.hint) : [];
-  render(latestItems);
+function explainDetection(total, hints, protectedVideo) {
+  const count = (n, label) => (n || 0) + " " + label + (n === 1 ? "" : "s");
+  byId("scanCount").textContent = [count(scan.players, "player"), count(hints, "suggestion")].join(" · ");
+  let help;
+  if (protectedVideo) help = "Protected playback detected. Klippo cannot download or record protected video.";
+  else if (scan.restricted) help = "Page scanning is unavailable here. Open the original video page or use the site’s download button.";
+  else if (scan.excluded) help = "This site is excluded. Review your video panel exceptions in Klippo and reload the page.";
+  else if (scan.dedicated) help = "YouTube uses its own player menu. Open the video and start playback, or paste its page link in Klippo.";
+  else if (scan.connected === false && !scan.frames) help = "The page did not respond. Allow site access for Klippo, reload the tab and try again.";
+  else if (scan.live) help = "This player uses a live media source without a file link. Use the site’s save option if available.";
+  else if (scan.pending) help = "Klippo is checking a stream. Keep playback running while the list refreshes.";
+  else if (hints) help = "Check verifies a page link without starting a download. If it requires a login, play the video on the site.";
+  else if (scan.segments || scan.blob) help = "The player uses temporary media or stream segments. Start playback and change quality to reveal a full stream.";
+  else if (scan.previews) help = "Only previews have appeared. Play the full video to find its download link.";
+  else if (scan.waiting) help = "The player has not loaded a video yet. Press play and wait for the list to refresh.";
+  else if (scan.hidden) help = "Some page links could not be checked safely. Use the original player’s download button.";
+  else if (total) help = "Only media seen on this page is listed. To find another quality, select it in the player.";
+  else if (scan.players) help = "Play the video for a few seconds. For an embedded player, try opening the original video page.";
+  else help = "No player found. Open the video, scroll it into view and press play.";
+  byId("emptyHelp").textContent = help;
+  const inspected = scan.frames > 1 ? count(scan.frames - 1, "embedded frame") + " checked. " : "";
+  byId("scanHelp").textContent = inspected + (total ? help + " " : "") +
+    "This list refreshes while Show media is open. Up to 32 page suggestions can appear at a time.";
 }
+
+async function loadSuggestions() {
+  if (stopped || scanning || document.hidden || tabId === null || !showMediaBox.checked ||
+      [...rows.values()].some(row => row.sending)) return;
+  const revision = ++scanVersion;
+  scanning = byId("refresh").disabled = true;
+  try {
+    const response = await send({ type: "page-suggestions", tabId });
+    if (stopped || revision !== scanVersion || !showMediaBox.checked) return;
+    scan = response?.diagnostics || { connected: !response?.error };
+    suggestions = Array.isArray(response?.items) ? response.items.filter(i => i.hint) : [];
+    render(latestItems);
+  } finally {
+    scanning = byId("refresh").disabled = false;
+  }
+}
+
+byId("refresh").addEventListener("click", loadSuggestions);
+byId("more").addEventListener("click", () => {
+  const start = shown;
+  shown += PAGE_SIZE;
+  render(latestItems);
+  const next = list.children[start];
+  next?.scrollIntoView?.({ block: "nearest" });
+  next?.querySelector("button").focus?.({ preventScroll: true });
+});
+const refreshTimer = window.setInterval?.(loadSuggestions, 4000);
+window.addEventListener?.("pagehide", () => {
+  stopped = true;
+  window.clearInterval?.(refreshTimer);
+  suggestions = [];
+});
 
 async function loadMedia() {
   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
@@ -178,7 +301,9 @@ async function editPreset(reset) {
   }
   showPreset({ ...sitePreference, preset });
   byId("presets").open = false;
+  for (const row of rows.values()) row.audioId = undefined;
   render(response.items || []);
+  await loadSuggestions();
 }
 
 byId("canvas").addEventListener("click", async e => {
@@ -323,6 +448,13 @@ showMediaBox.addEventListener("change", async () => {
   try {
     await api.storage.local.set({ showMedia: showMediaBox.checked });
     if (showMediaBox.checked) await loadSuggestions();
+    else {
+      scanVersion++;
+      suggestions = [];
+      scan = {};
+      shown = PAGE_SIZE;
+      render(latestItems);
+    }
   } catch {
     showMediaBox.checked = !showMediaBox.checked;
     byId("media").hidden = !showMediaBox.checked;

@@ -202,7 +202,6 @@ async function playerPlaylist(msg, sender) {
       delete entry.unsupported;
       delete entry.multiLive;
       delete entry.requiresDash;
-      delete entry.dashAudio;
       delete entry.duration;
     }
     originalReads.delete(entry);
@@ -248,8 +247,8 @@ function collectFrameHints(msg, sender) {
   if (!pending || pending.tabId !== sender.tab?.id || pending.frames.size >= 12 ||
       !Number.isInteger(sender.frameId) || sender.frameId <= 0 || pending.frames.has(sender.frameId)) return;
   const page = mediaAddress(sender.url);
-  if (!page || page !== msg.page || flaticonRequest(page) || !Array.isArray(msg.hints) || !msg.hints.length) return;
-  pending.frames.set(sender.frameId, { page, hints: msg.hints.slice(0, 8), id: sender.documentId || "" });
+  if (!page || page !== msg.page || flaticonRequest(page) || !Array.isArray(msg.hints) || !msg.hints.length && !msg.diagnostics?.players) return;
+  pending.frames.set(sender.frameId, { page, hints: msg.hints.slice(0, PAGE_VIDEO_LIMIT), id: sender.documentId || "", diagnostics: msg.diagnostics });
 }
 
 // Page metadata can point anywhere. Only the current origin may name
@@ -268,61 +267,122 @@ function safeSuggestion(url, top, frame) {
   } catch { return false; }
 }
 
-async function pageSuggestions(tabId) {
+// Validate every declared track before offering it. A selection is an
+// index within this exact list, never an address from the UI.
+function inlineChoices(hint, kind, dashFile, webm, url, page, frame) {
+  const valid = value => {
+    if (!value) return !dashFile && value === "";
+    if (typeof value !== "string" || value.length > 8192 || playerAddress(value) !== value ||
+        value === url || value === page || value === frame || flaticonRequest(value) || mediaPart(value, "") ||
+        !safeSuggestion(value, page, frame) || new URL(value).origin !== new URL(url).origin) return false;
+    const ext = extOf(value);
+    return !dashFile || !hasRangeParams(value) && (genericMediaPath(ext) || (webm ? ext === "webm" : /^(?:m4a|mp4)$/.test(ext)));
+  };
+  if (kind !== "hls" && !dashFile) return hint.audio ? null : [];
+  if (hint.audio && !valid(hint.audio)) return null;
+  if (!Array.isArray(hint.audioChoices)) return [];
+  if (hint.audioChoices.length > 16) return null;
+  const choices = [];
+  for (const t of hint.audioChoices) {
+    if (!valid(t?.url) || typeof t.lang !== "string" || t.lang.length > 48 || choices.some(c => c.url === t.url)) continue;
+    if (dashFile) {
+      if (typeof t.role !== "string" || t.role.length > 64 || typeof t.codecs !== "string" ||
+          t.codecs.length > 64 || !Number.isSafeInteger(t.bandwidth) || t.bandwidth < 0) continue;
+      choices.push({ url: t.url, lang: t.lang, role: t.role, codecs: t.codecs, bandwidth: t.bandwidth });
+    } else {
+      const name = videoLabel(t.name, 80);
+      choices.push({ url: t.url, lang: t.lang, name, isDefault: t.isDefault === true,
+        role: hlsRole(name, typeof t.characteristics === "string" ? t.characteristics.slice(0, 256) : "") });
+    }
+  }
+  return choices.length ? choices : null;
+}
+
+function countFrame(scan, data) {
+  scan.frames++;
+  const info = data.diagnostics || {};
+  for (const field of ["players", "protected", "live", "blob", "waiting"]) {
+    if (Number.isInteger(info[field])) scan[field] = (scan[field] || 0) + Math.max(0, Math.min(info[field], 64));
+  }
+  if (info.excluded === true) scan.excluded = true;
+  if (info.dedicated === true) scan.dedicated = true;
+}
+
+async function pageSuggestions(tabId, scan, selection) {
   if (!Number.isInteger(tabId) || tabId < 0 || hintRequests.size >= 8) return [];
   const id = ++hintSequence;
   const frames = new Map();
   try {
     const tab = await api.tabs.get(tabId);
     const page = mediaAddress(tab?.url);
+    if (scan) Object.assign(scan, { frames: 0, hidden: 0, restricted: !page || flaticonRequest(page) });
     if (!page || flaticonRequest(page)) return [];
     hintRequests.set(id, { tabId, frames });
     // tabs.sendMessage resolves with only one response. Children return
     // their own messages during the same bounded scan.
-    const top = api.tabs.sendMessage(tabId, { type: "klippo-page-videos" }, { frameId: 0 }).catch(() => null);
-    Promise.resolve(api.tabs.sendMessage(tabId, { type: "klippo-frame-scan", id })).catch(() => {});
+    const top = api.tabs.sendMessage(tabId, { type: "klippo-page-videos", previews: !!scan }, { frameId: 0 }).catch(() => null);
+    Promise.resolve(api.tabs.sendMessage(tabId, { type: "klippo-frame-scan", id, previews: !!scan })).catch(() => {});
     const wait = new Promise(resolve => setTimeout(resolve, 100));
     const primary = await Promise.race([top, wait]);
     await wait;
     if (mediaAddress((await api.tabs.get(tabId))?.url) !== page) return [];
     if (primary?.page === page && Array.isArray(primary.hints)) frames.set(0, primary);
-    const found = [];
+    const found = [], identities = new Set();
+    let previewBudget = 192000, preferencesLoaded = false;
+    if (scan) {
+      scan.connected = frames.has(0);
+      for (const data of frames.values()) countFrame(scan, data);
+    }
     for (const [frameId, data] of [...frames].sort(([a], [b]) => a - b)) {
-      for (const hint of data.hints.slice(0, 8)) {
+      for (const hint of data.hints.slice(0, PAGE_VIDEO_LIMIT)) {
         if (typeof hint?.url !== "string" || hint.url.length > 8192 || typeof hint.mime !== "string") continue;
         const url = playerAddress(hint.url);
         const kind = url && pageVideoKind(url, hint.mime);
         if (!kind || kind !== hint.kind || url === page || url === data.page || flaticonRequest(url) || found.some(i => i.url === url)) continue;
-        if (!safeSuggestion(url, page, data.page)) continue;
+        if (!safeSuggestion(url, page, data.page)) {
+          if (scan) scan.hidden++;
+          continue;
+        }
+        const signature = signedIdentity(url);
+        if (signature && identities.has(frameId + ":" + signature) || staleLink(tabId, mediaKey(url), frameId)) continue;
         const ext = extOf(url);
         const format = MEDIA_EXTS[ext] ? ext : MIME_EXTS[mediaMime(hint.mime)];
         const label = kind === "hls" ? "HLS" : smoothAddress(url, hint.mime) ? "Smooth Streaming" : kind === "dash" ? "DASH" : format?.toUpperCase() || "Video";
         const dashFile = kind === "file" && hint.dashFile === true;
         const webm = dashFile && (ext === "webm" || genericMediaPath(ext) && mediaMime(hint.mime) === "video/webm");
         if (dashFile && ((!/^(?:mp4|m4v|webm)$/.test(ext) && !genericMediaPath(ext)) || hasRangeParams(url) || hint.fullBytes)) continue;
-        let companion = hint.audio;
-        if (dashFile && companion && Array.isArray(hint.audioChoices) && hint.audioChoices.length <= 16) {
-          const tracks = hint.audioChoices.filter(t => typeof t?.url === "string" && t.url.length > 0 && t.url.length <= 8192 &&
-            typeof t.lang === "string" && t.lang.length <= 48 && typeof t.role === "string" && t.role.length <= 64 &&
-            typeof t.codecs === "string" && t.codecs.length <= 64 && Number.isSafeInteger(t.bandwidth) && t.bandwidth >= 0);
-          if (tracks.length) {
-            await loadAudioPreferences(tabId);
-            companion = chooseDashAudio(tracks, audioLanguages(tabId)).url;
-          }
+        const choices = inlineChoices(hint, kind, dashFile, webm, url, page, data.page);
+        if (!choices) continue;
+        if (choices.length > 1 && !preferencesLoaded) {
+          await loadAudioPreferences(tabId);
+          if (mediaAddress((await api.tabs.get(tabId))?.url) !== page) return [];
+          preferencesLoaded = true;
         }
-        const audio = (kind === "hls" || dashFile) && typeof companion === "string" && companion.length <= 8192 && playerAddress(companion);
-        if (dashFile && audio && (hasRangeParams(audio) || !genericMediaPath(extOf(audio)) &&
-            !(webm ? extOf(audio) === "webm" : /^(?:m4a|mp4)$/.test(extOf(audio))))) continue;
-        if (companion && (!audio || audio === url || audio === data.page || audio === page || flaticonRequest(audio) ||
-            mediaPart(audio, "") || !safeSuggestion(audio, page, data.page) || new URL(audio).origin !== new URL(url).origin)) continue;
+        const preferred = choices.length && (dashFile ? chooseDashAudio : preferredAudio)(choices, audioLanguages(tabId));
         const identity = (frameId ? "frame:" + frameId + ":" + data.id + ":" : "page:") + url + (dashFile ? webm ? "\ndash-webm" : "\ndash" : "");
         const whole = kind === "file" && Number.isSafeInteger(hint.fullBytes) && hint.fullBytes > 0;
-        const key = audio ? identity + "\n" + audio : whole ? identity + "\n" + hint.fullBytes : identity;
-        found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true, ...(audio && { audio }),
+        // This key is confined to the extension popup. Re-scanning before
+        // each Check invalidates even a change to a non-default language.
+        const key = choices.length ? identity + "\n" + JSON.stringify(choices) :
+          hint.audio ? identity + "\n" + hint.audio : whole ? identity + "\n" + hint.fullBytes : identity;
+        const manual = selection?.key === key && selection.audioId != null;
+        const selected = manual ? choices.find((t, i) => "inline-" + i === selection.audioId) : preferred;
+        if (manual && !selected) continue;
+        const audio = selected ? selected.url : hint.audio;
+        const verified = choices.length && media.get(tabId)?.find(m => m.key === mediaKey(url) && m.checkedPage === page && m.checkedChoice);
+        const tracks = choices.length > 1 && choices.map((t, i) => ({
+          id: "inline-" + i, label: audioLabel(t, i), selected: t === selected, checked: !!verified && (verified.audioUrl || "") === t.url,
+        }));
+        const info = videoInfo(hint);
+        if (info.preview?.length > previewBudget) delete info.preview;
+        if (info.preview) previewBudget -= info.preview.length;
+        if (signature) identities.add(frameId + ":" + signature);
+        found.push({ key, url, kind, page, frameId, framePage: data.page, hint: true, ...info,
+          ...(tracks && { tracks }), ...(audio && { audio }),
           ...(dashFile && { dashFile, webm }), ...(whole && { fullBytes: hint.fullBytes }),
-          text: label + (audio ? " · Video + audio" : "") + (frameId ? " · Embedded player" : " · From page"),
+          text: label + (info.height ? " · " + info.height + "p" : "") + (audio ? " · Video + audio" : "") + (frameId ? " · Embedded player" : " · From page"),
           note: audio ? "Check both tracks before downloading." : "Listed by this page. Check it before downloading." });
-        if (found.length === 8) return found;
+        if (found.length >= PAGE_VIDEO_LIMIT) return found;
       }
     }
     return found;
@@ -337,7 +397,72 @@ function legacyMovie(head) {
   return ["free", "wide", "skip", "uuid", "moov", "mdat"].includes(String.fromCharCode(...head.subarray(4, 8)));
 }
 
-async function headOfResponse(resp) {
+// A Check is a whole-resource request. A range is useful only if it
+// describes that same whole resource, including a separately selected track.
+function checkedResponse(resp, url) {
+  const { status, headers } = resp;
+  const fail = error => ({ ok: false, error });
+  if (status === 401) return fail("Sign in on the site and play the video. Check does not send login cookies.");
+  if (status === 403 || status === 410) return fail(status + " · This link may have expired or require permission. Reload the page and play the video again.");
+  if (status === 404) return fail("404 · Video not found. Reload the page to get a fresh link.");
+  if (status === 429) {
+    const value = headers.get("retry-after") || "";
+    const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1000);
+    const wait = seconds > 0 && seconds <= 86400 ? " in " + seconds + (seconds === 1 ? " second" : " seconds") : " later";
+    return fail("429 · Too many requests. Try again" + wait + ".");
+  }
+  if (status >= 500) return fail(status + " · The video server is having trouble. Try again later.");
+  if (status !== 200 && status !== 206) return fail("The server did not return a video (HTTP " + status + "). Reload the page and try again.");
+  const range = headers.get("content-range");
+  const length = headers.get("content-length");
+  const bytes = responseSize(status, range, length, headers.get("content-encoding"), hasRangeParams(url));
+  if (status === 206 || range !== null && range !== undefined) {
+    const whole = /^bytes\s+0-(\d+)\/(\d+)\s*$/i.exec(range || "");
+    if (!bytes || !whole || Number(whole[1]) + 1 !== bytes || length != null && !/^\d+$/.test(length)) {
+      return fail("Only part of the video was returned. Play it on the page and try the player’s download menu.");
+    }
+  }
+  const mime = mediaMime(headers.get("content-type"));
+  if (mime === "text/html" || mime === "application/xhtml+xml") return fail("A web page was returned. Sign in if needed, then play the video on the site.");
+  if (notMedia(mime)) return fail("The site returned a message instead of media. Refresh the page and try again.");
+  if (mediaPart(url, mime)) return fail("This is a stream segment. Play the video and choose the full stream.");
+  return { ok: true, bytes, mime };
+}
+
+// A video MIME type alone is not evidence of a file. For a large MP4
+// with its index at the end, look for an actual media box in the prefix.
+function videoContainer(head, size, details) {
+  if (details?.segment || details?.hasVideo === false || head.length < 16) return false;
+  if (details?.hasVideo) return true;
+  const data = new DataView(head.buffer, head.byteOffset, head.length);
+  const tag = offset => String.fromCharCode(...head.subarray(offset, offset + 4));
+  if (tag(4) === "ftyp" || legacyMovie(head)) {
+    for (let i = 0, n = 0; i + 8 <= head.length && n < 32; n++) {
+      let length = data.getUint32(i);
+      const type = tag(i + 4), header = length === 1 ? 16 : 8;
+      if (length === 1) {
+        if (i + 16 > head.length) return false;
+        length = data.getUint32(i + 8) * 4294967296 + data.getUint32(i + 12);
+      }
+      if (!length && type === "mdat") length = (size || head.length) - i;
+      if (!Number.isSafeInteger(length) || length < header || size && i + length > size) return false;
+      if (type === "mdat") return length > header && i + header < head.length && i + length > head.length;
+      if (!["ftyp", "wide", "skip", "free", "uuid", "moov"].includes(type)) return false;
+      i += length;
+    }
+    return false;
+  }
+  const prefix = new TextDecoder("latin1").decode(head.subarray(0, 65536));
+  if (tag(0) === "RIFF") return tag(8) === "AVI " && tag(12) === "LIST" && /strh[\s\S]{4}vids/.test(prefix);
+  if (tag(0) === "OggS") return head[4] === 0 && /theora|video\x00|OVP80/.test(prefix);
+  if (tag(0) === "FLV\x01") return !!(head[4] & 1) && !(head[4] & ~5) && data.getUint32(5) === 9 && data.getUint32(9) === 0;
+  if (data.getUint32(0) === 0x3026b275 && data.getUint32(4) === 0x8e66cf11) {
+    return head.some((v, i) => v === 0xc0 && i + 8 <= head.length && data.getUint32(i) === 0xc0ef19bc && data.getUint32(i + 4) === 0x4d5bcf11);
+  }
+  return data.getUint32(0) === 0x1ba && /\x00\x00\x01[\xe0-\xef]/.test(prefix) && prefix.includes("\x00\x00\x01\xb3");
+}
+
+async function headOfResponse(resp, expectedBytes) {
   const limit = globalThis.KlippoMediaHead?.HEAD_BYTES || 65536;
   if (!resp.body) return null;
   const reader = resp.body.getReader();
@@ -362,7 +487,10 @@ async function headOfResponse(resp) {
         }
       }
     }
-    return bytes.subarray(0, size);
+    if (expectedBytes && (size > expectedBytes || size < Math.min(expectedBytes, bytes.length))) return null;
+    // EOF before the read limit gives an exact bound even without
+    // Content-Length. A box extending past that bound is truncated.
+    return { head: bytes.subarray(0, size), extent: expectedBytes || (size < bytes.length ? size : null) };
   } finally {
     reader.cancel().catch(() => {});
   }
@@ -382,12 +510,19 @@ async function checkPageVideo(msg, sender) {
   await restored;
   const { tabId, key } = msg;
   const expired = { ok: false, error: "The page changed. Reopen Klippo to check its videos." };
-  const unavailable = { ok: false, error: "Could not confirm this video. Play it on the page and try again." };
+  const unavailable = { ok: false, error: "No complete video was found at this link. Play it on the page and try again." };
+  const badAudio = { ok: false, error: "The audio is missing, protected or does not match the video. Try a different audio track." };
   if (sender.tab || typeof key !== "string") return expired;
-  const hint = (await pageSuggestions(tabId)).find(i => i.key === key && i.page === msg.page);
+  const hint = (await pageSuggestions(tabId, null, msg)).find(i => i.key === key && i.page === msg.page);
   if (!hint) return expired;
-  const current = async () => (await pageSuggestions(tabId)).some(i => i.key === key && i.page === msg.page && i.framePage === hint.framePage);
-  const existing = () => visibleItems(tabId).some(i => [i.url, i.masterUrl, i.requestUrl].includes(hint.url));
+  const current = async () => (await pageSuggestions(tabId, null, msg)).some(i =>
+    i.key === key && i.page === msg.page && i.framePage === hint.framePage && i.audio === hint.audio);
+  const existing = () => {
+    const old = media.get(tabId)?.find(m => m.key === mediaKey(hint.url));
+    if (old?.checkedChoice && old.checkedPage === hint.page && hint.tracks && !old.encrypted &&
+        (old.audioUrl || "") !== (hint.audio || "")) return false;
+    return visibleItems(tabId).some(i => [i.url, i.masterUrl, i.requestUrl].includes(hint.url));
+  };
   const result = () => ({ ok: true, items: visibleItems(tabId) });
   if (existing()) return result();
   const controller = new AbortController();
@@ -395,25 +530,28 @@ async function checkPageVideo(msg, sender) {
   try {
     const check = url => fetch(url, { credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: controller.signal });
     const response = await check(hint.url);
-    const mime = mediaMime(response.headers.get("content-type"));
-    if (response.status !== 200 || notMedia(mime) || mediaPart(hint.url, mime)) return unavailable;
+    const checked = checkedResponse(response, hint.url);
+    if (!checked.ok) return checked;
+    const { mime, bytes: size } = checked;
     const url = mediaKey(hint.url);
-    const entry = { key: url, url, frames: [hint.frameId], time: Date.now(), referer: hint.framePage, name: "" };
+    const entry = { key: url, url, frames: [hint.frameId], time: Date.now(), referer: hint.framePage, checkedPage: hint.page, name: "",
+      ...(hint.title && { videoTitle: hint.title }), ...(hint.height && { qualityHint: hint.height + "p" }), ...(hint.tracks && { checkedChoice: true }) };
     const stream = manifestKind(hint.url, mime);
     if (stream || hint.kind !== "file") {
-      const text = await manifestText(response, () => !controller.signal.aborted);
+      const text = await manifestText(response, () => !controller.signal.aborted, size);
       const kind = playlistSignature(text);
       if (!kind) return unavailable;
       if (hint.fullBytes || hint.dashFile) return unavailable;
+      if (hint.tracks && !inlineTrack(text)) return unavailable;
       if (hint.audio) {
         const state = inlineTrack(text);
         if (!state) return unavailable;
         if (!await current()) return expired;
         const second = await check(hint.audio);
-        const audioType = mediaMime(second.headers.get("content-type"));
-        if (second.status !== 200 || notMedia(audioType) || mediaPart(hint.audio, audioType)) return unavailable;
-        const track = await manifestText(second, () => !controller.signal.aborted);
-        if (inlineTrack(track) !== state) return unavailable;
+        const audio = checkedResponse(second, hint.audio);
+        if (!audio.ok) return audio;
+        const track = await manifestText(second, () => !controller.signal.aborted, audio.bytes);
+        if (inlineTrack(track) !== state) return badAudio;
         entry.audioUrl = mediaKey(hint.audio);
         if (!entry.audioUrl || entry.audioUrl === url) return unavailable;
         if (!await current()) return expired;
@@ -425,42 +563,52 @@ async function checkPageVideo(msg, sender) {
         entry.inlineAudio = true;
       }
       if (!await current()) return expired;
-      if (!existing()) await usePlaylist(tabId, { ...entry, kind, mime: manifestMime(kind) }, text.trimStart(), url);
+      if (!existing()) {
+        if (hint.tracks && !hint.audio) {
+          const prior = media.get(tabId)?.find(m => m.key === url && m.checkedChoice);
+          if (prior) { delete prior.audioUrl; delete prior.inlineAudio; }
+          entry.withAudio = true;
+        }
+        await usePlaylist(tabId, { ...entry, kind, mime: manifestMime(kind) }, text.trimStart(), url);
+      }
     } else {
-      const head = await headOfResponse(response);
-      if (!head?.length) return unavailable;
-      const prefix = new TextDecoder().decode(head.subarray(0, 128)).trimStart();
-      if (prefix.startsWith("<") || prefix.startsWith("{") || prefix.startsWith("[")) return unavailable;
       const known = /^video\//.test(mime);
-      const legacy = legacyMovie(head);
-      const container = legacy || prefix.slice(4, 8) === "ftyp" || prefix.startsWith("OggS") || prefix.startsWith("FLV") ||
-        (prefix.startsWith("RIFF") && prefix.slice(8, 12) === "AVI ") ||
-        (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3);
-      if (!known && !(OCTET_MIMES.has(mime) && container)) return unavailable;
-      if (!container && /^(?:access denied|unauthorized|forbidden|error|not found|expired|sign in|log in)/i.test(prefix)) return unavailable;
-      const size = responseSize(200, "", response.headers.get("content-length"), response.headers.get("content-encoding"), hasRangeParams(hint.url));
-      const details = await globalThis.KlippoMediaHead?.mediaHeadDetails(head, async () => null, size, !!hint.dashFile);
-      if (details?.segment || details?.hasVideo === false || legacy && !known && details?.hasVideo !== true) return unavailable;
+      if (!known && !OCTET_MIMES.has(mime)) return unavailable;
+      const sample = await headOfResponse(response, size);
+      if (!sample?.head.length) return unavailable;
+      const { head, extent } = sample;
+      const details = await globalThis.KlippoMediaHead?.mediaHeadDetails(head, async () => null, extent, !!hint.dashFile);
+      if (!videoContainer(head, extent, details)) {
+        const prefix = new TextDecoder().decode(head.subarray(0, 256)).trimStart();
+        if (/^(?:<|(?:please )?(?:sign|log)[ -]?in\b)/i.test(prefix)) {
+          return { ok: false, error: "The site returned a page or sign-in prompt. Sign in and play the video on the site." };
+        }
+        if (/\b(?:expired|no longer active|access denied|forbidden)\b/i.test(prefix)) {
+          return { ok: false, error: "This link may have expired. Refresh the page and play the video again." };
+        }
+        return unavailable;
+      }
+      if (details?.height) entry.quality = details.height + "p";
+      if (details?.duration) entry.duration = details.duration;
+      if (details?.videoCodec) entry.codec = details.videoCodec;
       if (hint.dashFile) {
         if (!size || !details?.hasVideo || details.encrypted || details.hasAudio == null) return unavailable;
         const webm = head[0] === 0x1a;
         if (webm !== hint.webm) return unavailable;
-        entry.duration = details.duration;
-        entry.codec = details.videoCodec;
-        if (details.height) entry.quality = details.height + "p";
         entry.noAudio = !details.hasAudio && !hint.audio;
         entry.withAudio = !!details.hasAudio;
         if (hint.audio && !details.hasAudio) {
           if (!await current()) return expired;
           const second = await check(hint.audio);
-          const type = mediaMime(second.headers.get("content-type"));
-          const bytes = responseSize(200, "", second.headers.get("content-length"), second.headers.get("content-encoding"), hasRangeParams(hint.audio));
-          if (second.status !== 200 || !bytes || notMedia(type) || mediaPart(hint.audio, type)) return unavailable;
-          const sound = await headOfResponse(second);
+          const audio = checkedResponse(second, hint.audio);
+          if (!audio.ok) return audio;
+          const bytes = audio.bytes;
+          if (!bytes) return badAudio;
+          const sound = (await headOfResponse(second, bytes))?.head;
           if (!sound?.length || (sound[0] === 0x1a) !== webm) return unavailable;
           const info = await globalThis.KlippoMediaHead?.mediaHeadDetails(sound, async () => null, bytes, true);
           if (!info?.hasAudio || info.encrypted || info.hasVideo !== false ||
-              details.duration && info.duration && Math.abs(details.duration - info.duration) > 1) return unavailable;
+              details.duration && info.duration && Math.abs(details.duration - info.duration) > 1) return badAudio;
           entry.audioUrl = mediaKey(hint.audio);
           if (!entry.audioUrl || entry.audioUrl === url || !await current()) return expired;
           if (existing()) return result();
@@ -480,7 +628,8 @@ async function checkPageVideo(msg, sender) {
     }
     return result();
   } catch {
-    return unavailable;
+    return { ok: false, error: controller.signal.aborted ? "Video check timed out. Try again after playback starts." :
+      "The video could not be reached. Check your connection or play it on the site if it requires a redirect." };
   } finally {
     clearTimeout(timer);
     controller.abort();

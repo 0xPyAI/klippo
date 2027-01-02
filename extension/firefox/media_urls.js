@@ -180,3 +180,19 @@ function mediaKey(url) {
     return url;
   }
 }
+
+// Display only plain, short text. Never put a signed URL in a heading,
+// a filename suggestion, or an accessibility label.
+const PAGE_VIDEO_LIMIT = 32;
+function videoLabel(value, max = 120) {
+  if (typeof value !== "string" || value.length > 512 || /(?:\w+:\/\/|[?&]\w+=|(?:data|blob):|[<>]|[a-z0-9_-]{40})/i.test(value)) return "";
+  return value.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function videoInfo(source) {
+  const title = videoLabel(source?.title);
+  const height = typeof source?.height === "string" || typeof source?.height === "number" ? Number(source.height) : 0;
+  const preview = source?.preview;
+  return { ...(title && { title }), ...(Number.isInteger(height) && height >= 64 && height <= 16384 && { height }),
+    ...(typeof preview === "string" && preview.length <= 12000 && /^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(preview) && { preview }) };
+}

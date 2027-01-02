@@ -111,8 +111,8 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   enumerates, reads unrelated entries from or writes to a cache.
   A cache hit can only supply a suggestion for manual checking.
 
-  Up to 16 source hints per frame can be
-  reused for two minutes. Opening **Show media** also checks main-page and
+  Up to 32 source hints per frame can be reused for two minutes.
+  Opening **Show media** also checks main-page and
   embedded player metadata, including Open Graph, Twitter stream, JSON-LD,
   VideoObject microdata, lazy player attributes, video preloads and embedded
   JSON settings. Video enclosures in RSS, Media RSS, Atom and ASX, as
@@ -120,10 +120,28 @@ To hand a download or a video from the browser to Klippo, the extension reads:
   links, including complete video and audio file addresses.
   Selected addresses, media types, the byte count of a single-file
   playlist and separate HLS or DASH audio links can pass through local
-  page events visible to scripts in that frame. Inline DASH suggestions
-  can include up to 16 audio choices with their languages, roles,
-  container, codecs and bitrates. The worker applies your saved preference
-  and only checks the chosen pair.
+  page events visible to scripts in that frame. Display fields can
+  include titles, height and poster addresses. Inline HLS and DASH
+  suggestions can include up to 16 audio choices with their names,
+  languages, roles, default and accessibility flags, container, codecs
+  and bitrates. The worker applies your saved preference or explicit
+  choice and only checks the chosen pair.
+
+  While the toolbar popup is visible with **Show media** on, Klippo
+  rescans the tab every four seconds or when you choose **Refresh**.
+  The popup receives up to 32 page suggestions, player counts and
+  detection information such as a site exclusion or protected playback.
+  A preview can use a frame from the corresponding video or an image
+  already loaded on the page. Klippo draws a 144 × 81 JPEG in memory
+  when permitted, reuses it for up to 30 seconds and never requests a
+  remote poster for these previews. These images stay in the browser
+  and are excluded from session storage and desktop download messages.
+  To ignore late responses after navigation, the extension tracks up
+  to 1,024 active browser request IDs with their tab and navigation
+  state in memory.
+
+  Checked media entries can include the video title, quality and source
+  page in the browser session alongside the selected media address.
   Raw JSON bodies are not stored. **Check** verifies a suggestion without
   cookies, a referrer or redirects. A **Video + audio** check requests
   both tracks on the same origin. A check may read up to 4 MiB of a media response

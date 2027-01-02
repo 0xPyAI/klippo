@@ -12,7 +12,8 @@ if (typeof importScripts === "function") importScripts("media_urls.js", "playlis
 
 const HOST = "org.klippo.downloader";
 // Independent of the store version. Increment for every new extension distribution.
-const EXTENSION_BUILD = 2026122908;
+const EXTENSION_BUILD = 2027010201;
+const AUDIO_PICKER_BUILD = 2027010201;
 const DASH_ENCODING_BUILD = 2026122907;
 const CAPTURE_FORMATS_BUILD = 2026122906;
 const TRACK_SELECTION_BUILD = 2026122905;
@@ -579,7 +580,7 @@ function byteRangeLength(value) {
 // buffer a whole movie. Bound both declared and chunked responses.
 const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
 
-async function manifestText(resp, current) {
+async function manifestText(resp, current, expectedBytes = null) {
   if (Number(resp.headers?.get("content-length")) > MAX_MANIFEST_BYTES) return null;
   if (!resp.body) return resp.text();
   const reader = resp.body.getReader();
@@ -589,7 +590,7 @@ async function manifestText(resp, current) {
   try {
     while (current()) {
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return expectedBytes && expectedBytes !== bytes ? null : text + decoder.decode();
       bytes += value.byteLength;
       if (bytes > MAX_MANIFEST_BYTES) return null;
       text += decoder.decode(value, { stream: true });
@@ -699,7 +700,8 @@ async function inspectPlaylist(tabId, key, original) {
       }
       if (!audioByGroup.has(group)) audioByGroup.set(group, []);
       audioByGroup.get(group).push({
-        url, isDefault: attr(a, "DEFAULT") === "YES", lang: attr(a, "LANGUAGE"), name: attr(a, "NAME"),
+        url, isDefault: attr(a, "DEFAULT") === "YES", lang: attr(a, "LANGUAGE").slice(0, 48),
+        name: videoLabel(attr(a, "NAME"), 80), role: hlsRole(attr(a, "NAME"), attr(a, "CHARACTERISTICS")),
       });
     }
     if ([...audioByGroup.values()].some(group => group.length > 1)) await loadAudioPreferences(tabId);
@@ -794,7 +796,8 @@ async function inspectPlaylist(tabId, key, original) {
     }
     master.hidden = true;
     // Keep alternatives once per master for later audio preference changes.
-    master.audioGroups = Object.fromEntries([...audioByGroup].filter(([, tracks]) => tracks.length > 1));
+    master.audioGroups = Object.fromEntries([...audioByGroup].filter(([, tracks]) => tracks.length > 1)
+      .map(([group, tracks]) => [group, sameTracks(master.audioGroups?.[group], tracks)]));
     for (const m of list) markAudio(tabId, m);
     // Preloaded media playlists can finish inspection before their master.
     const loaded = list.find(m => seen.has(m.key) && !m.audioOnly && m.duration && !m.live);
@@ -973,19 +976,42 @@ function languageScore(lang, wanted, name = "") {
   return nameMatch;
 }
 
-function preferredAudio(tracks, languages = hostConfig.audioLanguages || []) {
-  for (const wanted of languages) {
+function hlsRole(name, characteristics) {
+  if (/(?:^|,)\s*public\.accessibility\.describes-video\s*(?:,|$)/i.test(characteristics || "") ||
+      /\b(?:audio[- ]?description|descriptive audio|described video|audio described)\b/i.test(name || "") ||
+      /(?:^|\s|\()AD(?:\)|$)/.test(name || "")) return "description";
+  return /\bcommentary\b/i.test(name || "") ? "commentary" : "";
+}
+
+function preferredAudio(tracks, languages = hostConfig.audioLanguages || [], fallback = true) {
+  // Match language first, then prefer the regular soundtrack within
+  // that language. Explicit requests such as en:description win.
+  for (const wanted of fallback ? [...languages, ""] : languages) {
+    const [lang, role] = wanted.toLowerCase().split(":");
     let best, score = 0;
-    for (const track of tracks) {
-      const fit = languageScore(track.lang, wanted, track.name);
-      if (fit > score || (fit && fit === score && track.isDefault && !best.isDefault)) {
-        best = track;
-        score = fit;
-      }
+    for (const t of tracks) {
+      if (role !== undefined && (role === "main" ? t.role : (t.role || "") !== role)) continue;
+      const fit = wanted ? languageScore(t.lang, lang, t.name) : 1;
+      if (!fit) continue;
+      const rank = (t.role ? 0 : 10) + fit * 2 + (t.isDefault ? 1 : 0);
+      if (rank > score) { best = t; score = rank; }
     }
     if (best) return best;
   }
-  return tracks.find(t => t.isDefault);
+}
+
+function audioLabel(track, index) {
+  let label = videoLabel(track.name, 80);
+  if (!label && track.lang && track.lang !== "und") {
+    try { label = new Intl.DisplayNames(["en"], { type: "language" }).of(track.lang.replaceAll("_", "-")); }
+    catch { label = videoLabel(track.lang, 48); }
+  }
+  if (!label) label = "Audio " + (index + 1);
+  const role = videoLabel(track.role, 48);
+  if (role && role !== "main" && !label.toLowerCase().includes(role)) {
+    label += " · " + (role === "description" ? "Audio description" : role.replaceAll("-", " "));
+  }
+  return label;
 }
 
 // Match Mpd::choose even when a preferred language has several mixes.
@@ -1017,13 +1043,13 @@ function chooseDashAudio(audios, languages = hostConfig.audioLanguages || []) {
 
 // Older desktop builds break a language tie on bitrate alone. Pin only
 // ambiguous mixes, in the same fragment syntax as the desktop picker.
-function dashDownloadUrl(item, tabId) {
+function dashDownloadUrl(item, tabId, override) {
   if (item.kind !== "dash" || !item.parent) return item.url;
   const parent = media.get(tabId)?.find(m => m.key === item.parent);
   const choices = parent?.dashAudio?.[item.container];
   if (!choices?.length || /(?:^|&)audio=/.test(item.url.split("#")[1] || "")) return item.url;
-  const selected = chooseDashAudio(choices, audioLanguages(tabId));
-  if (!selected || !choices.some(t => t.role !== selected.role)) return item.url;
+  const selected = override || chooseDashAudio(choices, audioLanguages(tabId));
+  if (!selected || !override && !choices.some(t => t.role !== selected.role)) return item.url;
   const lang = selected.lang || "und", role = selected.role || "";
   if (!/^[a-z0-9_-]{1,48}$/i.test(lang) || !/^[a-z0-9_-]{0,64}$/i.test(role)) return item.url;
   return item.url + (item.url.includes("#") ? "&" : "#") + "audio=" + lang + ":" + role;
@@ -1034,6 +1060,8 @@ async function inspectManifest(tabId, key, original) {
   const source = original || await readManifest(tabId, key);
   if (!source?.current()) return;
   const { entry: manifest, current } = source;
+  const previousAudio = manifest.dashAudio;
+  delete manifest.dashAudio;
   const smooth = /<(?:\w+:)?SmoothStreamingMedia\b/.test(source.text.slice(0, 2048));
   const text = smooth ? smoothManifest(source.text) : source.text;
   if (smooth) {
@@ -1131,7 +1159,7 @@ async function inspectManifest(tabId, key, original) {
     }
     if (audios.length > 1) {
       await loadAudioPreferences(tabId);
-      audioGroups[container] = audios;
+      audioGroups[container] = sameTracks(previousAudio?.[container], audios);
     }
     const audio = chooseDashAudio(audios, audioLanguages(tabId));
     const best = new Map(), legacy = new Map();
@@ -1271,7 +1299,7 @@ async function readRange(url, offset, length, incognito) {
       got += take;
     }
     reader.cancel().catch(() => {});
-    return { bytes: bytes.subarray(0, got), size };
+    return { bytes: bytes.subarray(0, got), size, complete: whole && got < length };
   } catch (e) {
     return null; // the server wants the page's referrer or cookies, or the network failed
   } finally {
@@ -1292,7 +1320,19 @@ function detailsOf(url, incognito) {
         const more = await readRange(url, offset, head.HEAD_BYTES, incognito);
         return more && more.bytes;
       };
-      const details = await head.mediaHeadDetails(start.bytes, read, start.size);
+      const extent = start.complete ? start.bytes.length : start.size;
+      const details = await head.mediaHeadDetails(start.bytes, read, extent);
+      if (!details && start.bytes.length) {
+        const prefix = new TextDecoder().decode(start.bytes.subarray(0, 512)).trimStart();
+        // A short, complete response cannot contain a movie index later.
+        // A partial range still can, so leave an inconclusive probe alone.
+        if (start.complete && (legacyMovie(start.bytes) || String.fromCharCode(...start.bytes.subarray(4, 8)) === "ftyp")) {
+          return { message: true };
+        }
+        if (!/[\x00-\x08\x0e-\x1f\ufffd]/.test(prefix) && /^(?:<!doctype html|<html|<error|\{\s*"|\[\s*\{)|\b(?:no longer active|access denied|expired|forbidden|unauthorized|sign in|log in|too many requests|not found|server error|invalid token)\b/i.test(prefix)) {
+          return { message: true };
+        }
+      }
       return { ...(details || {}), size: start.size };
     })().catch(() => null);
     fileDetails.set(id, job);
@@ -1339,6 +1379,11 @@ async function applyDetails(tabId, key) {
   const d = await detailsOf(item.url, await isIncognitoTab(tabId));
   const m = find(); // the list can change while the file is read
   if (!d || m !== item || m.kind !== "file") return;
+  if (d.message && !isAudioFile(m)) {
+    m.unsupported = "This link returned a message. Refresh the page and play the video again.";
+    changed(tabId);
+    return;
+  }
   if (d.segment) m.hidden = true; // a part of an HLS or DASH stream, not a whole file
   if (d.size) m.size = d.size;
   const short = d.width && d.height ? Math.min(d.width, d.height) : 0;
@@ -1504,7 +1549,7 @@ function instagramVideoOnly(item, audioUrl) {
 async function tracksReady(tabId, item) {
   const candidates = (media.get(tabId) || []).filter(m =>
     m.kind === "file" && (m === item || sameReel(m, item) || sameTrackFolder(m, item)));
-  if (!item.instagram && candidates.length < 2) return true;
+  if (!item.instagram && candidates.length < 2 && !item.element) return true;
   const pending = candidates.map(m => trackProbes.get(m)).filter(Boolean);
   if (!pending.length) return true;
   let timer;
@@ -1532,10 +1577,10 @@ function bitrateSize(rate, seconds) {
 
 // Use the same tracks and byte count for the panel, popup and native request.
 // A stream may be remuxed, so even a complete sum of its input bytes is an estimate.
-function mediaSize(item, tabId) {
+function mediaSize(item, tabId, override) {
   const parent = item.parent && media.get(tabId)?.find(m => m.key === item.parent);
   const choices = parent?.audioGroups?.[item.audioGroup];
-  const preferred = Array.isArray(choices) && (preferredAudio(choices, audioLanguages(tabId)) || choices[0]);
+  const preferred = Array.isArray(choices) && (override || preferredAudio(choices, audioLanguages(tabId)) || choices[0]);
   const audioUrl = preferred ? preferred.url : item.audioUrl || pairedAudio(tabId, item)?.url || "";
   if (item.live) return { bytes: null, estimated: true, audioUrl };
   const audio = audioUrl && (media.get(tabId) || []).find(m => m.url === audioUrl);
@@ -1548,7 +1593,7 @@ function mediaSize(item, tabId) {
     const ranges = audioUrl ? combinedSize(item.rangeBytes, audio?.rangeBytes) : item.rangeBytes;
     bytes = ranges || bitrateSize(item.averageBandwidth, item.duration);
   } else if (parent?.dashAudio?.[item.container]?.length) {
-    const track = chooseDashAudio(parent.dashAudio[item.container], audioLanguages(tabId));
+    const track = override || chooseDashAudio(parent.dashAudio[item.container], audioLanguages(tabId));
     bytes = bitrateSize(combinedSize(item.videoBandwidth, track?.bandwidth), item.duration);
   } else {
     bytes = bitrateSize(item.bandwidth, item.duration);
@@ -1557,6 +1602,9 @@ function mediaSize(item, tabId) {
 }
 
 function streamUpdateReason(item, tabId, audioUrl) {
+  if (audioUrl && item.kind === "hls" && media.get(tabId)?.some(a => a.key === audioUrl && (a.encrypted || a.unsupported || a.previewPlaylist))) {
+    return "This audio track is protected or unavailable. Choose another track.";
+  }
   if (item.inlineAudio) {
     const audio = media.get(tabId)?.find(a => a.key === audioUrl);
     if (!audio || audio.encrypted || audio.unsupported || audio.previewPlaylist || !audio.audioOnly ||
@@ -1584,10 +1632,53 @@ function streamUpdateReason(item, tabId, audioUrl) {
   return "";
 }
 
+// Preserve an open menu's selection when only the live video timeline
+// changes. Changing a URL, role, language, order or bitrate retires it.
+function sameTracks(previous, tracks) {
+  return Array.isArray(previous) && previous.length === tracks.length &&
+    JSON.stringify(previous) === JSON.stringify(tracks) ? previous : tracks;
+}
+
+// IDs live only as long as their manifest objects. Never accept a URL
+// or language supplied by a menu, including a menu from a retired master.
+const trackIds = new WeakMap();
+const trackSession = Date.now().toString(36);
+let trackNumber = 0;
+function trackId(track) {
+  if (!trackIds.has(track)) trackIds.set(track, trackSession + "-" + ++trackNumber);
+  return trackIds.get(track);
+}
+
+function audioMenu(item, tabId) {
+  if (item.audioOnly || !item.parent || item.encrypted || item.unsupported) return;
+  const parent = media.get(tabId)?.find(m => m.key === item.parent);
+  const hls = item.kind === "hls";
+  const choices = hls ? parent?.audioGroups?.[item.audioGroup] : parent?.dashAudio?.[item.container];
+  if (!Array.isArray(choices) || choices.length < 2) return;
+  if (!hls && /(?:^|&)audio=/.test(item.url.split("#")[1] || "")) return;
+  const chosen = (hls ? preferredAudio : chooseDashAudio)(choices, audioLanguages(tabId));
+  // An in-band language has no separate URL. For DASH, let the
+  // desktop select the representation within the language and role.
+  const groups = new Map();
+  for (const track of choices) {
+    if (!hls && (!/^[a-z0-9_-]{1,48}$/i.test(track.lang || "und") || !/^[a-z0-9_-]{0,64}$/i.test(track.role || ""))) continue;
+    const key = hls ? track.url : (track.lang || "und") + ":" + track.role;
+    if (!groups.has(key) && groups.size >= 32 && track !== chosen) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(track);
+  }
+  const tracks = Array.from(groups.values(), list => list.includes(chosen) ? chosen : hls ? list[0] : chooseDashAudio(list, []));
+  if (tracks.length > 1 && tracks.includes(chosen)) return { tracks, chosen };
+}
+
+function selectedTrack(item, tabId, id) {
+  return audioMenu(item, tabId)?.tracks.find(t => trackId(t) === id);
+}
+
 /** What content.js and popup.js show for an item. */
-function describe(item, tabId) {
+function describe(item, tabId, override) {
   const parts = [];
-  const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
+  const { bytes, estimated, audioUrl } = mediaSize(item, tabId, override);
   const unsupported = item.unsupported || streamUpdateReason(item, tabId, audioUrl);
   const parent = item.parent && media.get(tabId)?.find(m => m.key === item.parent);
   const requestUrl = parent?.requestUrl || item.requestUrl;
@@ -1608,8 +1699,17 @@ function describe(item, tabId) {
   else if (videoOnly) parts.push("video only · audio not matched");
   else if (item.noAudio || (item.hasVideo && item.hasAudio === false)) parts.push("no sound in this video");
 
+  const menu = !override && audioMenu(item, tabId);
+  const tracks = menu && menu.tracks.map((track, i) => {
+    const view = describe(item, tabId, track);
+    return { id: trackId(track), label: audioLabel(track, i), selected: track === menu.chosen,
+      text: view.text, size: view.size, disabled: view.disabled, note: view.note };
+  });
+  const title = item.videoTitle || parent?.videoTitle;
   return {
     key: item.key,
+    ...(tracks && { tracks }),
+    ...(title && { title }),
     kind: item.kind,
     url: item.url,
     ...(item.parent && { masterUrl: item.parent }),
@@ -1767,7 +1867,11 @@ function clearTab(tabId) {
   // klippo:youtube-end
   const list = media.get(tabId);
   if (list) {
-    const keep = list.filter((m) => Date.now() - m.time < KEEP_ON_NAVIGATION_MS);
+    const page = tabUrls.get(tabId);
+    const checked = new Set(list.filter(m => m.checkedPage).map(m => m.key));
+    const keep = list.filter(m => !checked.has(m.key) && !checked.has(m.parent) &&
+      !(m.frames?.length === 1 && m.frames[0] === 0 && m.referer && page && m.referer !== page) &&
+      Date.now() - m.time < KEEP_ON_NAVIGATION_MS);
     if (keep.length) media.set(tabId, keep);
     else media.delete(tabId);
   }
@@ -1864,6 +1968,17 @@ async function maybeCaptureAttachment(details) {
   }
 }
 
+// A response can arrive after the player has switched lessons. Keep
+// only in-flight request IDs, never the body, headers or requested URL.
+const tabUrls = new Map();
+const mediaRequests = new Map();
+const playerFilter = { urls: ["http://*/*", "https://*/*"], types: ["xmlhttprequest", "media"] };
+api.webRequest.onBeforeRequest.addListener(details => {
+  if (details.tabId < 0 || !details.requestId || !tabUrls.has(details.tabId) || mediaRequests.has(details.requestId)) return;
+  mediaRequests.set(details.requestId, { tab: details.tabId, stale: false });
+  if (mediaRequests.size > 1024) mediaRequests.delete(mediaRequests.keys().next().value);
+}, playerFilter);
+
 api.webRequest.onHeadersReceived.addListener(
   function received(details) {
     if ((details.statusCode === 200 || details.statusCode === 206) &&
@@ -1874,6 +1989,12 @@ api.webRequest.onHeadersReceived.addListener(
         rememberRoute(details.url, details.incognito, mode);
         return;
       }
+    }
+    const started = mediaRequests.get(details.requestId);
+    if (started?.stale && started.tab === details.tabId &&
+        !(details.frameId === 0 && details.documentUrl && mediaAddress(details.documentUrl) === tabUrls.get(details.tabId))) {
+      maybeCaptureAttachment(details);
+      return;
     }
     const item = classify(details);
     if (!item) noteBinaryResponse(details);
@@ -1888,22 +2009,29 @@ api.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
-const playlistFilter = { urls: ["http://*/*", "https://*/*"], types: ["xmlhttprequest"] };
-api.webRequest.onCompleted.addListener(playerRequestFinished, playlistFilter);
-api.webRequest.onErrorOccurred.addListener(playerRequestFinished, playlistFilter);
+function mediaRequestFinished(details) {
+  const started = mediaRequests.get(details.requestId);
+  mediaRequests.delete(details.requestId);
+  if (!started?.stale && details.type !== "media") playerRequestFinished(details);
+}
+api.webRequest.onCompleted.addListener(mediaRequestFinished, playerFilter);
+api.webRequest.onErrorOccurred.addListener(mediaRequestFinished, playerFilter);
 
-const tabUrls = new Map();
 api.tabs.onUpdated.addListener((tabId, info) => {
   if (!info.url) return;
   const page = info.url.split("#")[0];
   const before = tabUrls.get(tabId);
   tabUrls.set(tabId, page);
-  if (before !== page) restored.then(() => clearTab(tabId)); // not for "#anchor" changes
+  if (before !== page) { // Preserve ordinary #anchor changes.
+    if (before) for (const request of mediaRequests.values()) if (request.tab === tabId) request.stale = true;
+    restored.then(() => clearTab(tabId));
+  }
 });
 
 api.tabs.onRemoved.addListener((tabId) => {
   forgetPlaylists(tabId);
   tabUrls.delete(tabId);
+  for (const [id, request] of mediaRequests) if (request.tab === tabId) mediaRequests.delete(id);
   clearTimeout(notifyTimers.get(tabId));
   notifyTimers.delete(tabId);
   lastNotify.delete(tabId);
@@ -2045,7 +2173,7 @@ function youtubeLanguage(formats, anyTrack, languages = hostConfig.audioLanguage
       const id = f.audioTrackId;
       if (id && !tracks.has(id)) tracks.set(id, { id, lang: id.split(".")[0], name: f.audioTrackName, isDefault: f.audioDefault });
     }
-    const chosen = preferredAudio([...tracks.values()], languages);
+    const chosen = preferredAudio([...tracks.values()], languages, false);
     if (chosen) return formats.filter(f => f.audioTrackId === chosen.id);
   }
   return formats.filter(f => f.audioDefault);
@@ -2334,14 +2462,16 @@ function mediaFileName(item, title) {
 const recentSends = new Map();
 const REPEAT_MS = 4000;
 
-async function downloadMedia(tabId, key, frameUrl, poster, allowVideoOnly = false) {
-  const id = `${tabId}|${key}`;
+async function downloadMedia(tabId, key, frameUrl, poster, allowVideoOnly = false, audioId) {
+  if (audioId != null && (typeof audioId !== "string" || !audioId || audioId.length > 64)) return { ok: false, error: "Invalid audio selection." };
+  const checked = media.get(tabId)?.find(m => m.key === key && m.checkedChoice);
+  const id = JSON.stringify([tabId, key, audioId, checked?.audioUrl]);
   const now = Date.now();
   for (const [name, sent] of recentSends) {
     if (sent.until <= now) recentSends.delete(name);
   }
   if (recentSends.has(id)) return recentSends.get(id).job;
-  const job = sendMedia(tabId, key, frameUrl, poster, allowVideoOnly);
+  const job = sendMedia(tabId, key, frameUrl, poster, allowVideoOnly, audioId);
   const pending = { job, until: Infinity };
   recentSends.set(id, pending);
   try {
@@ -2353,7 +2483,7 @@ async function downloadMedia(tabId, key, frameUrl, poster, allowVideoOnly = fals
   }
 }
 
-async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
+async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly, audioId) {
   // klippo:youtube-start
   if (typeof key === "string" && key.startsWith("yt:")) return downloadYoutube(tabId, key);
   // klippo:youtube-end
@@ -2380,7 +2510,10 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     }
   }
   const filename = mediaFileName({ ...item, tabId }, tab && tab.title);
-  const { bytes, estimated, audioUrl } = mediaSize(item, tabId);
+  const override = audioId && selectedTrack(item, tabId, audioId);
+  const staleAudio = { ok: false, error: "The audio tracks changed. Choose the soundtrack again." };
+  if (audioId && !override) return staleAudio;
+  const { bytes, estimated, audioUrl } = mediaSize(item, tabId, override);
   const update = streamUpdateReason(item, tabId, audioUrl);
   if (update) return { ok: false, error: update };
   // A stream shown with sound may have lost its companion since the last repaint.
@@ -2401,13 +2534,18 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
     if (item.unsupported) return { ok: false, error: item.unsupported };
     const changedRequirement = streamUpdateReason(item, tabId, audioUrl);
     if (changedRequirement) return { ok: false, error: changedRequirement };
-    if (audioUrl !== mediaSize(item, tabId).audioUrl) {
-      return { ok: false, error: "The audio tracks changed. Choose the video again." };
-    }
+    if (audioId && selectedTrack(item, tabId, audioId) !== override || audioUrl !== mediaSize(item, tabId, override).audioUrl) return staleAudio;
+    const group = item.kind === "hls" && item.parent && media.get(tabId)?.find(m => m.key === item.parent)?.audioGroups?.[item.audioGroup];
+    const oldMix = hostConfig.build < AUDIO_PICKER_BUILD && Array.isArray(group) && group.some(t => t.role) && audioLanguages(tabId).length;
+    const manual = item.kind === "hls" && !!(override || oldMix);
+    // Old builds reapply saved languages when given a master. Send those
+    // builds the chosen pair directly. New builds retain subtitle discovery.
+    const keepMaster = !manual || hostConfig.build >= AUDIO_PICKER_BUILD;
+    const pin = manual && keepMaster ? "#klippo-audio=" + (audioUrl ? "selected" : "embedded") : "";
     resp = await sendToHost({
       action: "download",
       force: true,
-      url: dashDownloadUrl(item, tabId),
+      url: dashDownloadUrl(item, tabId, override) + pin,
       referer: mediaAddress(item.referer) || mediaAddress(frameUrl) || mediaAddress(tab?.url),
       private: privateTab,
       cookies,
@@ -2429,7 +2567,7 @@ async function sendMedia(tabId, key, frameUrl, poster, allowVideoOnly) {
       media_type: item.kind === "hls" || item.kind === "dash" ? "hls" : "",
       audio_url: audioUrl,
       // The master playlist of an HLS quality: Klippo reads its audio languages and subtitles.
-      master_url: item.kind === "hls" && /^https?:/i.test(item.parent || "") ? item.parent : "",
+      master_url: keepMaster && item.kind === "hls" && /^https?:/i.test(item.parent || "") ? item.parent : "",
     });
   } catch (e) {
     return { ok: false, error: "Klippo is not reachable. Run \"klippo.exe install-host\" and reload the extension." };
@@ -2480,8 +2618,17 @@ async function handleMessage(msg, sender) {
     case "frame-video-hints":
       collectFrameHints(msg, sender);
       return { ok: true };
-    case "page-suggestions":
-      return { items: sender.tab ? [] : await pageSuggestions(tabId) };
+    case "page-suggestions": {
+      if (sender.tab) return { items: [] };
+      await restored;
+      const diagnostics = {};
+      const items = await pageSuggestions(tabId, diagnostics);
+      const entries = media.get(tabId) || [];
+      diagnostics.segments = segmentFiles.get(tabId)?.size || 0;
+      diagnostics.pending = entries.filter(m => m.unverified || playlistBusy(tabId, m)).length;
+      diagnostics.previews = entries.filter(m => m.previewPlaylist || m.preview && !m.element).length;
+      return { items, diagnostics };
+    }
     case "check-page-video":
       return checkPageVideo(msg, sender);
     case "video-signature":
@@ -2545,7 +2692,7 @@ async function handleMessage(msg, sender) {
         if (!key) return { ok: false, error: "Play the original video to select its stream." };
         return downloadMedia(sender.tab.id, key, msg.frameUrl);
       }
-      return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster, msg.videoOnly === true);
+      return downloadMedia(tabId, msg.key, msg.frameUrl, msg.poster, msg.videoOnly === true, msg.audioId);
     case "capture-diagnostics":
       if (sender.tab) return { ok: false };
       await restored;

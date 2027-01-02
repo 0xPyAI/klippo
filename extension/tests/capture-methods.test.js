@@ -364,7 +364,7 @@ test("metadata discovery before playback is local, deduplicated and limited to p
   assert.deepEqual(ui.reports(), []);
   assert.deepEqual(ui.downloads(), []);
   const many = await panel({ metadata: [jsonLD(Array.from({ length: 100 }, (_, i) => videoObject("/" + i + ".webm")))] });
-  assert.equal(readHints(many).hints.length, 8);
+  assert.equal(readHints(many).hints.length, 32);
   for (const options of [{ videos: [Object.assign(new Video({}), { mediaKeys: {} })] }, { config: { exceptions: ["lessons.example.org"] } }]) {
     assert.deepEqual(readHints(await panel({ metadata, ...options })).hints, []);
   }
@@ -1253,4 +1253,200 @@ test("an invalid ASX player document is never itself a video row", async () => {
   }
   await settled();
   assert.deepEqual(app.rows(), []);
+});
+
+test("Check accepts a whole 206, rejects broken ranges and refuses text wearing a video MIME type", async () => {
+  const body = Buffer.concat([media.ftyp(), media.box("moov", media.videoTrack(), media.audioTrack()),
+    media.box("mdat", Buffer.alloc(675000))]);
+  const full = "bytes 0-" + (body.length - 1) + "/" + body.length;
+  const asset = file + "?token=private";
+  const cases = [
+    [206, body, full, null],
+    [206, body, "", /part/],
+    [206, body, "bytes 0-8191/" + body.length, /part/],
+    [206, body, "bytes 8-" + (body.length - 1) + "/" + body.length, /part/],
+    [206, body, "bytes 0-123/*", /part/],
+    [206, body, full, /part/, { "content-length": "5" }],
+    [206, body, full, /part/, { "content-encoding": "gzip" }],
+    [206, body.subarray(0, 8000), full, /complete/, { "content-length": String(body.length) }],
+    [200, "Your video link is no longer active. Please try again.", "", /expired/],
+    [200, Buffer.alloc(675000, 65), "", /complete/],
+    [200, "abcdftypthis is not a movie", "", /complete/],
+    [200, "<html>Login</html>", "", /sign in/i],
+    [401, "private", "", /sign in/i],
+    [403, "private", "", /permission/],
+    [404, "private", "", /not found/],
+    [410, "private", "", /expired/],
+    [429, "private", "", /120 seconds/, { "retry-after": "120" }],
+    [503, "private", "", /server/],
+    [0, null, "", /connection/],
+  ];
+  for (const [status, data, range, error, extra] of cases) {
+    const { handle, rows, reads, downloads } = setup({
+      api: { "tabs.sendMessage": async () => ({ page, hints: [{ url: asset, kind: "file", mime: "video/mp4" }] }) },
+      fetch: async () => {
+        if (!status) throw Error("private");
+        return new Response(data, { status, headers: { "content-type": "video/mp4", "content-length": String(data.length),
+          ...(range && { "content-range": range }), ...extra } });
+      },
+    });
+    const result = await handle({ type: "check-page-video", key: "page:" + asset, page, tabId: tab.id }, {});
+    assert.equal(result.ok, !error, status + " " + range);
+    if (error) {
+      assert.match(result.error, error);
+      assert.doesNotMatch(result.error, /token|private|https:/);
+      assert.deepEqual(rows(), []);
+      assert.equal((await handle({ type: "download-media", tabId: tab.id, key: asset }, {})).ok, false);
+    } else {
+      assert.equal(rows()[0].size, body.length);
+      assert.equal(rows()[0].height, 720);
+    }
+    assert.deepEqual(reads, [asset]);
+    assert.deepEqual(downloads, []);
+  }
+});
+
+test("toolbar scans return actionable counts, deduplicate only identified renewals and never request a thumbnail", async () => {
+  const player = new Video({});
+  const meta = (src, title) => jsonLD({ "@type": "VideoObject", name: title, contentUrl: src,
+    thumbnailUrl: "https://image.example/picture.jpg?secret=1", height: 1080 });
+  const ui = await panel({ videos: [player], metadata: [
+    meta(file + "?id=23&sig=fresh", "Lecture 23"), meta(file + "?id=23&sig=old", "Old"),
+    meta(file + "?id=24&sig=other", "Lecture 24"), meta(file + "?sig=one", "Opaque one"),
+    meta(file + "?sig=two", "https://example.org?token=secret"),
+  ] });
+  const { handle, reads } = setup({ api: { "tabs.sendMessage": async (_, msg) => {
+    if (msg.type === "klippo-page-videos") return new Promise(resolve => ui.receive(msg, {}, resolve));
+  } } });
+  const scan = () => handle({ type: "page-suggestions", tabId: tab.id }, {});
+  const result = await scan();
+  assert.equal(result.items.length, 4);
+  assert.equal(result.items[0].title, "Lecture 23");
+  assert.equal(result.items[0].height, 1080);
+  assert.equal(result.items.at(-1).title, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /secret|sig=old/);
+  assert.equal(result.diagnostics.players, 1);
+  assert.equal(result.diagnostics.blob, 1);
+  player.mediaKeys = {};
+  const blocked = await scan();
+  assert.equal(blocked.diagnostics.protected, 1);
+  assert.equal(blocked.items.length, 0);
+  assert.deepEqual(reads, []);
+});
+
+test("a checked playlist and its recently created children cannot follow an immediate tab navigation", async () => {
+  const { bg, handle, rows, downloads } = setup({
+    api: { "tabs.sendMessage": async () => ({ page, hints: [{ url: master, kind: "hls", mime: hlsMime }] }) },
+    fetch: async () => response(master, hls),
+  });
+  const check = await handle({ type: "check-page-video", tabId: tab.id, key: "page:" + master, page }, {});
+  assert.equal(check.ok, true);
+  assert.equal(rows().length, 2);
+  for (const f of bg.listeners["tabs.onUpdated"]) f(tab.id, { url: page.replace("1?", "2?") });
+  await settled();
+  assert.deepEqual(rows(), []);
+  assert.equal((await bg.context.downloadMedia(tab.id, check.items[0].key)).ok, false);
+  assert.deepEqual(downloads, []);
+});
+
+test("the thin video bar offers one audio selector per group and keeps the selection across quality updates", async () => {
+  const p = player();
+  const tracks = [
+    { label: "English", id: "group-en", selected: true, text: "720p · ~2 MB" },
+    { label: "Tamil", id: "group-ta", text: "720p · ~3 MB" },
+  ];
+  const hd = { ...item(master), tracks };
+  const ui = await panel({ players: [p], items: [hd], handle: () => ({ ok: true }) });
+  ui.hover();
+  ui.main.fire("click");
+  assert.deepEqual(ui.downloads(), []);
+  const select = ui.rows()[0].querySelector("select");
+  assert.equal(select.value, "group-en");
+  select.value = "group-ta";
+  select.fire("change");
+  ui.update([hd, { ...hd, masterUrl: master, key: "sd" }]);
+  assert.equal(ui.rows().filter(r => r.localName === "label").length, 1);
+  assert.equal(ui.rows()[0].querySelector("select").value, "group-ta");
+  assert.equal(ui.rows()[1].children[0].textContent, "720p · ~3 MB");
+  assert.deepEqual(ui.downloads(), []);
+  ui.rows()[1].fire("click");
+  await settled();
+  assert.equal(ui.messages.find(m => m.type === "download-media").audioId, "group-ta");
+});
+
+test("old browser responses expire on lesson change without breaking new requests or hash anchors", async () => {
+  const { bg, fire, rows, headers } = setup();
+  const next = page.replace("1?", "2?");
+  const visit = async url => {
+    for (const f of bg.listeners["tabs.onUpdated"]) f(tab.id, { url });
+    await settled();
+  };
+  const request = requestId => ({ tabId: tab.id, frameId: 0, type: "media", method: "GET", url: file, requestId });
+  await visit(page);
+  fire("onBeforeRequest", request("previous"));
+  await visit(next);
+  headers(file, "video/mp4", request("previous"));
+  fire("onCompleted", request("previous"));
+  await settled();
+  assert.deepEqual(rows(), []);
+  fire("onBeforeRequest", request("current"));
+  await visit(next + "#overview");
+  headers(file, "video/mp4", { ...request("current"), documentUrl: next });
+  fire("onCompleted", request("current"));
+  await settled();
+  assert.equal(rows()[0].url, file);
+  assert.equal(bg.get("mediaRequests").size, 0);
+  fire("onBeforeRequest", request("cancelled"));
+  fire("onErrorOccurred", request("cancelled"));
+  assert.equal(bg.get("mediaRequests").size, 0);
+});
+
+test("a live manifest refresh keeps identical soundtrack choices and invalidates a different mix", async () => {
+  for (const kind of ["hls", "dash"]) {
+    const { handle, rows, downloads } = setup();
+    const url = "https://cdn.example.org/show." + (kind === "hls" ? "m3u8" : "mpd");
+    const text = kind === "hls" ? '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",LANGUAGE="en",NAME="English",DEFAULT=YES,URI="en.m3u8"\n' +
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",LANGUAGE="ta",NAME="Tamil",URI="ta.m3u8"\n' +
+        '#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="g",BANDWIDTH=800000\nhigh.m3u8\n' :
+      '<MPD mediaPresentationDuration="PT10S"><Period><AdaptationSet mimeType="video/mp4"><Representation height="720" bandwidth="800000"/></AdaptationSet>' +
+      '<AdaptationSet mimeType="audio/mp4" lang="en"><Representation bandwidth="64000"/></AdaptationSet>' +
+      '<AdaptationSet mimeType="audio/mp4" lang="ta"><Representation bandwidth="128000"/></AdaptationSet></Period></MPD>';
+    const refresh = async text => {
+      assert.equal((await handle({ type: "player-playlist", observed: true, url, text })).ok, true);
+      return rows().find(t => t.tracks);
+    };
+    const original = await refresh(text);
+    const same = await refresh(text.replace("800000", "850000"));
+    assert.equal(same.tracks[1].id, original.tracks[1].id);
+    const changed = await refresh(text.replace('"ta"', '"fr"'));
+    assert.notEqual(changed.tracks[1].id, original.tracks[1].id);
+    const result = await handle({ type: "download-media", key: same.key, audioId: same.tracks[1].id });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /audio tracks changed/);
+    assert.deepEqual(downloads, []);
+  }
+});
+
+test("a short response without Content-Length cannot pass as a large MP4 or race a download", async () => {
+  for (const data of [
+    "Your video link is no longer active. Please try again.",
+    "abcdmdatThis is text, not a movie.",
+    Buffer.concat([media.ftyp(), Buffer.from("abcdmdattruncated")]),
+  ]) {
+    const make = () => setup({
+      api: { "tabs.sendMessage": async () => ({ page, hints: [{ url: file, mime: "video/mp4", kind: "file" }] }) },
+      fetch: async () => new Response(data, { headers: { "content-type": "video/mp4" } }),
+    });
+    const hint = make();
+    const check = await hint.handle({ type: "check-page-video", tabId: tab.id, page, key: "page:" + file }, {});
+    assert.equal(check.ok, false);
+    assert.deepEqual(hint.rows(), []);
+    const direct = make();
+    await direct.handle({ type: "element-media", url: file, mime: "video/mp4", pageUrl: page });
+    const send = await direct.handle({ type: "download-media", key: file });
+    assert.equal(send.ok, false);
+    assert.match(send.error, /refresh/i);
+    assert.deepEqual(direct.reads, [file]);
+    assert.deepEqual(direct.downloads, []);
+  }
 });

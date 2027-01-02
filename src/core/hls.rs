@@ -562,6 +562,13 @@ impl HLSGrabber {
     }
 }
 
+/// A browser selection belongs to this download. Fragments are local
+/// instructions, so the signed HTTP request remains unchanged.
+pub(crate) fn pinned_audio(url: &str) -> Option<&str> {
+    url.split_once('#')?.1.split('&').filter_map(|s| s.strip_prefix("klippo-audio="))
+        .find(|value| matches!(*value, "embedded" | "selected"))
+}
+
 /// The audio and subtitle choices of a stream, for the download dialog. With
 /// `master_url` (the master playlist of a variant that the browser chose),
 /// they are the variant's own; else the stream at `url` (a master playlist or
@@ -667,7 +674,8 @@ impl HLSGrabber {
         // languages and subtitles. The settings choose when the user did not.
         let mut found = found;
         let mut audio_url = self.audio_url.clone();
-        let wanted = self.subtitle_langs.is_some() || !self.audio_langs.is_empty();
+        let pin = pinned_audio(&self.m3u8_url);
+        let wanted = self.subtitle_langs.is_some() || pin.is_none() && !self.audio_langs.is_empty();
         if let Some(master) = self.master_url.as_deref().filter(|_| wanted && self.subtitles.is_none() && found == StreamTracks::default()) {
             let read = tokio::select! {
                 t = stream_tracks(&self.m3u8_url, Some(master), &self.request) => t,
@@ -680,13 +688,11 @@ impl HLSGrabber {
                 Err(_) => {}
             }
             let preferred = tracks::choose_audio(&found.audio, &self.audio_langs).filter(|t| self.audio_langs.iter().any(|w| tracks::fits(t, w)));
-            if let Some(track) = preferred.filter(|_| found.audio.len() > 1) {
+            if let Some(track) = preferred.filter(|_| pin.is_none() && found.audio.len() > 1) {
                 audio_url = (!track.url.is_empty()).then(|| track.url.clone());
             }
         }
-        let embedded = Url::parse(&self.m3u8_url).ok().is_some_and(|url| {
-            url.fragment().is_some_and(|s| s.split('&').any(|part| part == "klippo-audio=embedded"))
-        });
+        let embedded = pin == Some("embedded");
         let selected = audio_url.map(|url| AudioSource::Url(url, video.imports.clone(), video.parent.clone())).or(master_audio);
         let audio = match selected.filter(|a| !embedded || matches!(a, AudioSource::Segments(_))) {
             Some(AudioSource::Url(url, imports, master)) => Some(tokio::select! {
@@ -1225,6 +1231,21 @@ fn parse_playlist_with(text: &str, base: &Url, audio_langs: &[String], variant: 
     parse_expanded(&text, base, audio_langs, variant)
 }
 
+fn hls_audio_role(attrs: &str, name: &str) -> String {
+    let declared = attr_value(attrs, "CHARACTERISTICS").is_some_and(|value| {
+        value.split(',').any(|tag| tag.trim().eq_ignore_ascii_case("public.accessibility.describes-video"))
+    });
+    let lower = name.to_lowercase().replace('-', " ");
+    if declared || ["audio description", "audiodescription", "descriptive audio", "described video", "audio described"].iter().any(|s| lower.contains(s))
+        || name.split_whitespace().any(|s| s == "(AD)" || s == "AD") {
+        "description".into()
+    } else if lower.contains("commentary") {
+        "commentary".into()
+    } else {
+        String::new()
+    }
+}
+
 fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Option<&str>) -> Result<Playlist, BoxError> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
     match lines.peek() {
@@ -1287,8 +1308,10 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
                     _ => continue,
                 };
                 let yes = |key: &str| attr_value(attrs, key).is_some_and(|d| d.eq_ignore_ascii_case("YES"));
+                let name = attr_value(attrs, "NAME").unwrap_or_default();
                 let track = Track {
-                    name: attr_value(attrs, "NAME").unwrap_or_default(),
+                    role: if kind == "AUDIO" { hls_audio_role(attrs, &name) } else { String::new() },
+                    name,
                     lang: attr_value(attrs, "LANGUAGE").unwrap_or_default(),
                     url,
                     default: yes("DEFAULT"),
@@ -1414,6 +1437,31 @@ fn parse_expanded(text: &str, base: &Url, audio_langs: &[String], variant: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hls_audio_description_is_an_explicit_mix_and_normal_audio_wins_ties() {
+        let base = Url::parse("https://media.example/master").unwrap();
+        let text = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="English",LANGUAGE="en",DEFAULT=YES,CHARACTERISTICS="other,public.accessibility.describes-video",URI="ad"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="English",LANGUAGE="eng",URI="regular"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="Tamil",LANGUAGE="ta",URI="tamil"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="English commentary",LANGUAGE="en",URI="director"
+#EXT-X-STREAM-INF:AUDIO="g",BANDWIDTH=800000,RESOLUTION=640x360
+video
+"#;
+        for (wanted, expected) in [("", "regular"), ("en", "regular"), ("ta", "tamil"), ("en:description", "ad"), ("en:commentary", "director")] {
+            let languages = tracks::parse_languages(wanted);
+            let Playlist::Master { audio, tracks, .. } = parse_playlist_with(text, &base, &languages, None).unwrap() else { panic!() };
+            assert_eq!(audio.unwrap(), format!("https://media.example/{expected}"));
+            assert_eq!(tracks.audio[0].label(), "English (audio description)");
+            assert!(tracks::fits(&tracks.audio[0], "en:description"));
+        }
+        assert_eq!(hls_audio_role("", "English (Audio Description)"), "description");
+        assert_eq!(hls_audio_role("", "English (AD)"), "description");
+        assert_eq!(hls_audio_role("", "Radio"), "");
+        assert_eq!(pinned_audio("https://example.org/stream?klippo-audio=selected"), None);
+        assert_eq!(pinned_audio("https://example.org/stream#height=720&klippo-audio=selected"), Some("selected"));
+    }
 
     #[test]
     fn master_playlist_tracks_and_languages() {

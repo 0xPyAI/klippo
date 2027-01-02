@@ -156,6 +156,61 @@ returned in place of a playlist. Build `2026122901` adds support for
 closed components when the browser exposes them to the extension.
 DRM-protected video remains unsupported.
 
+### Finding a video and choosing a soundtrack
+
+The current source is build `2027010201`. Reload **Klippo Integration**
+after updating the unpacked extension, then refresh the video tab.
+
+1. Turn on **Show media** in the toolbar. The list starts with eight rows.
+   Use **Show more** for the next group. Klippo can show up to 32 page
+   suggestions in addition to network streams and their qualities.
+   Titles and resolutions come from the player where available.
+   **Check** can replace a claimed resolution with the measured one.
+   A preview appears only when the browser allows Klippo to read a
+   loaded frame or a matching image. Other rows use the media icon.
+2. The list rescans the page every four seconds while the popup is open
+   and visible. **Refresh** scans immediately. Neither action tests
+   suggested links or starts downloads. New player settings take priority
+   over a long static list. Klippo discards late lesson responses and
+   groups renewed signed links when a stable video ID identifies the
+   same resource. A numbered `?revision=10` can replace `?revision=9`
+   on the same video path. Two links with only different opaque tokens
+   can belong to separate videos and remain separate.
+3. For a missing video, expand **Video detection**. It reports player
+   and suggestion counts, site exclusions, protected playback, unavailable
+   frames or a player waiting for playback. Start playing the video and
+   try changing quality if the player has only loaded stream fragments.
+   Klippo cannot download or record DRM-protected playback.
+4. For a **From page** or **Embedded player** suggestion, click **Check**
+   and review the result before choosing **Download**. The check rejects
+   login pages and error text labeled as video. HTTP 206 is accepted
+   only for a full range starting at byte zero with a consistent total
+   and length. Refresh expired links, sign in on the site if required,
+   or wait for the indicated retry time after HTTP 429. A server error
+   may clear on a later attempt. Check samples the start of a file and
+   cannot guarantee that the entire download will play.
+5. For a detected HLS or DASH stream with multiple compatible tracks,
+   open **Download this video**, choose **Audio track**, then click
+   a quality. The same choice is available in the toolbar. The estimate
+   follows the chosen track when byte counts or bitrates are known.
+   Changing a soundtrack here leaves the saved site preset unchanged.
+   For inline HLS or DASH suggestions, select the soundtrack in the
+   toolbar before **Check**. Switching to an unchecked track requires
+   another **Check**. Only the chosen pair is requested.
+
+HLS uses site preferences first, then the desktop language list when
+there is no site override. For example, `ta` requests Tamil and
+`en:description` requests English audio description. Regular audio wins
+over commentary or description in the same language unless you choose
+a specific mix. A single in-band source cannot expose independent
+soundtracks without separate renditions.
+
+Desktop build `2027010201` also respects the manual HLS choice when
+loading subtitles and checks for error text delivered as a video.
+For manual HLS choices on older builds the extension passes the selected
+pair directly. The desktop may then lack the master playlist needed
+for subtitles or imported variables. The 1.9.4 installer is unchanged.
+
 ### Embedded video detection
 
 Build `2026122908` detects more embedded video, video feeds and streamed
@@ -187,7 +242,7 @@ and refresh any video tabs you had open.
   browser support. Klippo also checks players inserted later, restored
   tabs and pages revisited with Back or Forward.
 - **Videos listed before playback.** Open **Klippo Integration** and turn on
-  **Show media**. Klippo can list up to eight links from the main page
+  **Show media**. Klippo can list up to 32 suggestions from the main page
   and responding embedded players. It checks Open Graph, Twitter stream
   tags, VideoObject microdata, explicit video preloads, JSON-LD
   `contentUrl`, nested encodings and references within one JSON-LD graph.
@@ -239,7 +294,7 @@ and refresh any video tabs you had open.
 - **Inline playlists.** Klippo can suggest video links from SMIL and
   XSPF responses and from HLS masters in player settings, a script,
   a `data:` address or a playlist Blob. A **Video + audio** suggestion
-  includes the default audio track on the same origin as the video.
+  includes the selected audio track on the same origin as the video.
   **Check** makes one request per track and requires two clear media
   playlists. If the pair cannot be confirmed, start playback. An inline
   playlist can also point to a complete MP4 with byte ranges. Klippo
@@ -375,7 +430,7 @@ and [Firefox content scripts](https://developer.mozilla.org/en-US/docs/Mozilla/A
 ### Browser transfers and recovery
 
 The current [Chromium](chromium/) and [Firefox](firefox/) source is build
-`2026122908`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
+`2027010201`. The 1.9.4 release still bundles build `2026122502`. To use the new behavior, load the updated source
 folder or replace the files in your unpacked copy, reload the extension
 and refresh the site.
 

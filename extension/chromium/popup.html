@@ -45,6 +45,31 @@
   input:disabled { opacity: .55; cursor: wait; }
   :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
   h2 { display: flex; align-items: center; gap: 8px; margin: 17px 2px 9px; font-size: 15px; letter-spacing: -.2px; }
+  .media-head { display: flex; align-items: center; justify-content: space-between; margin: 12px 1px 7px; }
+  .media-head h2 { margin: 0; }
+  #refresh, #more { background: transparent; color: var(--blue); padding: 6px 8px; }
+  #refresh:hover, #more:hover { background: var(--tint); }
+  #refresh:disabled { color: var(--muted); }
+  #more { margin: 6px auto 0; width: 100%; min-height: 32px; }
+  #detection { font-size: 12px; margin-top: 4px; }
+  #detection summary { color: var(--muted); padding: 7px 3px; }
+  #scanCount { float: right; font-weight: 400; font-variant-numeric: tabular-nums; }
+  #detection p { padding: 1px 4px 6px; color: var(--fg); overflow-wrap: anywhere; }
+  #list li { align-items: center; padding: 11px 10px; }
+  #list .preview { display: block; width: 68px; height: 40px; object-fit: cover; border-radius: 6px; }
+  #list .tile:has(.preview:not([hidden])) { width: 68px; height: 40px; background: var(--bg); }
+  #list .preview:not([hidden]) ~ svg { display: none; }
+  #list .title { font-size: 13px; font-weight: 650; color: var(--fg); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  #list .title:not([hidden]) + strong { display: block; font-weight: 400; font-size: 12px; color: var(--muted); margin-top: 2px; }
+  #list .track { width: 100%; display: block; margin-top: 6px; padding: 5px; font: 12px "Segoe UI", system-ui, sans-serif; color: var(--fg); border: 1px solid var(--track); background: var(--surface); border-radius: 6px; cursor: pointer; }
+  #list .suggestion button:enabled { background: var(--tint); color: var(--blue); }
+  #list .suggestion button:hover:enabled { box-shadow: inset 0 0 0 1px currentColor; }
+  #list .suggestion button svg { display: none; }
+  @media (max-width: 355px) {
+    #list .tile { display: none; }
+    #list button { padding-inline: 7px; }
+    #scanCount { display: block; float: none; }
+  }
   #count { color: var(--blue); background: var(--tint); border-radius: 12px; padding: 2px 8px; font-size: 12px; }
   ul { list-style: none; padding: 0; max-height: 300px; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
   li { gap: 10px; padding-block: 10px; }
@@ -129,6 +154,25 @@
   <p class="hint" id="hint" hidden>In Klippo, open Settings &gt; General &gt; Browser integration. Click Install or Repair, then reopen this popup.</p>
   <p class="hint" id="error" role="alert" hidden></p>
   <p class="hint" id="update" role="status" hidden></p>
+  <section id="media" aria-labelledby="mediaHead" hidden>
+    <div class="media-head">
+      <h2 id="mediaHead">Media on this page <span id="count" aria-live="polite">0</span></h2>
+      <button type="button" id="refresh" aria-controls="list" title="Look for new video sources">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1.7 7M20 4v6h-6"/></svg>Refresh
+      </button>
+    </div>
+    <ul id="list" class="card" hidden></ul>
+    <button type="button" id="more" aria-controls="list" hidden></button>
+    <div class="card empty" id="empty" hidden>
+      <span class="tile"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/></svg></span>
+      <strong>No media found yet</strong>
+      <small id="emptyHelp">Play the video to look for its download link.</small>
+    </div>
+    <details id="detection">
+      <summary>Video detection <span id="scanCount"></span></summary>
+      <p id="scanHelp"></p>
+    </details>
+  </section>
   <details class="card" id="presets" hidden>
     <summary>Site preset <span id="presetName"></span></summary>
     <div class="choices">
@@ -163,25 +207,19 @@
     </button>
   </div>
   <small id="canvasHint" hidden>Point to a canvas within 30 seconds to record it without sound. Press Esc to cancel.</small>
-  <section id="media" aria-labelledby="mediaHead" hidden>
-    <h2 id="mediaHead">Media on this page <span id="count" aria-live="polite">0</span></h2>
-    <ul id="list" class="card" hidden></ul>
-    <div class="card empty" id="empty" hidden>
-      <span class="tile"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/></svg></span>
-      <strong>No media found yet</strong>
-      <small>Start playing a video or audio file on this page. Available downloads will appear here.</small>
-    </div>
-  </section>
 </main>
 <template id="stream">
   <li>
     <span class="tile">
+      <img class="preview" width="68" height="40" alt="" loading="lazy" referrerpolicy="no-referrer" hidden>
       <svg class="video-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path fill="currentColor" stroke="none" d="m10 8 6 4-6 4z"/></svg>
       <svg class="audio-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 17V6l11-2v11M9 10l11-2"/><ellipse cx="6" cy="17" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></svg>
     </span>
     <span class="text">
+      <span class="title" dir="auto" hidden></span>
       <strong></strong>
       <span class="sub"></span>
+      <select class="track" aria-label="Audio track" hidden></select>
       <span class="note" hidden></span>
       <span class="error" role="alert" hidden></span>
     </span>

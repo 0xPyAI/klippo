@@ -573,6 +573,7 @@ impl DownloadEngine {
             // The probe may have redirected to a different file server.
             from_torupload: http::torupload_address(&self.url) || http::torupload_address(&self.effective_url),
             binary: http::expects_binary(&self.suggested_filename),
+            video: http::expects_video(&self.suggested_filename),
             non_html_probe: self.content_type.as_deref().is_some_and(|mime| !http::html_mime(mime)),
             url: self.effective_url.clone(),
             etag: self.etag.clone(),
@@ -935,6 +936,7 @@ struct WorkerContext {
     last_modified: Option<String>,
     from_torupload: bool,
     binary: bool,
+    video: bool,
     non_html_probe: bool,
     client: Client,
     request: RequestOptions,
@@ -1112,7 +1114,7 @@ async fn segment_worker_inner(
         }
         if start == 0 && (ctx.binary || ctx.from_torupload) && prefix.len() < 512 {
             prefix.extend_from_slice(&chunk[..chunk.len().min(512 - prefix.len())]);
-            if http::html_prefix(&prefix) {
+            if http::html_prefix(&prefix) || ctx.video && http::video_error_prefix(&prefix) {
                 return WorkerOutcome::Fatal(http::WEBPAGE_HELP.to_string());
             }
         }
