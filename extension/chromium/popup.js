@@ -153,9 +153,9 @@ function createRow(item) {
 function render(items) {
   latestItems = items;
   const protectedVideo = !!scan.protected || items.some(item => item.encrypted);
-  byId("record").disabled = protectedVideo;
+  byId("record").disabled = false;
   byId("canvas").hidden = byId("canvasHint").hidden = protectedVideo || tabId === null;
-  byId("recordLabel").textContent = protectedVideo ? "Recording unavailable for protected video" : "Record a tab";
+  byId("recordLabel").textContent = "Record a tab";
   const first = items[0];
   const matched = new Map(suggestions.map(i => [i.url, i]));
   const seen = new Set(items.flatMap(i => [i.url, i.masterUrl, i.requestUrl]));
@@ -197,7 +197,7 @@ function explainDetection(total, hints, protectedVideo) {
   const count = (n, label) => (n || 0) + " " + label + (n === 1 ? "" : "s");
   byId("scanCount").textContent = [count(scan.players, "player"), count(hints, "suggestion")].join(" · ");
   let help;
-  if (protectedVideo) help = "Protected playback detected. Klippo cannot download or record protected video.";
+  if (protectedVideo) help = "Protected playback detected. Klippo cannot download it. Record a tab can capture it with DRM capture assist.";
   else if (scan.restricted) help = "Page scanning is unavailable here. Open the original video page or use the site’s download button.";
   else if (scan.excluded) help = "This site is excluded. Review your video panel exceptions in Klippo and reload the page.";
   else if (scan.dedicated) help = "YouTube uses its own player menu. Open the video and start playback, or paste its page link in Klippo.";
@@ -320,12 +320,19 @@ byId("canvas").addEventListener("click", async e => {
 byId("record").addEventListener("click", async () => {
   if (byId("record").disabled) return;
   try {
-    const url = api.runtime.getURL("recorder.html");
+    const page = api.runtime.getURL("recorder.html");
+    const url = tabId === null ? page : page + "?tab=" + encodeURIComponent(String(tabId));
     // Return to a recorder already open in this window. Never forward the
     // page address or start sharing from the transient popup.
-    const open = (await api.tabs.query({ currentWindow: true })).find(t => t.url === url);
-    if (open) await api.tabs.update(open.id, { active: true });
-    else await api.tabs.create({ url });
+    const open = (await api.tabs.query({ currentWindow: true })).find(t => (t.url || "").split("?")[0] === page);
+    if (open) {
+      await api.tabs.update(open.id, { active: true });
+      // Tell the recorder which tab the user opened it from, without
+      // interrupting a recording that is already running.
+      Promise.resolve(api.runtime.sendMessage({ type: "klippo-recorder-target", tabId })).catch(() => {});
+    } else {
+      await api.tabs.create({ url });
+    }
     window.close();
   } catch {
     showError("Could not open the recorder. Reopen Klippo and try again.");

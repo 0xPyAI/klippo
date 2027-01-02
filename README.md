@@ -45,7 +45,7 @@ The EXE, MSI and extension ZIPs all include build `2027010202`.
   [record a browser tab](#record-a-browser-tab) in real time.
 - **Save streams.** Choose a camera or encoding, [record live HLS or
   DASH](#record-a-live-stream) and save supported Smooth Streaming video.
-  Some combinations need FFmpeg. DRM-protected playback is unsupported.
+  Some combinations need FFmpeg. DRM-protected streams cannot be downloaded.
 - **Keep one-use downloads working.** The browser can finish temporary
   links and [Flaticon icons](#flaticon-icons-and-http-403) before Klippo
   imports the completed file.
@@ -432,7 +432,9 @@ lets you skip a portion manually. Select **Stop and save** to finish.
 If the player ends or changes source, Klippo finishes the current clip.
 For a silent clip, clear **Include player audio** before starting.
 If the browser blocks player capture, try [recording the tab](#record-a-browser-tab)
-for permitted content. Protected playback is unsupported.
+for permitted content. Extension build `2027010203` can record protected
+playback through the tab with DRM capture assist; see
+[DRM-protected playback](extension/README.md#drm-protected-playback).
 
 ### Record a browser tab
 
@@ -449,6 +451,18 @@ to record. The browser must support sharing a single tab and encoding WebM.
 
 The tab recorder rejects window and desktop shares and never uses the
 microphone. It stops when sharing ends or a required track ends.
+
+**DRM-protected playback** works with DRM capture assist in extension build
+`2027010203`. Open the popup on the tab that plays the video, choose
+**Record a tab**, then share that tab. While sharing, Klippo puts protected
+video on the normal page surface with an invisible style that it removes
+when recording stops. This captures software-protected Widevine (L3)
+playback in Chromium browsers. Hardware-protected playback (for example
+PlayReady SL3000 or Widevine L1) still records black, and browser changes
+can affect the assist. DRM-protected streams still cannot be downloaded or
+decrypted, and live HLS or DASH recording still rejects them. See
+[DRM-protected playback](extension/README.md#drm-protected-playback) for
+details and limits.
 
 **For long recordings**, select **Write to disk while recording** before
 starting either recorder, where available. Choose a WebM file when prompted.
@@ -1409,7 +1423,10 @@ tests/                    integration tests
 
 - SOCKS4 is used only for a proxy that comes from the browser; Options set
   SOCKS5.
-- DRM video (SAMPLE-AES, FairPlay, Widevine) is not supported.
+- DRM-protected streams (SAMPLE-AES, FairPlay, Widevine) cannot be
+  downloaded or decrypted. Browser recording of protected playback uses
+  [DRM capture assist](extension/README.md#drm-protected-playback) and
+  works only where the browser's software DRM path permits capture.
 - YouTube videos saved by the first YouTube builds (1.3.0 before the
   regular-MP4 joiner) were fragmented MP4: VLC played them without sound and
   froze after a seek. Download them again.

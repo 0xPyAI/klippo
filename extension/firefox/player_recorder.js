@@ -1,8 +1,19 @@
 // Runs only in the extension's isolated world. A real click in the closed
 // panel opens these controls. A second real click starts the selected player.
-function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) {
+// Protected (DRM) playback cannot use captureStream(), so Klippo records the
+// tab, crops it to the player and uses the temporary DRM capture assist.
+function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange, isProtected, assist }) {
   const output = globalThis.KlippoRecording;
   let current, supported, silent;
+  const protects = video => !!(isProtected && isProtected(video));
+
+  // A player can attach its MediaSource directly to srcObject. Device and call
+  // streams are still excluded; only worker handles and MediaSource qualify.
+  function sourceObject(video) {
+    if (!video?.srcObject) return false;
+    if (workerPlayer(video)) return true;
+    return typeof MediaSource !== "undefined" && video.srcObject instanceof MediaSource;
+  }
 
   function available(video) {
     if (!video?.isConnected || typeof (video.captureStream || video.mozCaptureStream) !== "function") return false;
@@ -10,8 +21,8 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
       silent ??= !!output.mime(false);
       return silent && video.width > 0 && video.height > 0 && permitted(video);
     }
-    if (video.tagName !== "VIDEO" || video.readyState < 1 || video.mediaKeys ||
-        (video.srcObject ? !workerPlayer(video) : !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc))) return false;
+    if (video.tagName !== "VIDEO" || video.readyState < 1 ||
+        (video.srcObject ? !sourceObject(video) : !/^(?:https?:|blob:|data:video\/)/i.test(video.currentSrc))) return false;
     supported ??= !!output.mime(true);
     return supported && permitted(video);
   }
@@ -19,6 +30,7 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
   function open(video, event) {
     if (!event?.isTrusted || current || !available(video)) return;
     const canvas = video.tagName === "CANVAS";
+    const drm = !canvas && protects(video);
     const source = video.srcObject || video.currentSrc;
     const readyTitle = canvas ? "Record this canvas" : "Record this player";
     const host = el("klippo-player-recorder");
@@ -48,8 +60,9 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
       return input;
     }
     // A canvas has no associated audio. Never mix in another player or
-    // request device audio in an attempt to supply a soundtrack.
-    const sound = !canvas && option("Include player audio", true);
+    // request device audio in an attempt to supply a soundtrack. Protected
+    // players are captured from the tab, so their sound is the tab audio.
+    const sound = !canvas && option(drm ? "Include tab audio" : "Include player audio", true);
     const disk = output.destination() === "direct" && option("Write to disk while recording", false);
     const primary = el("button", "primary");
     const pause = el("button", "");
@@ -81,7 +94,10 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
     }
 
     function help() {
-      const intro = canvas ? "Canvas video only. For sound, use Record a tab. " : "Only this video is recorded. ";
+      const intro = canvas ? "Canvas video only. For sound, use Record a tab. " :
+        !canvas && protects(video) ?
+          "Protected playback is captured from this tab and cropped to the player. Keep this tab in front and share this tab when asked. " :
+          "Only this video is recorded. ";
       return intro + (disk?.checked ?
         "Pick a WebM file at Start and stop before leaving this page." :
         "Memory mode stops at about 512 MiB." + (disk ? "" : " For longer sessions, use Record a tab with disk mode."));
@@ -97,6 +113,10 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
       clearInterval(s.timer);
       for (const track of s.stream?.getTracks() || []) track.stop();
       s.stream = null;
+      if (s.assist) {
+        s.assist = false;
+        try { assist?.stop?.(video); } catch {}
+      }
     }
 
     function cleanup() {
@@ -219,7 +239,9 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
 
     function check(s) {
       if (!valid(s) || !running()) return;
-      if (video.mediaKeys || !permitted(video)) return protectedVideo();
+      // Tab capture keeps working when protected playback starts. Element
+      // capture of a normal player cannot continue after EME protects it.
+      if ((!s.tab && protects(video)) || !permitted(video)) return protectedVideo();
       if (!selected() || !host.isConnected || video.ended) return changed();
       if (s.stream.getTracks().some(t => t.readyState !== "live" || !video.paused && t.muted)) {
         return stop("A required track is no longer available.");
@@ -227,30 +249,113 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
       tick(s);
     }
 
+    // Protected playback needs the tab surface. Ask for the current tab,
+    // crop the track to this player and switch on the capture assist.
+    async function captureProtectedTab(s, cropTarget) {
+      const stopAll = stream => { for (const track of stream.getTracks()) track.stop(); };
+      let display;
+      try {
+        display = await navigator.mediaDevices.getDisplayMedia({
+          video: { displaySurface: "browser", frameRate: { ideal: 30, max: 30 } },
+          audio: s.sound, preferCurrentTab: true, selfBrowserSurface: "exclude",
+          monitorTypeSurfaces: "exclude", surfaceSwitching: "exclude", systemAudio: "exclude",
+        });
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          throw userError("No tab was shared. Choose Start recording to try again.");
+        }
+        if (error?.name === "NotAllowedError") {
+          throw userError(window.top !== window ? "This embedded player cannot capture the tab. Use Record a tab." :
+            "No tab was shared. Choose Start recording to try again.");
+        }
+        throw userError("This browser cannot capture this tab from the player. Use Record a tab.");
+      }
+      if (!valid(s)) { stopAll(display); return null; }
+      const track = display.getVideoTracks()[0];
+      if (!track || track.readyState !== "live" || track.getSettings?.().displaySurface !== "browser") {
+        stopAll(display);
+        throw userError("Choose this tab in the sharing window. Klippo does not record windows or screens.");
+      }
+      if (!s.sound) {
+        for (const audio of display.getAudioTracks()) {
+          audio.stop();
+          display.removeTrack(audio);
+        }
+      }
+      try {
+        await track.cropTo(cropTarget);
+      } catch {
+        stopAll(display);
+        throw userError("Share this tab, not another tab, window or screen, to record protected playback. Or use Record a tab.");
+      }
+      if (!valid(s)) { stopAll(display); return null; }
+      return display;
+    }
+
+    function userError(message) {
+      const error = Error(message);
+      error.userMessage = message;
+      return error;
+    }
+
     async function start() {
       if (state !== "ready" || !selected()) return close();
       if (!canvas && (video.paused || video.ended || video.readyState < 2)) {
         return render("ready", "Play the video first, then choose Start recording.");
       }
-      const s = session = { parts: [], elapsed: 0, bytes: 0, name: output.name(), sound: !canvas && sound.checked };
-      render("opening", "Preparing your recording…");
+      const drm = !canvas && protects(video);
+      const s = session = { parts: [], elapsed: 0, bytes: 0, name: output.name(), sound: !canvas && sound.checked, tab: drm };
+      render("opening", drm ? "Choose this tab in the sharing window to record protected playback…" : "Preparing your recording…");
       let problem = "This browser cannot capture this player. Try Record a tab.";
       try {
-        if (disk?.checked) {
-          problem = "Could not open a file. Check write access or turn off disk mode.";
-          const sink = await output.open(s.name, () => { if (valid(s)) stop("Disk writing failed."); });
-          if (!valid(s)) return sink.dispose();
-          s.disk = sink;
+        let cropTarget;
+        if (drm) {
+          problem = "This browser cannot capture protected playback from the player. Use Record a tab.";
+          if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getDisplayMedia !== "function" ||
+              typeof CropTarget === "undefined" || typeof CropTarget.fromElement !== "function") throw Error();
+          // Ask for the crop target while the click's user activation is fresh.
+          problem = "This browser cannot crop protected playback to this player. Use Record a tab.";
+          try { cropTarget = await CropTarget.fromElement(video); } catch { throw Error(); }
+          problem = "No tab was shared. Choose Start recording to try again.";
+          const display = await captureProtectedTab(s, cropTarget);
+          if (!display || !valid(s)) return;
+          s.stream = display;
+          problem = "This browser could not start recording. Try Record a tab.";
+          if (assist?.start) {
+            assist.start(video);
+            s.assist = true;
+          }
+          if (disk?.checked) {
+            try {
+              const sink = await output.open(s.name, () => { if (valid(s)) stop("Disk writing failed."); });
+              if (!valid(s)) return sink.dispose();
+              s.disk = sink;
+            } catch (err) {
+              if (!valid(s)) return;
+              cleanup();
+              const canceled = err?.name === "AbortError";
+              return render("ready", canceled ? "No file was chosen. Recording has not started." :
+                "Could not open the recording file. Check disk access or turn off disk mode.");
+            }
+          }
+        } else {
+          if (disk?.checked) {
+            problem = "Could not open a file. Check write access or turn off disk mode.";
+            const sink = await output.open(s.name, () => { if (valid(s)) stop("Disk writing failed."); });
+            if (!valid(s)) return sink.dispose();
+            s.disk = sink;
+          }
+          if (!selected() || video.paused || video.ended) return close();
+          problem = canvas ? "This canvas does not allow capture. Check that its content can be recorded." :
+            "This player does not allow video capture. Try Record a tab.";
+          const capture = video.captureStream || video.mozCaptureStream;
+          s.stream = canvas ? capture.call(video, 30) : capture.call(video);
         }
-        if (!selected() || video.paused || video.ended) return close();
-        problem = canvas ? "This canvas does not allow capture. Check that its content can be recorded." :
-          "This player does not allow video capture. Try Record a tab.";
-        const capture = video.captureStream || video.mozCaptureStream;
-        s.stream = canvas ? capture.call(video, 30) : capture.call(video);
         const usable = t => t.readyState === "live" && !t.muted;
         if (!s.stream.getVideoTracks().some(usable)) throw Error();
         if (s.sound) {
-          problem = "No player audio is available. Clear Include player audio to make a silent recording.";
+          problem = drm ? "No tab audio was shared. Clear Include tab audio to make a silent recording." :
+            "No player audio is available. Clear Include player audio to make a silent recording.";
           if (!s.stream.getAudioTracks().some(usable)) throw Error();
         } else {
           for (const track of s.stream.getAudioTracks()) {
@@ -289,20 +394,27 @@ function createPlayerRecorder({ el, style, permitted, workerPlayer, onChange }) 
         rec.onerror = () => { if (valid(s)) stop("The recorder stopped early."); };
         rec.start(1000);
         s.since = performance.now();
-        s.description = (s.sound ? "Player audio on" : "Video only") + (s.disk ? " · Writing to disk" : " · 512 MiB memory limit");
+        s.description = (s.sound ? (drm ? "Tab audio on" : "Player audio on") : "Video only") +
+          (drm ? " · DRM capture" : "") + (s.disk ? " · Writing to disk" : " · 512 MiB memory limit");
         s.timer = setInterval(() => check(s), 500);
         tick(s);
         render("recording", s.description);
       } catch (error) {
         if (!valid(s)) return;
         cleanup();
-        if (error?.name === "SecurityError" && canvas) problem = "Browser privacy restrictions prevent recording this canvas.";
-        render("ready", error?.name === "AbortError" ? "No file was chosen. Recording has not started." : problem);
+        if (error?.userMessage) problem = error.userMessage;
+        else if (error?.name === "SecurityError" && canvas) problem = "Browser privacy restrictions prevent recording this canvas.";
+        render("ready", error?.name === "AbortError" && !error?.userMessage ? "No file was chosen. Recording has not started." : problem);
       }
     }
 
     const listeners = [
-      [video, "emptied", changed], [video, "ended", changed], [video, "encrypted", protectedVideo],
+      [video, "emptied", changed], [video, "ended", changed],
+      [video, "encrypted", () => {
+        // A panel that has not started yet switches to tab capture on Start.
+        if (!live() || session?.tab) return;
+        if (running() || state === "opening") protectedVideo();
+      }],
       [video, "pause", () => {
         if (state === "recording" && !video.ended) {
           pauseOrResume();

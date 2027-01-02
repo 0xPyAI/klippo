@@ -26,7 +26,7 @@ class Track extends Events {
 }
 
 function fixture({ surface = "browser", audio = true, noSupport = false, failPicker, failStart, empty = false,
-  choose, confirm = true, state = "in_progress", failSave = false, picker, temporary } = {}) {
+  choose, confirm = true, state = "in_progress", failSave = false, picker, temporary, search = "", sendMessage } = {}) {
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], new Events()]));
   const window = new Events();
   window.top = window;
@@ -42,8 +42,14 @@ function fixture({ surface = "browser", audio = true, noSupport = false, failPic
     getVideoTracks: () => [video], getAudioTracks: () => tracks.filter(t => t.kind === "audio"),
     getTracks: () => tracks, removeTrack(t) { tracks.splice(tracks.indexOf(t), 1); },
   };
-  const pickers = [], downloads = [], blobs = [], revoked = [], encoders = [];
-  const browser = { downloads: {
+  const pickers = [], downloads = [], blobs = [], revoked = [], encoders = [], messages = [];
+  let receive;
+  const browser = {
+    runtime: {
+      async sendMessage(msg) { messages.push(msg); return sendMessage ? sendMessage(msg) : { ok: true }; },
+      onMessage: { addListener(fn) { receive = fn; } },
+    },
+    downloads: {
     async download(options) {
       downloads.push(options);
       if (failSave && downloads.length === 1) throw Error("dialog canceled");
@@ -81,14 +87,17 @@ function fixture({ surface = "browser", audio = true, noSupport = false, failPic
   } } };
   if (temporary) navigator.storage = temporary;
   vm.runInNewContext(code, {
-    location: { protocol: "chrome-extension:" }, crypto: require("node:crypto").webcrypto, navigator, window, document, browser, Blob, MediaRecorder, KlippoMediaHead: require(path.join(dir, "media_head.js")), performance: { now: () => now },
+    location: { protocol: "chrome-extension:", search }, crypto: require("node:crypto").webcrypto, navigator, window, document, browser, Blob, MediaRecorder, KlippoMediaHead: require(path.join(dir, "media_head.js")), performance: { now: () => now },
     setInterval(fn) { tick = fn; return ++next; }, clearInterval() { tick = null; },
     URL: { createObjectURL(file) { blobs.push(file); return "blob:" + blobs.length; }, revokeObjectURL(id) { revoked.push(id); } },
+    URLSearchParams,
   });
   return {
-    elements, video, sound, encoders, pickers, downloads, window, blobs, revoked,
+    elements, video, sound, encoders, pickers, downloads, window, blobs, revoked, messages,
     state: () => document.body.dataset.state, click: id => elements[id].fire("click"),
     change: status => change(status), advance(ms) { now += ms; tick?.(); },
+    target(tabId) { receive?.({ type: "klippo-recorder-target", tabId }); },
+    assist: () => messages.filter(m => m.type === "klippo-drm-assist"),
     async start() { await this.click("choose"); await this.click("start"); },
   };
 }
@@ -380,6 +389,53 @@ test("slow disk stops at a bounded backlog, drains each chunk and closes exactly
   assert.equal(disk.closed, 1);
   assert.equal(f.state(), "saved");
   assert.match(f.elements.message.textContent, /fell behind/);
+});
+
+test("DRM capture assist targets the source tab while sharing and is released when recording ends", async () => {
+  const f = fixture({ search: "?tab=42", state: "complete" });
+  assert.deepEqual(f.assist(), []);
+  await f.click("choose");
+  assert.equal(f.state(), "ready");
+  assert.deepEqual(f.assist().map(m => [m.tabId, m.on]), [[42, true]]);
+  f.click("discard");
+  await settle();
+  assert.deepEqual(f.assist().map(m => [m.tabId, m.on]), [[42, true], [42, false]]);
+
+  const recorded = fixture({ search: "?tab=7", state: "complete" });
+  await recorded.start();
+  recorded.click("stop");
+  await settle();
+  assert.equal(recorded.state(), "saved");
+  assert.deepEqual(recorded.assist().map(m => [m.tabId, m.on]), [[7, true], [7, false]]);
+
+  const closed = fixture({ search: "?tab=9" });
+  await closed.click("choose");
+  closed.window.fire("pagehide");
+  assert.deepEqual(closed.assist().map(m => [m.tabId, m.on]), [[9, true], [9, false]]);
+
+  // Opening the recorder without a tab, or on an invalid tab, sends no assist.
+  for (const search of ["", "?tab=0", "?tab=abc"]) {
+    const none = fixture({ search });
+    await none.click("choose");
+    assert.deepEqual(none.assist(), []);
+    none.click("discard");
+  }
+
+  // A later popup updates the target while no recording is active but never
+  // while one is running.
+  const idle = fixture();
+  idle.target(55);
+  await idle.click("choose");
+  assert.deepEqual(idle.assist().map(m => [m.tabId, m.on]), [[55, true]]);
+  idle.click("discard");
+  await settle();
+
+  const busy = fixture({ search: "?tab=11" });
+  await busy.start();
+  busy.target(12);
+  busy.click("discard");
+  await settle();
+  assert.deepEqual(busy.assist().map(m => [m.tabId, m.on]), [[11, true], [11, false]]);
 });
 
 test("temporary extension storage survives a canceled save and is removed after successful retry", async () => {
